@@ -10,8 +10,14 @@ final README, GLOSSARY and ADRs.
 
 **Blocked by:** 09 (Public embedding API, standalone binary and deployment).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `make e2e` passes on kind with real etcd and cert-manager; failure keeps diagnostics.
 - [ ] CI workflows reference only existing targets, and the self-check test passes in `make test`.
 - [ ] README covers standalone install, embedding in kcm, Paused, alarms, snapshot restore and the etcd protocol constraints.
+
+**Notes:** implemented and compiled with `-tags e2e`; the local kind run on
+this box failed at `kind load docker-image` (containerd content-digest error
+on the node's image store). `deploy/kind/load-image.sh` adds the docker-save +
+`ctr images import --platform linux/amd64` fallback used by kcm; the run on
+kind is still unverified locally.

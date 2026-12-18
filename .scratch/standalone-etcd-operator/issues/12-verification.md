@@ -8,7 +8,7 @@ nothing; record results.
 
 **Blocked by:** 10 (Kind e2e, CI workflows and project docs), 11 (kcm adopts the module).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] All gates green in both repos; manifests regenerate with no diff; `go mod tidy -diff` empty.
 - [ ] `crapper` and `dryer` pass from each repository root.

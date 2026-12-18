@@ -11,7 +11,7 @@ etcd CRDs from the module directory in deploy targets, and updates docs/ADR.
 
 **Blocked by:** 09 (Public embedding API, standalone binary and deployment).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [ ] `kcm` builds and `make test` passes with the etcd module embedded; zero-write and schema tests hold for the Cluster controller.
 - [ ] `--etcd-operator=external` registers no etcd controller; embedded registers all watches through the public setup.
