@@ -80,6 +80,30 @@ func (k testKey) leaf(t *testing.T, parent *x509.Certificate, parentKey *ecdsa.P
 	return certificate
 }
 
+// leafBetween signs a leaf that lives from notBefore to notAfter: a kubelet
+// certificate, whose signer backdates NotBefore and sets NotAfter to the
+// signing time plus the signing duration.
+func (k testKey) leafBetween(t *testing.T, parent *x509.Certificate, parentKey *ecdsa.PrivateKey, serial int64, notBefore, notAfter time.Time, commonName string) *x509.Certificate {
+	t.Helper()
+	template := &x509.Certificate{
+		SerialNumber: big.NewInt(serial),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    notBefore,
+		NotAfter:     notAfter,
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(crand.Reader, template, parent, &k.PublicKey, parentKey)
+	if err != nil {
+		t.Fatalf("signing a leaf: %v", err)
+	}
+	certificate, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatalf("parsing a leaf: %v", err)
+	}
+	return certificate
+}
+
 func pemOf(t *testing.T, certificates ...*x509.Certificate) []byte {
 	t.Helper()
 	var out strings.Builder
@@ -227,26 +251,36 @@ func csrFor(t *testing.T, node string, signer string, certificate []byte, userna
 
 func TestPendingNodesCountsOnlyKubeletCertificatesIssuedAfterTheRotationStarted(t *testing.T) {
 	started := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	lifetime := 10 * time.Minute
 	caKey, leafKey, otherKey := newTestKey(t), newTestKey(t), newTestKey(t)
 	ca := caKey.ca(t, nil, nil, 1, started.Add(-time.Hour))
 	other := otherKey.ca(t, nil, nil, 2, started.Add(-time.Hour))
-	fresh := leafKey.leaf(t, ca, caKey.PrivateKey, 3, started, "system:node:worker-0")
-	stale := leafKey.leaf(t, ca, caKey.PrivateKey, 4, started.Add(-time.Minute), "system:node:worker-1")
-	foreign := leafKey.leaf(t, other, otherKey.PrivateKey, 5, started.Add(time.Minute), "system:node:worker-1")
+	// Signed a minute after the rotation started, with the five-minute
+	// NotBefore backdate the kube-controller-manager applies: its NotBefore is
+	// older than startedAt, its issuance is not.
+	issuedAt := started.Add(time.Minute)
+	fresh := leafKey.leafBetween(t, ca, caKey.PrivateKey, 3,
+		issuedAt.Add(-5*time.Minute), issuedAt.Add(lifetime), "system:node:worker-0")
+	// Signed a minute before the rotation started.
+	before := started.Add(-time.Minute)
+	stale := leafKey.leafBetween(t, ca, caKey.PrivateKey, 4,
+		before.Add(-5*time.Minute), before.Add(lifetime), "system:node:worker-1")
+	foreign := leafKey.leafBetween(t, other, otherKey.PrivateKey, 5,
+		issuedAt.Add(-5*time.Minute), issuedAt.Add(lifetime), "system:node:worker-1")
 	csrs := []certificatesv1.CertificateSigningRequest{
 		csrFor(t, "worker-0", certificatesv1.KubeAPIServerClientKubeletSignerName, pemOf(t, fresh), "system:node:worker-0"),
-		// Issued before the rotation started: the node has not renewed yet.
+		// Signed before the rotation started: the node has not renewed yet.
 		csrFor(t, "worker-1", certificatesv1.KubeAPIServerClientKubeletSignerName, pemOf(t, stale), "system:node:worker-1"),
 		// A certificate of another signer never counts.
 		csrFor(t, "worker-1", certificatesv1.KubeAPIServerClientSignerName, pemOf(t, fresh), "system:node:worker-1"),
 		// A certificate of another CA never counts.
 		csrFor(t, "worker-1", certificatesv1.KubeAPIServerClientKubeletSignerName, pemOf(t, foreign), "system:node:worker-1"),
 	}
-	pending := PendingNodes([]string{"worker-1", "worker-0"}, csrs, started, pemOf(t, ca))
+	pending := PendingNodes([]string{"worker-1", "worker-0"}, csrs, started, pemOf(t, ca), lifetime)
 	if len(pending) != 1 || pending[0] != "worker-1" {
 		t.Fatalf("only worker-1 should still wait, got %v", pending)
 	}
-	if pending := PendingNodes(nil, csrs, started, nil); pending != nil {
+	if pending := PendingNodes(nil, csrs, started, nil, lifetime); pending != nil {
 		t.Fatalf("a Cluster without Nodes waits for none, got %v", pending)
 	}
 }

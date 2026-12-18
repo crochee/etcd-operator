@@ -195,13 +195,25 @@ func RotationDue(notAfter time.Time, rotateBefore time.Duration, now time.Time) 
 // signing request belongs to, when it is one this rotation may count: its
 // signer is the kubelet client signer, it carries a certificate issued at or
 // after startedAt, and, when ca is given, that certificate is signed by the
-// CA the rotation moved to.
-func KubeletNode(csr *certificatesv1.CertificateSigningRequest, startedAt time.Time, ca []byte) (string, bool) {
+// CA the rotation moved to. The kubelet CSR signer backdates a certificate's
+// NotBefore (by five minutes in Kubernetes) and sets its NotAfter to the
+// signing time plus the signing duration, so the certificate was issued at
+// NotAfter less lifetime - NotBefore would mark a certificate signed right
+// after startedAt as older than the rotation. A zero lifetime falls back to
+// NotBefore.
+func KubeletNode(csr *certificatesv1.CertificateSigningRequest, startedAt time.Time, ca []byte, lifetime time.Duration) (string, bool) {
 	if csr == nil || csr.Spec.SignerName != certificatesv1.KubeAPIServerClientKubeletSignerName || len(csr.Status.Certificate) == 0 {
 		return "", false
 	}
 	certificate, err := FirstCertificate(csr.Status.Certificate)
-	if err != nil || certificate.NotBefore.Before(startedAt) {
+	if err != nil {
+		return "", false
+	}
+	issuedAt := certificate.NotBefore
+	if lifetime > 0 {
+		issuedAt = certificate.NotAfter.Add(-lifetime)
+	}
+	if issuedAt.Before(startedAt) {
 		return "", false
 	}
 	if len(ca) > 0 {
@@ -226,13 +238,14 @@ func KubeletNode(csr *certificatesv1.CertificateSigningRequest, startedAt time.T
 // PendingNodes returns the Nodes that have not had a kubelet client
 // certificate issued since startedAt, in the order of their names. ca, when
 // given, is the CA the rotation moved to: only certificates it signed count.
-func PendingNodes(nodes []string, csrs []certificatesv1.CertificateSigningRequest, startedAt time.Time, ca []byte) []string {
+// lifetime is the signing duration the kubelet certificates were issued with.
+func PendingNodes(nodes []string, csrs []certificatesv1.CertificateSigningRequest, startedAt time.Time, ca []byte, lifetime time.Duration) []string {
 	if len(nodes) == 0 {
 		return nil
 	}
 	done := map[string]bool{}
 	for i := range csrs {
-		if name, ok := KubeletNode(&csrs[i], startedAt, ca); ok {
+		if name, ok := KubeletNode(&csrs[i], startedAt, ca, lifetime); ok {
 			done[name] = true
 		}
 	}
