@@ -246,16 +246,27 @@ func (p *pass) ensureClaims(ctx context.Context) (bool, stage, error) {
 		}
 		claim := &corev1.PersistentVolumeClaim{}
 		name := member.Name + dataSuffix
+		// A member etcd lists before (or still lists) whose claim is gone or
+		// being deleted lost its data. That is the repair step's to replace:
+		// waiting here for the claim to go would deadlock, because the Pod
+		// that holds the claim is deleted by the repair itself.
+		listed := p.entry(member) != nil
+		if !listed {
+			_, listed = memberOf(p.status.Members, member.Name)
+		}
 		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, claim); {
 		case err == nil:
 			if !claim.DeletionTimestamp.IsZero() {
+				if listed {
+					continue
+				}
 				return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the old claim %s to go before recreating it", name), nil
 			}
 			continue
 		case !apierrors.IsNotFound(err):
 			return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
 		}
-		if p.entry(member) != nil {
+		if listed {
 			// The member is listed but its claim is gone: data loss.
 			continue
 		}

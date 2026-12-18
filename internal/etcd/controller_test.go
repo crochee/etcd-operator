@@ -342,6 +342,45 @@ func requestFor(object client.Object) ctrl.Request {
 	return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(object)}
 }
 
+// A listed member whose claim is being deleted is data loss: the repair must
+// replace the member even though the Pod still mounts the claim (and the
+// PVC protection finalizer keeps it alive until that Pod is deleted).
+func TestListedMemberWithTerminatingClaimIsReplaced(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	victim := memberByName(t, members, "east-0")
+	claim := h.claim(victim)
+	if claim == nil {
+		t.Fatal("east-0 has no claim")
+	}
+	claim.Finalizers = append(claim.Finalizers, "kubernetes.io/pvc-protection")
+	if err := h.client.Update(context.Background(), claim); err != nil {
+		t.Fatalf("adding the PVC protection finalizer: %v", err)
+	}
+	if err := h.client.Delete(context.Background(), claim); err != nil {
+		t.Fatalf("deleting the claim: %v", err)
+	}
+	h.protocol.calls = nil
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member := memberByName(t, h.members(cluster), "east-0")
+	if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing && member.DeletionTimestamp.IsZero() {
+		t.Fatalf("the member should be Replacing, got phase %q deleting %v (status %+v)",
+			member.Status.Phase, !member.DeletionTimestamp.IsZero(), cluster.Status.Conditions)
+	}
+	if h.callCount("Remove") == 0 {
+		t.Error("the member should have been removed from etcd")
+	}
+	// Once the old Pod and claim are gone the same ordinal comes back Ready.
+	cluster, after := h.settle(cluster)
+	if len(after) != 3 || !h.allReady(cluster) {
+		t.Errorf("the cluster should settle Ready with 3 members, got %d members, status %+v", len(after), cluster.Status)
+	}
+	if h.claim(memberByName(t, after, "east-0")) == nil {
+		t.Error("the replacement should have a new claim")
+	}
+}
+
 // A one-member cluster whose Pod is rolled or gone has no quorum to answer
 // with: the Pod of a member etcd listed before must come back even while
 // etcd is unreachable, or the cluster could never answer again.
