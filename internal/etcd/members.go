@@ -294,13 +294,26 @@ func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
 		bootstrap := entry == nil && p.isSeedBootstrap(member)
 		listed := entry != nil
 		if !listed && !bootstrap {
-			if _, known := memberOf(p.status.Members, member.Name); !known || !p.live {
+			// A member etcd listed before (its name is in the status) gets
+			// its Pod back even while etcd does not answer: a rolled or
+			// crashed member of a one-member cluster is the only way etcd
+			// answers again. A member never listed yet waits for etcd.
+			if _, known := memberOf(p.status.Members, member.Name); !known {
 				continue
 			}
 		}
 		role := etcdv1alpha1.EtcdRoleLearner
-		if bootstrap || (entry != nil && !entry.Learner) {
+		switch {
+		case bootstrap:
 			role = etcdv1alpha1.EtcdRoleVoter
+		case entry != nil:
+			if !entry.Learner {
+				role = etcdv1alpha1.EtcdRoleVoter
+			}
+		default:
+			if known, ok := memberOf(p.status.Members, member.Name); ok && known.State == etcdv1alpha1.EtcdMemberVoter {
+				role = etcdv1alpha1.EtcdRoleVoter
+			}
 		}
 		pod := &corev1.Pod{}
 		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {

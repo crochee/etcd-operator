@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -69,6 +70,8 @@ func TestBootstrapAndScaleUpThroughLearners(t *testing.T) {
 		}
 	}
 }
+
+var errUnreachable = errors.New("etcd is unreachable")
 
 func memberNames(members []etcdv1alpha1.EtcdMember) []string {
 	names := make([]string, 0, len(members))
@@ -337,6 +340,39 @@ func TestOrphanedMemberFinalizerIsReleased(t *testing.T) {
 
 func requestFor(object client.Object) ctrl.Request {
 	return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(object)}
+}
+
+// A one-member cluster whose Pod is rolled or gone has no quorum to answer
+// with: the Pod of a member etcd listed before must come back even while
+// etcd is unreachable, or the cluster could never answer again.
+func TestKnownMemberPodIsRecreatedWhileEtcdIsUnreachable(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 1)
+	seed := memberByName(t, members, "east-0")
+	pod := h.pod(seed)
+	if pod == nil {
+		t.Fatal("the seed should have a Pod")
+	}
+	if err := h.client.Delete(context.Background(), pod, client.GracePeriodSeconds(0)); err != nil {
+		t.Fatalf("deleting the seed Pod: %v", err)
+	}
+	// With the only member gone, etcd cannot list anything.
+	h.protocol.mu.Lock()
+	h.protocol.failures["Members"] = errUnreachable
+	h.protocol.mu.Unlock()
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	if h.pod(memberByName(t, h.members(cluster), "east-0")) == nil {
+		t.Fatal("the Pod of the known member must be recreated while etcd is unreachable")
+	}
+	// Once etcd answers again the cluster settles.
+	h.protocol.mu.Lock()
+	delete(h.protocol.failures, "Members")
+	h.protocol.mu.Unlock()
+	cluster, after := h.settle(cluster)
+	if len(after) != 1 || !h.allReady(cluster) {
+		t.Errorf("the cluster should settle Ready with one member, got %+v", cluster.Status)
+	}
 }
 
 func TestDeleteSecretsOnClusterDeletion(t *testing.T) {
