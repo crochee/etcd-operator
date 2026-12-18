@@ -21,3 +21,8 @@ this box failed at `kind load docker-image` (containerd content-digest error
 on the node's image store). `deploy/kind/load-image.sh` adds the docker-save +
 `ctr images import --platform linux/amd64` fallback used by kcm; the run on
 kind is still unverified locally.
+
+**Verified:** `make e2e` passed on kind (`TestEtcdClusterLifecycleOnKind`,
+202s): 3-member bootstrap, scale to 5 and back to 3, version roll to 3.7.1,
+Paused, deletion cascade; the loader fallback (`deploy/kind/load-image.sh`)
+loads the multi-arch images into the node.
