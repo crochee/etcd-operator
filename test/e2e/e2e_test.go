@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,7 +158,9 @@ func waitReady(t *testing.T, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
 				voters++
 			}
 		}
-		if ready && voters == replicas && len(stored.Status.Members) == replicas && stored.Status.Version == version {
+		// etcd reports its version as 3.7.0 while the spec tag is 3.7.0-0.
+		if ready && voters == replicas && len(stored.Status.Members) == replicas &&
+			strings.TrimSuffix(stored.Status.Version, "-0") == strings.TrimSuffix(version, "-0") {
 			var members etcdv1alpha1.EtcdMemberList
 			if err := c.List(context.Background(), &members, client.InNamespace(cluster.Namespace),
 				client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
