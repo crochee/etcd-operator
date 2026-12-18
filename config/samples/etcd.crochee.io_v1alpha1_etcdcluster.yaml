@@ -1,0 +1,11 @@
+# An EtcdCluster with every default: three members of etcd 3.7.0, a 1Gi claim
+# each from the default StorageClass, and a CA the operator builds.
+apiVersion: etcd.crochee.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: etcd-sample
+  namespace: etcd-operator-system
+spec:
+  version: 3.7.0-0
+  storage:
+    size: 1Gi

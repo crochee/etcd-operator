@@ -1,0 +1,10 @@
+# Everything etcd-operator needs on a cluster, in dependency order: the CRDs
+# before the controller that reconciles them. `make deploy` applies it with the
+# image tag IMG_TAG.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: etcd-operator-system
+resources:
+  - ../crd
+  - ../rbac
+  - ../manager

@@ -1,0 +1,73 @@
+package etcd
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+// TestClusterRoleGrantsWhatTheOperatorNeeds pins the generated ClusterRole to
+// the verbs the reconciler issues: every rule is read from the manifest `make
+// manifests` writes, and the verbs are checked against the protocol and PKI
+// operations of a pass.
+func TestClusterRoleGrantsWhatTheOperatorNeeds(t *testing.T) {
+	data, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "cluster_role.yaml"))
+	if err != nil {
+		t.Fatalf("reading the ClusterRole: %v", err)
+	}
+	type rule struct {
+		APIGroups []string `json:"apiGroups"`
+		Resources []string `json:"resources"`
+		Verbs     []string `json:"verbs"`
+	}
+	var role struct {
+		Rules []rule `json:"rules"`
+	}
+	if err := yaml.Unmarshal(data, &role); err != nil {
+		t.Fatalf("parsing the ClusterRole: %v", err)
+	}
+	grants := func(group, resource, verb string) bool {
+		for _, r := range role.Rules {
+			if !slices.Contains(r.APIGroups, group) || !slices.Contains(r.Resources, resource) {
+				continue
+			}
+			if slices.Contains(r.Verbs, verb) || slices.Contains(r.Verbs, "*") {
+				return true
+			}
+		}
+		return false
+	}
+	for _, r := range role.Rules {
+		if slices.Contains(r.Verbs, "*") {
+			t.Errorf("the operator ClusterRole must not grant * verbs: %+v", r)
+		}
+	}
+	want := []struct{ group, resource, verb string }{
+		{"etcd.crochee.io", "etcdclusters", "get"},
+		{"etcd.crochee.io", "etcdclusters", "patch"},
+		{"etcd.crochee.io", "etcdclusters/status", "patch"},
+		{"etcd.crochee.io", "etcdmembers", "create"},
+		{"etcd.crochee.io", "etcdmembers", "delete"},
+		{"etcd.crochee.io", "etcdmembers", "patch"},
+		{"etcd.crochee.io", "etcdmembers/status", "patch"},
+		{"", "services", "patch"},
+		{"", "configmaps", "patch"},
+		{"", "pods", "delete"},
+		{"", "pods", "patch"},
+		{"", "persistentvolumeclaims", "create"},
+		{"", "secrets", "get"},
+		{"", "secrets", "delete"},
+		{"policy", "poddisruptionbudgets", "patch"},
+		{"cert-manager.io", "issuers", "patch"},
+		{"cert-manager.io", "certificates", "patch"},
+		{"cert-manager.io", "certificates/status", "patch"},
+	}
+	for _, w := range want {
+		if !grants(w.group, w.resource, w.verb) {
+			t.Errorf("the ClusterRole should grant %q on %s/%s", w.verb, w.group, w.resource)
+		}
+	}
+}

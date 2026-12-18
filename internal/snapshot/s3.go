@@ -1,0 +1,249 @@
+// Package snapshot downloads an S3 object with a stdlib SigV4 GET and restores
+// it into an etcd data directory with etcdutl.
+package snapshot
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+const (
+	// emptyPayloadSHA256 is the SHA-256 of an empty request body, signed by a GET.
+	emptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	// maxErrorBody bounds how much of a non-200 response body an error carries.
+	maxErrorBody = 64 << 10
+	// responseHeaderTimeout bounds waiting for the response headers; the caller's
+	// context bounds the rest of the transfer.
+	responseHeaderTimeout = 30 * time.Second
+)
+
+// S3Config names one object and how to reach it.
+type S3Config struct {
+	Bucket, Key, Endpoint, Region              string // Endpoint empty = AWS S3 in Region
+	AccessKeyID, SecretAccessKey, SessionToken string
+}
+
+// ObjectURL returns the request URL: virtual-hosted
+// https://<bucket>.s3.<region>.amazonaws.com/<escaped key> when Endpoint is
+// empty, otherwise path-style <endpoint>/<bucket>/<escaped key>.
+func ObjectURL(cfg S3Config) (string, error) {
+	if cfg.Bucket == "" {
+		return "", errors.New("s3: bucket is empty")
+	}
+	if cfg.Key == "" {
+		return "", errors.New("s3: key is empty")
+	}
+	region := cfg.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	keyPath := escapeKey(cfg.Key)
+	if cfg.Endpoint == "" {
+		return "https://" + awsEscape(cfg.Bucket) + ".s3." + region + ".amazonaws.com/" + keyPath, nil
+	}
+	u, err := url.Parse(cfg.Endpoint)
+	if err != nil {
+		return "", fmt.Errorf("s3: endpoint %q: %w", cfg.Endpoint, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", fmt.Errorf("s3: endpoint %q must be an http or https URL with a host", cfg.Endpoint)
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("s3: endpoint %q must not carry a query or fragment", cfg.Endpoint)
+	}
+	base := strings.TrimRight(u.EscapedPath(), "/")
+	return u.Scheme + "://" + u.Host + base + "/" + awsEscape(cfg.Bucket) + "/" + keyPath, nil
+}
+
+// Download streams the object into w with a SigV4 signed GET.
+func Download(ctx context.Context, cfg S3Config, caCert []byte, w io.Writer) error {
+	if ctx == nil {
+		return errors.New("s3: nil context")
+	}
+	if w == nil {
+		return errors.New("s3: nil writer")
+	}
+	rawURL, err := ObjectURL(cfg)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return fmt.Errorf("s3: build request: %w", err)
+	}
+	signRequest(req, cfg, time.Now().UTC())
+
+	transport, err := newTransport(caCert)
+	if err != nil {
+		return err
+	}
+	defer transport.CloseIdleConnections()
+
+	client := &http.Client{
+		Transport: transport,
+		// S3 does not need redirects, and following one would lose the signature.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("s3: GET %s: %w", req.URL.Redacted(), err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+		closeErr := resp.Body.Close()
+		if readErr != nil {
+			return errors.Join(
+				fmt.Errorf("s3: GET %s: %s: read error body: %w", req.URL.Redacted(), resp.Status, readErr),
+				closeErr,
+			)
+		}
+		statusErr := fmt.Errorf("s3: GET %s: %s: %s", req.URL.Redacted(), resp.Status, strings.TrimSpace(string(body)))
+		return errors.Join(statusErr, closeErr)
+	}
+	if _, err := io.Copy(w, resp.Body); err != nil {
+		closeErr := resp.Body.Close()
+		return errors.Join(fmt.Errorf("s3: stream %s: %w", req.URL.Redacted(), err), closeErr)
+	}
+	if err := resp.Body.Close(); err != nil {
+		return fmt.Errorf("s3: close response body: %w", err)
+	}
+	return nil
+}
+
+// signRequest adds the SigV4 headers, including Authorization, to an S3 GET.
+func signRequest(req *http.Request, cfg S3Config, now time.Time) {
+	amzDate := now.UTC().Format("20060102T150405Z")
+	date := now.UTC().Format("20060102")
+	region := cfg.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+
+	req.Header.Set("X-Amz-Date", amzDate)
+	req.Header.Set("X-Amz-Content-Sha256", emptyPayloadSHA256)
+
+	names := []string{"host", "x-amz-content-sha256", "x-amz-date"}
+	values := map[string]string{
+		"host":                 req.URL.Host,
+		"x-amz-content-sha256": emptyPayloadSHA256,
+		"x-amz-date":           amzDate,
+	}
+	if cfg.SessionToken != "" {
+		req.Header.Set("X-Amz-Security-Token", cfg.SessionToken)
+		names = append(names, "x-amz-security-token")
+		values["x-amz-security-token"] = cfg.SessionToken
+	}
+
+	var canonicalHeaders strings.Builder
+	for _, name := range names {
+		canonicalHeaders.WriteString(name)
+		canonicalHeaders.WriteByte(':')
+		canonicalHeaders.WriteString(values[name])
+		canonicalHeaders.WriteByte('\n')
+	}
+	signedHeaders := strings.Join(names, ";")
+	canonicalRequest := strings.Join([]string{
+		http.MethodGet,
+		req.URL.EscapedPath(),
+		"",
+		canonicalHeaders.String(),
+		signedHeaders,
+		emptyPayloadSHA256,
+	}, "\n")
+
+	scope := date + "/" + region + "/s3/aws4_request"
+	stringToSign := strings.Join([]string{
+		"AWS4-HMAC-SHA256",
+		amzDate,
+		scope,
+		sha256Hex(canonicalRequest),
+	}, "\n")
+
+	dateKey := hmacSHA256([]byte("AWS4"+cfg.SecretAccessKey), date)
+	regionKey := hmacSHA256(dateKey, region)
+	serviceKey := hmacSHA256(regionKey, "s3")
+	signingKey := hmacSHA256(serviceKey, "aws4_request")
+	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
+
+	req.Header.Set("Authorization", "AWS4-HMAC-SHA256 Credential="+cfg.AccessKeyID+"/"+scope+
+		", SignedHeaders="+signedHeaders+
+		", Signature="+signature)
+}
+
+func sha256Hex(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func hmacSHA256(key []byte, data string) []byte {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(data))
+	return mac.Sum(nil)
+}
+
+// awsEscape percent-encodes s as RFC 3986 requires for SigV4, keeping only
+// unreserved characters.
+func awsEscape(s string) string {
+	const upperHex = "0123456789ABCDEF"
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := range len(s) {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			(c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(upperHex[c>>4])
+		b.WriteByte(upperHex[c&0x0f])
+	}
+	return b.String()
+}
+
+func escapeKey(key string) string {
+	segments := strings.Split(key, "/")
+	for i := range segments {
+		segments[i] = awsEscape(segments[i])
+	}
+	return strings.Join(segments, "/")
+}
+
+func newTransport(caCert []byte) (*http.Transport, error) {
+	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if len(caCert) > 0 {
+		roots, err := x509.SystemCertPool()
+		if err != nil || roots == nil {
+			roots = x509.NewCertPool()
+		}
+		if !roots.AppendCertsFromPEM(caCert) {
+			return nil, errors.New("s3: CA certificate is not valid PEM")
+		}
+		tlsConfig.RootCAs = roots
+	}
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           dialer.DialContext,
+		ForceAttemptHTTP2:     true,
+		TLSClientConfig:       tlsConfig,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: responseHeaderTimeout,
+		ExpectContinueTimeout: time.Second,
+		IdleConnTimeout:       90 * time.Second,
+	}, nil
+}

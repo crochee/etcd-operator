@@ -1,0 +1,57 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: etcd-operator
+  labels:
+    app.kubernetes.io/name: etcd-operator
+    app.kubernetes.io/part-of: etcd-operator
+spec:
+  # Leader election (always on) lets replicas grow past one.
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: etcd-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: etcd-operator
+        app.kubernetes.io/part-of: etcd-operator
+    spec:
+      serviceAccountName: etcd-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: etcd-operator
+          image: ghcr.io/crochee/etcd-operator:dev
+          args:
+            - -leader-election-namespace=etcd-operator-system
+            - -snapshot-agent-image=ghcr.io/crochee/etcd-operator:dev
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: health
+              containerPort: 8081
+            - name: metrics
+              containerPort: 8080
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi

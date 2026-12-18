@@ -1,0 +1,265 @@
+package etcd
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	corev1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/yaml"
+
+	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+)
+
+// etcdScheme knows the Kubernetes types, the etcd.crochee.io types and the cert-manager
+// types the controllers of an EtcdCluster write, so that clients can address
+// them and owner references can be set.
+var etcdScheme = func() *runtime.Scheme {
+	s := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(s))
+	utilruntime.Must(etcdv1alpha1.AddToScheme(s))
+	utilruntime.Must(certmanagerv1.AddToScheme(s))
+	return s
+}()
+
+// One management control plane serves the whole package: installing the CRDs
+// is the expensive part of envtest, and every test works on objects named
+// after itself.
+var testEnv *envtest.Environment
+var testCfg *rest.Config
+
+func TestMain(m *testing.M) {
+	if _, set := os.LookupEnv("KUBEBUILDER_ASSETS"); !set {
+		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set; run `make test` or `make test-envtest`")
+		os.Exit(1)
+	}
+	logf.SetLogger(zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true)))
+
+	testEnv = &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		CRDs:                  certManagerCRDs(),
+	}
+	var err error
+	if testCfg, err = testEnv.Start(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to start the envtest control plane: %v\n", err)
+		os.Exit(1)
+	}
+
+	code := m.Run()
+	if err := testEnv.Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
+		os.Exit(1)
+	}
+	os.Exit(code)
+}
+
+// certManagerCRDs returns the CRDs of cert-manager that the operator writes
+// to, exactly as the dependency ships them: the control plane has to know
+// their schema to store an Issuer or a Certificate, and to judge one.
+func certManagerCRDs() []*apiextensionsv1.CustomResourceDefinition {
+	// The module directory is where `go list` says it is; the tests run under
+	// the module that requires cert-manager.
+	dir, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/cert-manager/cert-manager").Output()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "finding the cert-manager module: %v\n", err)
+		os.Exit(1)
+	}
+	files := []string{"cert-manager.io_issuers.yaml", "cert-manager.io_certificates.yaml"}
+	crds := make([]*apiextensionsv1.CustomResourceDefinition, 0, len(files))
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(dir)), "deploy", "crds", file))
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "reading the cert-manager CRD %s: %v\n", file, err)
+			os.Exit(1)
+		}
+		crd := &apiextensionsv1.CustomResourceDefinition{}
+		if err := yaml.Unmarshal(data, crd); err != nil {
+			fmt.Fprintf(os.Stderr, "parsing the cert-manager CRD %s: %v\n", file, err)
+			os.Exit(1)
+		}
+		crds = append(crds, crd)
+	}
+	return slices.Clip(crds)
+}
+
+// deletion is one Delete call made through the counting client: what went,
+// and how Kubernetes was asked to propagate it.
+type deletion struct {
+	kind        string
+	name        string
+	propagation metav1.DeletionPropagation
+}
+
+// writeCounter counts every call made through a client that reaches etcd as a
+// create, update, patch or delete, on the main resource and on subresources;
+// the deletions it records with their propagation policy.
+type writeCounter struct {
+	writes  int
+	deletes []deletion
+	funcs   interceptor.Funcs
+}
+
+func newWriteCounter() *writeCounter {
+	w := &writeCounter{}
+	count := func(err error) error {
+		w.writes++
+		return err
+	}
+	w.funcs = interceptor.Funcs{
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			return count(c.Create(ctx, obj, opts...))
+		},
+		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			return count(c.Update(ctx, obj, opts...))
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			return count(c.Patch(ctx, obj, patch, opts...))
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			options := &client.DeleteOptions{}
+			for _, opt := range opts {
+				opt.ApplyToDelete(options)
+			}
+			propagation := metav1.DeletionPropagation("")
+			if options.PropagationPolicy != nil {
+				propagation = *options.PropagationPolicy
+			}
+			w.deletes = append(w.deletes, deletion{kind: fmt.Sprintf("%T", obj), name: obj.GetName(), propagation: propagation})
+			return count(c.Delete(ctx, obj, opts...))
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, subResource string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			return count(c.SubResource(subResource).Update(ctx, obj, opts...))
+		},
+		SubResourcePatch: func(ctx context.Context, c client.Client, subResource string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			return count(c.SubResource(subResource).Patch(ctx, obj, patch, opts...))
+		},
+	}
+	return w
+}
+
+// newClient returns a client talking straight to the envtest API server, so
+// every read sees the writes that precede it. counter, when given, counts its
+// writes.
+func newClient(t *testing.T, counter *writeCounter) client.Client {
+	t.Helper()
+	c, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
+	if err != nil {
+		t.Fatalf("creating client: %v", err)
+	}
+	if counter != nil {
+		return interceptor.NewClient(c, counter.funcs)
+	}
+	return c
+}
+
+// maxObjectName is the length the name of a test's objects must fit in: an
+// EtcdCluster name is at most 53 characters.
+const maxObjectName = 53
+
+// objectName returns a name valid for an EtcdCluster, unique to the test that
+// asks for it: its own name, with subtests telling them apart, reduced to the
+// characters a name allows.
+func objectName(t *testing.T) string {
+	t.Helper()
+	name := []byte(strings.ToLower(t.Name()))
+	for i, c := range name {
+		isAlnum := c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		if !isAlnum && c != '-' {
+			name[i] = '-'
+		}
+	}
+	// The subtest is the telling part of a long name, so the start gives way.
+	if len(name) > maxObjectName {
+		name = name[len(name)-maxObjectName:]
+	}
+	return strings.Trim(string(name), "-")
+}
+
+// newNamespace creates a namespace unique to the test that asks for it, and
+// returns its name.
+func newNamespace(t *testing.T, c client.Client) string {
+	t.Helper()
+	name := objectName(t)
+	if err := c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
+		t.Fatalf("creating namespace %s: %v", name, err)
+	}
+	return name
+}
+
+// invalidFields returns the fields an admission error blames, failing the test
+// when the error is not an Invalid one.
+func invalidFields(t *testing.T, err error) []string {
+	t.Helper()
+	if !apierrors.IsInvalid(err) {
+		t.Fatalf("expected an Invalid admission error, got %v", err)
+	}
+	var fields []string
+	for _, cause := range err.(apierrors.APIStatus).Status().Details.Causes {
+		fields = append(fields, cause.Field)
+	}
+	return fields
+}
+
+// unstructuredOf returns an unstructured object of the kind with nothing but
+// its identity, in the namespace: fit as the target of a Get.
+func unstructuredOf(kind, namespace, name string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": etcdv1alpha1.GroupVersion.String(),
+		"kind":       kind,
+		"metadata":   map[string]any{"name": name, "namespace": namespace},
+	}}
+}
+
+// newUnstructured builds an object of the kind with the given JSON spec. The
+// API server is the one to judge it: nothing is validated on the client side.
+func newUnstructured(t *testing.T, kind, namespace, name, spec string) *unstructured.Unstructured {
+	t.Helper()
+	object := unstructuredOf(kind, namespace, name)
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(spec), &parsed); err != nil {
+		t.Fatalf("test bug: spec %q is not JSON: %v", spec, err)
+	}
+	object.Object["spec"] = parsed
+	return object
+}
+
+// servedCRD returns the CRD called name, such as etcdclusters.etcd.crochee.io, as the
+// control plane serves it.
+func servedCRD(t *testing.T, name string) *apiextensionsv1.CustomResourceDefinition {
+	t.Helper()
+	schemeWithCRDs := runtime.NewScheme()
+	if err := apiextensionsv1.AddToScheme(schemeWithCRDs); err != nil {
+		t.Fatalf("building a scheme: %v", err)
+	}
+	c, err := client.New(testCfg, client.Options{Scheme: schemeWithCRDs})
+	if err != nil {
+		t.Fatalf("creating client: %v", err)
+	}
+	crd := &apiextensionsv1.CustomResourceDefinition{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: name}, crd); err != nil {
+		t.Fatalf("reading the CRD %s: %v", name, err)
+	}
+	return crd
+}

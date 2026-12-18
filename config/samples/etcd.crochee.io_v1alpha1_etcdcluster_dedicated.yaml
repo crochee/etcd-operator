@@ -1,0 +1,14 @@
+# An EtcdCluster whose certificates a cert-manager Issuer in its namespace
+# signs: the issuerRef cannot change once the cluster is created.
+apiVersion: etcd.crochee.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: cluster-sample-etcd
+  namespace: etcd-operator-system
+spec:
+  version: 3.7.0-0
+  storage:
+    size: 1Gi
+  ca:
+    issuerRef:
+      name: cluster-ca

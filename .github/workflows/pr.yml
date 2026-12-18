@@ -1,0 +1,28 @@
+name: pr
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        check: [fmt-vet-lint, manifests, test, vuln]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: fmt, vet and lint
+        if: matrix.check == 'fmt-vet-lint'
+        run: make fmt vet lint
+      - name: manifests are up to date
+        if: matrix.check == 'manifests'
+        run: make manifests && git diff --exit-code
+      - name: test
+        if: matrix.check == 'test'
+        run: make envtest-assets test
+      - name: govulncheck
+        if: matrix.check == 'vuln'
+        run: make vuln

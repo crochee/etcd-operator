@@ -1,0 +1,105 @@
+# etcd-operator
+
+`etcd-operator` 把 `EtcdCluster` 资源收敛成一组 etcd 成员：每个成员有独立的身份、PVC 和 Pod，扩容 learner 先行、缩容 quorum 预检、故障按 ordinal 替换、告警自动处置、可选的 S3 快照 bootstrap 恢复。它既能独立部署，也能作为库被 `kcm-operator` 内嵌进同一个进程。
+
+## Language
+
+**EtcdCluster**:
+`etcd.crochee.io` API 中的一个自定义资源，代表一个独立的 etcd 集群：`spec.replicas` 个成员，每个成员对应一个 `EtcdMember`、一个 Pod 和一个 PVC。
+_Avoid_: etcd statefulset, etcd group, 数据库集群
+
+**EtcdMember**:
+`EtcdCluster` 的一个成员，一个 CRD；名字固定为 `<cluster>-<ordinal>`（ordinal 从 0 开始），拥有自己的 Pod（同名）和 PVC（`<member>-data`）。删除它即要求在同一 ordinal 上用新身份替换它。
+_Avoid_: replica, etcd Pod, ordinal（单独使用）
+
+**Member ordinal**:
+`<cluster>-<ordinal>` 里的序号；同一 ordinal 的旧 `EtcdMember` 完全删除（finalizer 完成 `MemberRemove`、Pod 与 PVC 消失）后才创建同名新成员，使 DNS 名与 PVC 名稳定。
+_Avoid_: slot, index
+
+**Admin credential**:
+`<cluster>-admin` Secret：`tls.crt`/`tls.key` 是 `etcd-admin`（root 角色）的客户端证书与私钥，`ca.crt` 是信任包；`status.adminSecret` 指向它，`status.endpoints` 是客户端 Service。消费方用它自建用户与角色（`kcm` 的 `EtcdClient` 控制器就是这么做的）。
+_Avoid_: root password, admin key
+
+**Client CA Secret**:
+命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。
+_Avoid_: EtcdClient, consumer CR, trust secret
+
+**Finalizer hold**:
+当 `EtcdCluster` 上除本模块 finalizer 外还有别的 finalizer 时，本模块保持 etcd 集群继续服务、不拆成员；最后一个 finalizer 剩下才清理。需要集群存活的消费方（如 `kcm` 的 Cluster）以此持有集群。
+_Avoid_: InUse condition, deletion guard
+
+**Learner**:
+etcd 中只复制不投票的成员；每集群至多一个。扩容与替换都先 `MemberAddAsLearner`，由 etcd 在 `MemberPromote` 时按自身 Raft 进度判定是否可提升（未追上返回 learner-not-ready）。
+_Avoid_: learner voter, syncing member
+
+**Voter**:
+有投票权的成员；集群 quorum 是 voter 的多数。缩容前预检移除后仍有 quorum 的 voter 应答。
+_Avoid_: voting member
+
+**Quorum precheck**:
+任何移除或重启 voter 前，用实时查询的 voter 数与应答数判断操作后是否仍有多数应答；不满足则拒绝并报 `QuorumWouldBreak`。
+_Avoid_: quorum check（泛称时）
+
+**Scale-down victim**:
+缩容选中的成员：ordinal 最高且移除后仍不破 quorum 的那个；若它是 leader，先 best-effort `MoveLeader` 到最低 ordinal 的健康 voter。
+_Avoid_: victim（泛称时）
+
+**Roll**:
+版本、证书或 Pod 模板变化时逐个重建成员 Pod：先 follower（按 ordinal 升序）后 leader，leader 前先 `MoveLeader`，每次重建前做 quorum precheck，一次只动一个。
+_Avoid_: upgrade rollout（单独使用）
+
+**RecreateCount**:
+成员 Pod 未 Ready 时被重建的次数，存在 `EtcdMember.status.recreateCount`，删除 Pod 前写入、成员 Ready 时清零；达到 3 次改为替换（`Phase: Replacing`）。
+_Avoid_: restart count, retry count
+
+**Replacement**:
+把成员从 etcd 移除、等旧 Pod 与 PVC 消失后，在同一 ordinal 上以新身份（新 member ID）作为 learner 加入。数据丢失（PVC 消失）、CORRUPT 告警或连续三次重建失败会触发。
+_Avoid_: recreate（原地重建 Pod 时）, rejoin
+
+**Data loss**:
+成员 PVC 丢失或正在删除而 etcd 仍列出该成员；绝不让空数据目录以旧身份启动，直接替换。
+_Avoid_: missing PVC
+
+**Bootstrap seed**:
+cluster 的第一个成员（ordinal 0），以 `--initial-cluster-state=new` 独占形成单成员集群；其余成员一律以 `existing` 作为 learner 加入。
+_Avoid_: initial member, seed（单独使用）
+
+**Snapshot restore**:
+新集群的 bootstrap 路径：种子成员 Pod 的 initContainer 从 S3 兼容存储下载指定对象、`etcdutl snapshot restore` 后以单成员新集群启动（得到新的 cluster ID）；运行中的集群扩容只走 learner 追赶，不能用恢复快照加入。
+_Avoid_: snapshot seeding, learner snapshot
+
+**ClusterID latch**:
+`status.clusterID`：首次从 etcd 应答中取得后永久锁存；只有它为空时才会渲染 snapshot restore initContainer。
+_Avoid_: cluster id cache
+
+**Alarm remediation**:
+对 etcd 告警的自动处置：CORRUPT 抢占 NOSPACE，直接移除损坏成员并逐个成员 disarm；NOSPACE 依次 compact、逐成员 defragment（leader 最后、已完成不重做）、逐个成员 disarm；进度存在 `status.maintenance`。
+_Avoid_: alarm fix, defrag job
+
+**PDB**:
+每个 `EtcdCluster` 一个 PodDisruptionBudget，只选择 `etcd.crochee.io/role=voter` 的 Pod，`minAvailable = quorum(max(live voters, spec.replicas))`。
+_Avoid_: disruption budget（泛称时）
+
+**Paused**:
+`spec.paused=true` 时抑制所有变更动作，但继续刷新状态观测。
+_Avoid_: suspended, frozen
+
+**Live refresh**:
+每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入。
+_Avoid_: status cache, snapshot（指状态时）
+
+**Member Phase**:
+`EtcdMember.status.phase`：`Pending`、`Provisioning`、`Ready`、`Recreating`、`Replacing`、`Terminating`，在动作之前写入。
+_Avoid_: state（与 `status.state` 的 learner/voter 混淆时）
+
+**Operator embed**:
+`kcm-operator` 通过 `github.com/crochee/etcd-operator/controller` 把 etcd 控制器注册进自己的 manager，默认单进程运行；`--etcd-operator=external` 时不注册，由独立的 `etcd-operator` 接管。
+_Avoid_: sidecar, in-process mode
+
+**Trusted CA bundle**:
+`<cluster>-trusted-ca` ConfigMap：`ca.crt` 是成员校验客户端与 peer 的信任包（自建 CA 加所有 Client CA Secret 的证书），`own.crt` 是本集群自己的 CA 部分；`kcm` 读取这两个键。
+_Avoid_: CA configmap（泛称时）
+
+**CA rotation**:
+自建 CA 的 `EtcdCluster` 换根的三阶段：`Overlap`（新 CA 由旧 CA 签发、信任点持旧+新、叶子重签）、`Waiting`（等每个成员运行新证书与旧+新信任包）、`Complete`（只留新 CA、退役旧根）。由 `spec.ca.rotateBefore` 到期或注解 `etcd.crochee.io/rotate-ca` 触发，状态在 `status.ca.rotation`，条件 `CARotated`。
+_Avoid_: CA renewal, root rotation

@@ -1,0 +1,530 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: etcdclusters.etcd.crochee.io
+spec:
+  group: etcd.crochee.io
+  names:
+    kind: EtcdCluster
+    listKind: EtcdClusterList
+    plural: etcdclusters
+    shortNames:
+    - ec
+    singular: etcdcluster
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.version
+      name: Version
+      type: string
+    - jsonPath: .status.endpoints
+      name: Endpoint
+      type: string
+    - jsonPath: .status.adminSecret
+      name: Admin Secret
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          EtcdCluster is an etcd cluster of its own: as many members as spec.replicas,
+          each an EtcdMember with a Pod and a claim of its own, brought up from
+          nothing by the operator and kept apart from every other consumer.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              EtcdClusterSpec defines the desired state of an EtcdCluster.
+              The first rule judges a spec without replicas too, because the API server
+              checks every default, the default of replicas included, against the rules.
+            properties:
+              ca:
+                description: |-
+                  CA says who signs the certificates of the EtcdCluster. Left out, the
+                  operator builds a CA of the EtcdCluster's own.
+                properties:
+                  issuerRef:
+                    description: |-
+                      IssuerRef names the Issuer that signs them. Left out, the operator
+                      builds a CA of the EtcdCluster's own: a selfsigned Issuer, the root
+                      certificate and the CA Issuer signing with it, all in the namespace of
+                      the EtcdCluster. Either way cannot change once the EtcdCluster is
+                      created: every member was started trusting the CA it began with.
+                    properties:
+                      name:
+                        description: Name is the name of the Issuer, in the namespace
+                          of the EtcdCluster.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  rotateBefore:
+                    default: 8760h
+                    description: |-
+                      RotateBefore is how long before the CA of a self-CA EtcdCluster expires
+                      the operator starts rotating it. The CA is issued for ten years, so the
+                      default of a year leaves a year for the rotation to complete. A
+                      rotation also starts when the EtcdCluster carries the
+                      etcd.crochee.io/rotate-ca annotation. It has no effect on an EtcdCluster
+                      that names an IssuerRef: that CA is rotated with its Issuer.
+                    format: duration
+                    type: string
+                type: object
+              paused:
+                description: |-
+                  Paused suppresses every change the operator would make to the cluster;
+                  the status keeps being refreshed from what etcd reports.
+                type: boolean
+              replicas:
+                default: 3
+                description: |-
+                  Replicas is the number of members of the etcd cluster. It must be odd
+                  for etcd to keep quorum. Growing it adds members one at a time, each
+                  as a learner promoted once it has caught up; shrinking it removes the
+                  highest ordinal that keeps quorum, one at a time.
+                format: int32
+                maximum: 7
+                minimum: 1
+                type: integer
+              resources:
+                default: {}
+                description: |-
+                  Resources are what every member asks for. Left out, etcd's own
+                  requests and limits apply.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              snapshot:
+                description: |-
+                  Snapshot bootstraps a new EtcdCluster from one snapshot in S3-compatible
+                  storage. It applies once at bootstrap, to the seed member, and cannot
+                  change afterwards.
+                properties:
+                  s3:
+                    description: S3 is the snapshot object the seed member restores.
+                    properties:
+                      bucket:
+                        description: Bucket is the bucket holding the snapshot object.
+                        maxLength: 255
+                        minLength: 1
+                        type: string
+                      caCertSecret:
+                        description: |-
+                          CACertSecret names a Secret in the namespace of the EtcdCluster holding
+                          ca.crt under that key, the CA the snapshot endpoint is verified with
+                          when it is not signed by a public root.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      credentialsSecret:
+                        description: |-
+                          CredentialsSecret names a Secret in the namespace of the EtcdCluster
+                          holding accessKeyID and secretAccessKey, and optionally sessionToken,
+                          under those keys.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      endpoint:
+                        description: |-
+                          Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
+                          the region is used.
+                        pattern: ^https://.*$
+                        type: string
+                      key:
+                        description: |-
+                          Key is the key of the snapshot object in the bucket, as etcdctl
+                          snapshot save wrote it.
+                        maxLength: 1024
+                        minLength: 1
+                        type: string
+                      region:
+                        default: us-east-1
+                        description: |-
+                          Region is the AWS region of the bucket, and the region the request is
+                          signed for.
+                        type: string
+                    required:
+                    - bucket
+                    - credentialsSecret
+                    - key
+                    type: object
+                required:
+                - s3
+                type: object
+              storage:
+                description: Storage is the claim every member keeps its data on.
+                properties:
+                  size:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: Size is how much data every member may keep, such
+                      as 1Gi.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  storageClassName:
+                    description: |-
+                      StorageClassName is the StorageClass the claims are asked from. Left
+                      out, the default StorageClass of the cluster.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                required:
+                - size
+                type: object
+              version:
+                description: |-
+                  Version is the etcd version every member runs, as the tag of its image:
+                  3.7.0, or 3.7.0-0 the way Kubernetes names its own. Changing it rolls
+                  the members one at a time.
+                maxLength: 32
+                pattern: ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$
+                type: string
+            required:
+            - storage
+            - version
+            type: object
+            x-kubernetes-validations:
+            - fieldPath: .replicas
+              message: 'replicas must be an odd number: 1, 3, 5 or 7'
+              rule: '!has(self.replicas) || self.replicas % 2 == 1'
+            - fieldPath: .ca
+              message: ca.issuerRef cannot be added or removed once the EtcdCluster
+                is created
+              rule: (has(oldSelf.ca) && has(oldSelf.ca.issuerRef)) == (has(self.ca)
+                && has(self.ca.issuerRef))
+            - fieldPath: .ca
+              message: ca.issuerRef cannot be changed once the EtcdCluster is created
+              rule: '!has(self.ca) || !has(self.ca.issuerRef) || (has(oldSelf.ca)
+                && has(oldSelf.ca.issuerRef) && oldSelf.ca.issuerRef == self.ca.issuerRef)'
+            - message: ca.rotateBefore must be positive
+              rule: '!has(self.ca) || !has(self.ca.rotateBefore) || duration(self.ca.rotateBefore)
+                > duration(''0s'')'
+            - fieldPath: .storage
+              message: storage cannot be changed once the EtcdCluster is created
+              rule: '!has(oldSelf.storage) || (has(self.storage) && oldSelf.storage
+                == self.storage)'
+            - fieldPath: .snapshot
+              message: snapshot cannot be added, removed or changed once the EtcdCluster
+                is created
+              rule: has(oldSelf.snapshot) == has(self.snapshot) && (!has(self.snapshot)
+                || oldSelf.snapshot == self.snapshot)
+          status:
+            description: |-
+              EtcdClusterStatus defines the observed state of an EtcdCluster.
+              The operator is its only writer.
+            properties:
+              adminSecret:
+                description: |-
+                  AdminSecret is the name of the Secret in the namespace of the
+                  EtcdCluster holding the admin client certificate (tls.crt, tls.key) and
+                  the CA bundle (ca.crt) a client reaches the cluster with: the
+                  credential of the etcd-admin user, which holds the root role.
+                type: string
+              ca:
+                description: CA reports the Issuer that signs the certificates of
+                  the EtcdCluster.
+                properties:
+                  issuerRef:
+                    description: |-
+                      EtcdIssuerRef names an Issuer of cert-manager.io in the namespace of the
+                      EtcdCluster. There is no ClusterIssuer here: the key of the CA stays in the
+                      one namespace, and so does everything signed by it.
+                    properties:
+                      name:
+                        description: Name is the name of the Issuer, in the namespace
+                          of the EtcdCluster.
+                        maxLength: 63
+                        minLength: 1
+                        pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  rotation:
+                    description: Rotation reports the rotation of the CA of a self-CA
+                      EtcdCluster.
+                    properties:
+                      phase:
+                        description: Phase is the phase of the rotation.
+                        enum:
+                        - Overlap
+                        - Waiting
+                        - Complete
+                        type: string
+                      startedAt:
+                        description: StartedAt is when the rotation started.
+                        format: date-time
+                        type: string
+                    type: object
+                required:
+                - issuerRef
+                type: object
+              clusterID:
+                description: |-
+                  ClusterID is the etcd cluster ID, as a decimal string, latched from the
+                  first answer of a member and never cleared. While it is absent the
+                  cluster has not formed; a snapshot bootstrap restore is only ever
+                  rendered before it is set.
+                pattern: ^[0-9]+$
+                type: string
+              conditions:
+                description: |-
+                  Conditions report the EtcdCluster: Ready says whether the etcd cluster
+                  is up with every member; QuorumAtRisk says whether fewer voters are
+                  ready than a majority.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              endpoints:
+                description: |-
+                  Endpoints is where clients reach the etcd cluster: the client Service
+                  of the EtcdCluster.
+                type: string
+              maintenance:
+                description: Maintenance reports the progress of the alarm remediation
+                  under way.
+                properties:
+                  alarm:
+                    description: 'Alarm is the alarm being remediated: NOSPACE or
+                      CORRUPT.'
+                    type: string
+                  compactedRevision:
+                    description: |-
+                      CompactedRevision is the revision the NOSPACE compaction reached; it is
+                      absent until the compaction succeeded.
+                    format: int64
+                    type: integer
+                  defragmented:
+                    description: |-
+                      Defragmented lists the members defragmented for the current alarm, by
+                      name.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
+              members:
+                description: Members reports each member of the etcd cluster, by name.
+                items:
+                  description: |-
+                    EtcdClusterMember reports one member of the etcd cluster as the protocol
+                    lists it.
+                  properties:
+                    leader:
+                      description: Leader reports whether the member has the leadership
+                        of the etcd cluster.
+                      type: boolean
+                    memberID:
+                      description: |-
+                        MemberID is the ID etcd gave the member, as its decimal string. It is
+                        the member's identity for good, and it survives the Pod.
+                      pattern: ^[0-9]+$
+                      type: string
+                    name:
+                      description: 'Name is the name of the member''s EtcdMember and
+                        Pod: <etcdcluster>-<ordinal>.'
+                      type: string
+                    ready:
+                      description: Ready reports whether the member answers the etcd
+                        protocol.
+                      type: boolean
+                    state:
+                      description: State is the part the member takes in the consensus.
+                      enum:
+                      - Learner
+                      - Voter
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation the status
+                  was computed from.
+                format: int64
+                type: integer
+              phase:
+                description: Phase is the phase of the EtcdCluster's lifecycle.
+                enum:
+                - Pending
+                - Provisioning
+                - Ready
+                - Failed
+                type: string
+              version:
+                description: |-
+                  Version is the etcd version the cluster runs, as the leader reports
+                  it; spec.version until a member reports.
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: 'name must be at most 53 characters: the names of its members,
+            <name>-<ordinal>, are Pod hostnames of at most 63'
+          rule: size(self.metadata.name) <= 53
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -1,0 +1,118 @@
+package etcd
+
+import (
+	"fmt"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+)
+
+// EtcdImageRepository is the repository of the image every member runs,
+// tagged with the version of its EtcdCluster. The tag Kubernetes names for
+// etcd, 3.7.0-0, is the one kubeadm pulls, so a kind node holds it already.
+const EtcdImageRepository = "registry.k8s.io/etcd"
+
+// Image returns the image of the etcd version: the repository at the tag the
+// spec names.
+func Image(version string) string { return EtcdImageRepository + ":" + version }
+
+// The suffixes of the names of the objects an EtcdCluster owns, each appended
+// to its name, and of the claim of a member.
+const (
+	peerServiceSuffix   = "-peers"
+	clientServiceSuffix = "-client"
+	podTemplateSuffix   = "-pod-template"
+	trustedCASuffix     = etcdv1alpha1.EtcdTrustedCAConfigMapSuffix
+	bootstrapSuffix     = "-ca-bootstrap"
+	caSuffix            = "-ca"
+	caRotatingSuffix    = "-ca-rotating"
+	peerSuffix          = "-peer"
+	serverSuffix        = "-server"
+	adminSuffix         = "-admin"
+	dataSuffix          = "-data"
+)
+
+// The ports of an etcd member: peers on 2380, clients on 2379.
+const (
+	peerPort   = 2380
+	clientPort = 2379
+)
+
+// MemberName returns the name of the member of the EtcdCluster at ordinal:
+// <cluster>-<ordinal>. It is the name of the EtcdMember, the name its Pod
+// carries and the hostname etcd knows it by.
+func MemberName(cluster *etcdv1alpha1.EtcdCluster, ordinal int) string {
+	return fmt.Sprintf("%s-%d", cluster.Name, ordinal)
+}
+
+// MemberToken returns the initial-cluster token of the EtcdCluster: its
+// namespace, its name and its UID. It makes the cluster the only one these
+// members can ever have formed together.
+func MemberToken(cluster *etcdv1alpha1.EtcdCluster) string {
+	return fmt.Sprintf("%s-%s-%s", cluster.Namespace, cluster.Name, cluster.UID)
+}
+
+// The names under the EtcdCluster's name.
+func peerServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
+	return cluster.Name + peerServiceSuffix
+}
+func clientServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
+	return cluster.Name + clientServiceSuffix
+}
+func podTemplateName(cluster *etcdv1alpha1.EtcdCluster) string {
+	return cluster.Name + podTemplateSuffix
+}
+func trustedCAName(cluster *etcdv1alpha1.EtcdCluster) string {
+	return cluster.Name + trustedCASuffix
+}
+
+// peerDomain is the domain of the headless peer Service: every member is
+// reached on its name under it.
+func peerDomain(cluster *etcdv1alpha1.EtcdCluster) string {
+	return peerServiceName(cluster) + "." + cluster.Namespace + ".svc"
+}
+
+// PeerURL returns where the other members reach the member.
+func PeerURL(cluster *etcdv1alpha1.EtcdCluster, member string) string {
+	return fmt.Sprintf("https://%s.%s:%d", member, peerDomain(cluster), peerPort)
+}
+
+// ClientURL returns where clients reach the member.
+func ClientURL(cluster *etcdv1alpha1.EtcdCluster, member string) string {
+	return fmt.Sprintf("https://%s.%s:%d", member, peerDomain(cluster), clientPort)
+}
+
+// Endpoints returns where clients reach the etcd cluster: the client Service.
+func Endpoints(cluster *etcdv1alpha1.EtcdCluster) string {
+	return fmt.Sprintf("https://%s.%s.svc:%d", clientServiceName(cluster), cluster.Namespace, clientPort)
+}
+
+// objectMeta returns the metadata of an object the EtcdCluster owns inside
+// its namespace: named after the cluster and labelled for it. The controller
+// owner reference is set by own, on the object, once the builder is done.
+func objectMeta(cluster *etcdv1alpha1.EtcdCluster, name string) metav1.ObjectMeta {
+	return metav1.ObjectMeta{
+		Name:      name,
+		Namespace: cluster.Namespace,
+		Labels:    map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name},
+	}
+}
+
+// own makes object controlled by owner with SetControllerReference. The
+// owner has to be one the API server gave a UID, an object read from it: an
+// owner reference is that UID, and one set from a rendered object names
+// nothing, leaving the object uncollected when its owner goes. An owner
+// without a UID is refused.
+func own(owner client.Object, object metav1.Object, scheme *runtime.Scheme) error {
+	if owner.GetUID() == "" {
+		return fmt.Errorf("%T %s has no UID: only an object read from the API server can own another", owner, owner.GetName())
+	}
+	if err := controllerutil.SetControllerReference(owner, object, scheme); err != nil {
+		return fmt.Errorf("setting the owner reference of %s: %w", object.GetName(), err)
+	}
+	return nil
+}

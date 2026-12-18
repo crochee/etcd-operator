@@ -1,0 +1,89 @@
+// Package controller is the public entry to the etcd operator: a host such as
+// kcm-operator embeds the etcd reconciler in its own manager with
+// SetupWithManager, and the standalone binary uses the same entry.
+package controller
+
+import (
+	"fmt"
+	"time"
+
+	"go.uber.org/zap"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/crochee/etcd-operator/internal/etcd"
+)
+
+// Options are what the embedded etcd operator needs from its host manager.
+type Options struct {
+	// Client reads and writes the management cluster through the cache of the
+	// manager: the EtcdClusters, their EtcdMembers, the objects they own.
+	Client client.Client
+	// PKI reads and writes the Secrets, Issuers and Certificates of an
+	// EtcdCluster straight to the API server. Left nil, Client is used.
+	PKI client.Client
+	// Scheme knows the types whose owner references are set. Left nil,
+	// options.Scheme of the manager is used.
+	Scheme *runtime.Scheme
+	// Recorder records the events of the EtcdClusters. Left nil, the
+	// manager's event recorder is used.
+	Recorder events.EventRecorder
+	// Dial opens the etcd protocol. Left nil, the client/v3 dialer is used.
+	Dial etcd.DialFunc
+	// Now is the clock condition times count on; nil takes time.Now.
+	Now func() time.Time
+	// MemberReadyTimeout is how long a member may stay unanswered before its
+	// Pod is recreated. Zero takes the default (5m).
+	MemberReadyTimeout time.Duration
+	// MaxRecreates is how many Pod recreates a member gets before it is
+	// replaced. Zero takes the default (3).
+	MaxRecreates int32
+	// SnapshotAgentImage is the image holding the snapshot restore agent
+	// (this project's image): required only by a cluster with spec.snapshot.
+	SnapshotAgentImage string
+	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
+	// zero takes the default (4). One cluster always serializes its passes.
+	MaxConcurrentReconciles int
+}
+
+// SetupWithManager registers the single EtcdCluster reconciler and its
+// watches on mgr.
+func SetupWithManager(mgr ctrl.Manager, opts Options) error {
+	if opts.Client == nil {
+		return fmt.Errorf("the etcd operator needs a client")
+	}
+	pki := opts.PKI
+	if pki == nil {
+		pki = opts.Client
+	}
+	scheme := opts.Scheme
+	if scheme == nil {
+		scheme = mgr.GetScheme()
+	}
+	recorder := opts.Recorder
+	if recorder == nil {
+		recorder = mgr.GetEventRecorder("etcd-operator")
+	}
+	dial := opts.Dial
+	if dial == nil {
+		dial = etcd.Dialer(zap.NewNop())
+	}
+	reconciler := &etcd.EtcdClusterReconciler{Options: etcd.Options{
+		Client:                  opts.Client,
+		PKI:                     pki,
+		Scheme:                  scheme,
+		Recorder:                recorder,
+		Dial:                    dial,
+		Now:                     opts.Now,
+		MemberReadyTimeout:      opts.MemberReadyTimeout,
+		MaxRecreates:            opts.MaxRecreates,
+		SnapshotAgentImage:      opts.SnapshotAgentImage,
+		MaxConcurrentReconciles: opts.MaxConcurrentReconciles,
+	}}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("registering the EtcdCluster controller: %w", err)
+	}
+	return nil
+}

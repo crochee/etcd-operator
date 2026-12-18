@@ -1,0 +1,754 @@
+package etcd
+
+import (
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	"github.com/google/go-cmp/cmp"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+
+	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+)
+
+// The tests in this file judge the pure builders: what each object of an
+// EtcdCluster is made of, and what each member adds to it.
+
+// testScheme knows the types whose owner references the builders set.
+var testScheme = etcdScheme
+
+// testCluster is an EtcdCluster as the API server stores one: with a UID,
+// three members, a CA of its own, 1Gi claims.
+func testCluster() *etcdv1alpha1.EtcdCluster {
+	return &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "events", Namespace: "etcd-system", UID: types.UID("11111111-1111-1111-1111-111111111111")},
+		Spec: etcdv1alpha1.EtcdClusterSpec{
+			Version: "3.7.0-0", Replicas: 3,
+			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")},
+		},
+	}
+}
+
+// mustBuild returns what build made of the cluster, failing the test on an error.
+func mustBuild[T any](t *testing.T, build func(*etcdv1alpha1.EtcdCluster, *runtime.Scheme) (T, error)) T {
+	t.Helper()
+	object, err := build(testCluster(), testScheme)
+	if err != nil {
+		t.Fatalf("building: %v", err)
+	}
+	return object
+}
+
+// certificateSecrets returns the Secrets the certificates of the cluster are
+// issued into, as cert-manager writes them.
+func certificateSecrets() map[string]*corev1.Secret {
+	secrets := map[string]*corev1.Secret{}
+	for name, pair := range map[string][2]string{
+		"events-peer": {"peer.crt", "peer.key"}, "events-server": {"server.crt", "server.key"}, "events-admin": {"admin.crt", "admin.key"},
+	} {
+		secrets[name] = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "etcd-system"},
+			Data: map[string][]byte{"ca.crt": []byte("ca"), "tls.crt": []byte(pair[0]), "tls.key": []byte(pair[1])}}
+	}
+	return secrets
+}
+
+func TestRenderPeerServiceGivesEveryMemberAName(t *testing.T) {
+	service := mustBuild(t, PeerService)
+	if service.Name != "events-peers" || service.Namespace != "etcd-system" {
+		t.Errorf("the peer Service should be events-peers in etcd-system, got %s/%s", service.Namespace, service.Name)
+	}
+	if service.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
+		t.Errorf("the peer Service should carry the cluster label, got %v", service.Labels)
+	}
+	if service.Spec.ClusterIP != corev1.ClusterIPNone || !service.Spec.PublishNotReadyAddresses {
+		t.Error("the peer Service should be headless and publish the addresses of members that are not Ready")
+	}
+	ports := map[string]int32{}
+	for _, port := range service.Spec.Ports {
+		ports[port.Name] = port.Port
+	}
+	if diff := cmp.Diff(map[string]int32{"peer": 2380, "client": 2379}, ports); diff != "" {
+		t.Errorf("the peer Service should serve the peer and the client port, diff (-want +got):\n%s", diff)
+	}
+	if diff := cmp.Diff(map[string]string{etcdv1alpha1.EtcdClusterLabel: "events"}, service.Spec.Selector); diff != "" {
+		t.Errorf("the peer Service should select the members by their cluster label, diff (-want +got):\n%s", diff)
+	}
+	if owner := metav1.GetControllerOf(service); owner == nil || owner.Kind != "EtcdCluster" || owner.Name != "events" || owner.UID != testCluster().UID {
+		t.Errorf("the peer Service should be controlled by the EtcdCluster, got %+v", owner)
+	}
+}
+
+func TestRenderClientServiceIsWhereClientsLand(t *testing.T) {
+	service := mustBuild(t, ClientService)
+	if service.Name != "events-client" || service.Namespace != "etcd-system" || service.Spec.ClusterIP != "" {
+		t.Errorf("the client Service should be events-client with a ClusterIP of its own, got %s/%s with ClusterIP %q", service.Namespace, service.Name, service.Spec.ClusterIP)
+	}
+	if service.Spec.PublishNotReadyAddresses {
+		t.Error("the client Service should take traffic to Ready members only")
+	}
+	if len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Port != 2379 || service.Spec.Ports[0].Name != "client" {
+		t.Errorf("the client Service should serve the client port, got %+v", service.Spec.Ports)
+	}
+	if diff := cmp.Diff(map[string]string{etcdv1alpha1.EtcdClusterLabel: "events"}, service.Spec.Selector); diff != "" {
+		t.Errorf("the client Service should select the members by their cluster label, diff (-want +got):\n%s", diff)
+	}
+	if owner := metav1.GetControllerOf(service); owner == nil || owner.UID != testCluster().UID {
+		t.Errorf("the client Service should be controlled by the EtcdCluster, got %+v", owner)
+	}
+}
+
+// Every object the builders make is controlled by its owner, and the owner
+// reference carries the UID the API server gave it: an owner without one, a
+// rendered object for instance, names nothing and is refused.
+func TestObjectsRefuseAnOwnerWithoutUID(t *testing.T) {
+	cluster := testCluster()
+	cluster.UID = ""
+	if _, err := PeerService(cluster, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
+		t.Errorf("a UID-less EtcdCluster should be refused, got %v", err)
+	}
+	if _, err := PDB(cluster, 3, 3, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
+		t.Errorf("a UID-less EtcdCluster should be refused by the PDB, got %v", err)
+	}
+	if _, err := PeerService(testCluster(), testScheme); err != nil {
+		t.Fatalf("an EtcdCluster with a UID should do: %v", err)
+	}
+}
+
+// With no Issuer named, the CA of the EtcdCluster is built in its namespace:
+// a selfsigned Issuer signs the root certificate, and the CA Issuer signs with
+// what the root is issued into. The names mirror the Cluster CA's.
+func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
+	issuers, err := Issuers(testCluster(), testScheme)
+	if err != nil {
+		t.Fatalf("building the Issuers: %v", err)
+	}
+	if len(issuers) != 2 {
+		t.Fatalf("two Issuers should be built, got %+v", issuers)
+	}
+	bootstrap, ca := issuers[0], issuers[1]
+	if bootstrap.Name != "events-ca-bootstrap" || bootstrap.Spec.SelfSigned == nil {
+		t.Errorf("the first Issuer should be the selfsigned events-ca-bootstrap, got %+v", bootstrap)
+	}
+	if ca.Name != "events-ca" || ca.Spec.CA == nil || ca.Spec.CA.SecretName != "events-ca" {
+		t.Errorf("the second Issuer should be the CA Issuer events-ca signing with Secret events-ca, got %+v", ca)
+	}
+	for _, issuer := range issuers {
+		if owner := metav1.GetControllerOf(issuer); owner == nil || owner.UID != testCluster().UID {
+			t.Errorf("Issuer %s should be controlled by the EtcdCluster, got %+v", issuer.Name, owner)
+		}
+	}
+
+	certificates, err := Certificates(testCluster(), testScheme)
+	if err != nil {
+		t.Fatalf("building the Certificates: %v", err)
+	}
+	var names []string
+	for _, certificate := range certificates {
+		names = append(names, certificate.Name)
+	}
+	if diff := cmp.Diff([]string{"events-ca", "events-peer", "events-server", "events-admin"}, names); diff != "" {
+		t.Fatalf("the Certificates, the CA first, diff (-want +got):\n%s", diff)
+	}
+	root := certificates[0].Spec
+	if !root.IsCA || root.SecretName != "events-ca" || root.IssuerRef.Name != "events-ca-bootstrap" ||
+		root.CommonName != "etcd:events:ca" || root.Duration == nil || root.Duration.Duration < 10*365*24*time.Hour {
+		t.Errorf("the root should be a CA for etcd:events:ca good for ten years, issued into events-ca by the bootstrap Issuer, got %+v", root)
+	}
+	issuer := cmmeta.IssuerReference{Name: "events-ca", Kind: "Issuer", Group: "cert-manager.io"}
+	peer, server, admin := certificates[1].Spec, certificates[2].Spec, certificates[3].Spec
+	if peer.IssuerRef != issuer || server.IssuerRef != issuer || admin.IssuerRef != issuer {
+		t.Errorf("the peer, server and admin certificates should be issued by events-ca, got %+v", []cmmeta.IssuerReference{peer.IssuerRef, server.IssuerRef, admin.IssuerRef})
+	}
+	// Every member is reached by the other members on its name under the
+	// peer Service, and the wildcard covers the members there are.
+	for dns, want := range map[string][]string{"events-peers": {"events-peers", "events-peers.etcd-system.svc", "*.events-peers.etcd-system.svc", "localhost"},
+		"events-client": {"events-client", "events-client.etcd-system.svc", "*.events-peers.etcd-system.svc", "localhost"}} {
+		got := peer.DNSNames
+		if dns == "events-client" {
+			got = server.DNSNames
+		}
+		for _, name := range want {
+			if !slices.Contains(got, name) {
+				t.Errorf("the %s certificate should be valid for %s, got %v", dns, name, got)
+			}
+		}
+	}
+	if !slices.Equal(peer.IPAddresses, []string{"127.0.0.1"}) || !slices.Equal(server.IPAddresses, []string{"127.0.0.1"}) {
+		t.Errorf("the peer and server certificates should be valid on the loopback, for the probes, got %v and %v", peer.IPAddresses, server.IPAddresses)
+	}
+	if admin.CommonName != etcdv1alpha1.EtcdAdminUser || !slices.Contains(admin.Usages, certmanagerv1.UsageClientAuth) || len(admin.DNSNames) != 0 {
+		t.Errorf("the admin certificate should be a client certificate for %s, got %+v", etcdv1alpha1.EtcdAdminUser, admin)
+	}
+	for _, certificate := range certificates {
+		if certificate.Spec.SecretName != certificate.Name || certificate.Spec.SecretTemplate == nil ||
+			certificate.Spec.SecretTemplate.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
+			t.Errorf("Certificate %s should be issued into a Secret of its name labelled for the EtcdCluster, got %+v", certificate.Name, certificate.Spec)
+		}
+		if owner := metav1.GetControllerOf(certificate); owner == nil || owner.UID != testCluster().UID {
+			t.Errorf("Certificate %s should be controlled by the EtcdCluster, got %+v", certificate.Name, owner)
+		}
+	}
+}
+
+// An Issuer named is the one that signs: nothing of a CA is built, and every
+// certificate is issued by it.
+func TestRenderTheIssuerNamedIsTheOneThatSigns(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.CA = &etcdv1alpha1.EtcdCASpec{IssuerRef: &etcdv1alpha1.EtcdIssuerRef{Name: "cluster-ca"}}
+	issuers, err := Issuers(cluster, testScheme)
+	if err != nil || len(issuers) != 0 {
+		t.Errorf("no Issuer should be built where one is named, got %+v and %v", issuers, err)
+	}
+	certificates, err := Certificates(cluster, testScheme)
+	if err != nil {
+		t.Fatalf("building the Certificates: %v", err)
+	}
+	if len(certificates) != 3 {
+		t.Fatalf("three Certificates should be built, got %+v", certificates)
+	}
+	for _, certificate := range certificates {
+		if certificate.Spec.IssuerRef.Name != "cluster-ca" {
+			t.Errorf("Certificate %s should be issued by cluster-ca, got %+v", certificate.Name, certificate.Spec.IssuerRef)
+		}
+	}
+}
+
+// The Pod template is what the spec says, and nothing about a member: the
+// version names the image, the resources are the member's, the flags turn
+// authentication on and trust the bundle, and the identity is left to env
+// the member fills in.
+func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}
+	template := PodTemplate(cluster)
+	if template.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" || template.Labels[etcdv1alpha1.EtcdMemberLabel] != "" ||
+		template.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != "" {
+		t.Errorf("the template should be labelled for its EtcdCluster and for no member, got %v", template.Labels)
+	}
+	if template.Spec.AutomountServiceAccountToken == nil || *template.Spec.AutomountServiceAccountToken {
+		t.Error("a member Pod should not automount a service account token")
+	}
+	if len(template.Spec.Containers) != 1 || template.Spec.Containers[0].Name != "etcd" {
+		t.Fatalf("the template should hold the one etcd container, got %+v", template.Spec.Containers)
+	}
+	etcd := template.Spec.Containers[0]
+	if etcd.Image != "registry.k8s.io/etcd:3.7.0-0" {
+		t.Errorf("the member should run the image of its version, got %s", etcd.Image)
+	}
+	if diff := cmp.Diff(cluster.Spec.Resources, etcd.Resources); diff != "" {
+		t.Errorf("the member should get the resources of the spec, diff (-want +got):\n%s", diff)
+	}
+	assertLeastPrivilege(t, etcd.SecurityContext)
+	// Flags and their values are separate words; the line is compared whole.
+	line := " " + strings.Join(etcd.Args, " ") + " "
+	for _, flag := range []string{"--client-cert-auth ", "--trusted-ca-file /etc/etcd/ca/ca.crt ", "--peer-client-cert-auth ",
+		"--peer-trusted-ca-file /etc/etcd/ca/ca.crt ", "--name $(POD_NAME) ", "--initial-cluster $(INITIAL_CLUSTER) ",
+		"--initial-cluster-state $(INITIAL_CLUSTER_STATE) ", "--initial-cluster-token $(INITIAL_CLUSTER_TOKEN) ",
+		"--initial-advertise-peer-urls $(PEER_URL) ", "--advertise-client-urls $(CLIENT_URL) "} {
+		if !strings.Contains(line, " "+flag) {
+			t.Errorf("the etcd container should take %q, got %s", strings.TrimSpace(flag), line)
+		}
+	}
+	var mounts []string
+	for _, mount := range etcd.VolumeMounts {
+		mounts = append(mounts, mount.Name+" at "+mount.MountPath)
+	}
+	for _, mount := range []string{"peer at /etc/etcd/peer", "server at /etc/etcd/server", "admin at /etc/etcd/admin", "ca at /etc/etcd/ca", "data at /var/lib/etcd"} {
+		if !slices.Contains(mounts, mount) {
+			t.Errorf("the etcd container should mount %s, got %v", mount, mounts)
+		}
+	}
+	// The probes are the ones that tell a member waiting for its peers from
+	// one that serves: liveness asks for the status, readiness for health.
+	if etcd.LivenessProbe == nil || etcd.ReadinessProbe == nil || etcd.LivenessProbe.Exec == nil || etcd.ReadinessProbe.Exec == nil {
+		t.Fatal("the etcd container should have an exec liveness probe and an exec readiness probe")
+	}
+	if !slices.Contains(etcd.ReadinessProbe.Exec.Command, "health") || !slices.Contains(etcd.LivenessProbe.Exec.Command, "status") {
+		t.Errorf("readiness should ask for the health and liveness for the status, got %v and %v", etcd.ReadinessProbe.Exec.Command, etcd.LivenessProbe.Exec.Command)
+	}
+	// The certificates come from the Secrets cert-manager issues, named
+	// after the cluster, and the trust from the bundle ConfigMap.
+	var volumes []string
+	for _, volume := range template.Spec.Volumes {
+		switch {
+		case volume.Secret != nil:
+			volumes = append(volumes, "secret "+volume.Secret.SecretName)
+		case volume.ConfigMap != nil:
+			volumes = append(volumes, "configmap "+volume.ConfigMap.Name)
+		default:
+			t.Errorf("test bug: a volume of another kind, %+v", volume)
+		}
+	}
+	slices.Sort(volumes)
+	if diff := cmp.Diff([]string{"configmap events-trusted-ca", "secret events-admin", "secret events-peer", "secret events-server"}, volumes); diff != "" {
+		t.Errorf("the template's volumes, diff (-want +got):\n%s", diff)
+	}
+
+	// An empty spec.resources gets the default member resources.
+	defaulted := PodTemplate(testCluster())
+	wantResources := memberResources()
+	if diff := cmp.Diff(wantResources, defaulted.Spec.Containers[0].Resources); diff != "" {
+		t.Errorf("an empty spec.resources should get the member defaults, diff (-want +got):\n%s", diff)
+	}
+
+	// The ConfigMap holds the template itself, as the member reads it.
+	data, err := PodTemplateConfigMap(cluster, testScheme)
+	if err != nil {
+		t.Fatalf("building the Pod template ConfigMap: %v", err)
+	}
+	if data.Name != "events-pod-template" || len(data.Data) != 1 {
+		t.Fatalf("the ConfigMap should be events-pod-template with one key, got %+v", data)
+	}
+	if owner := metav1.GetControllerOf(data); owner == nil || owner.UID != cluster.UID {
+		t.Errorf("the Pod template ConfigMap should be controlled by the EtcdCluster, got %+v", owner)
+	}
+	var stored corev1.PodTemplateSpec
+	if err := json.Unmarshal([]byte(data.Data[podTemplateKey]), &stored); err != nil {
+		t.Fatalf("decoding the template in the ConfigMap: %v", err)
+	}
+	if !apiequality.Semantic.DeepEqual(*template, stored) {
+		t.Errorf("the template in the ConfigMap should be the template rendered, diff (-rendered +stored):\n%s", cmp.Diff(*template, stored))
+	}
+}
+
+func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
+	configMap, err := TrustedCAConfigMap(testCluster(), testScheme, []byte("-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n"))
+	if err != nil {
+		t.Fatalf("building the trust bundle ConfigMap: %v", err)
+	}
+	if configMap.Name != "events-trusted-ca" || configMap.Namespace != "etcd-system" ||
+		string(configMap.Data["ca.crt"]) != "-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n" {
+		t.Errorf("the ConfigMap events-trusted-ca should hold the bundle under ca.crt, got %+v", configMap)
+	}
+	if owner := metav1.GetControllerOf(configMap); owner == nil || owner.UID != testCluster().UID {
+		t.Errorf("the trust bundle ConfigMap should be controlled by the EtcdCluster, got %+v", owner)
+	}
+
+	withOwn, err := TrustedCAConfigMapWithOwn(testCluster(), testScheme, []byte("bundle"), []byte("own"))
+	if err != nil {
+		t.Fatalf("building the trust bundle ConfigMap with the own CA: %v", err)
+	}
+	if diff := cmp.Diff(map[string]string{"ca.crt": "bundle", etcdv1alpha1.EtcdOwnCAKey: "own"}, withOwn.Data); diff != "" {
+		t.Errorf("the ConfigMap should hold the bundle under ca.crt and the own CA under own.crt, diff (-want +got):\n%s", diff)
+	}
+	if etcdv1alpha1.EtcdOwnCAKey != "own.crt" || withOwn.Data["own.crt"] != "own" {
+		t.Errorf("the own CA should be under own.crt, got %v", withOwn.Data)
+	}
+}
+
+// A member adds its identity to the template: the cluster it joins is itself
+// alone when it forms the cluster, and everyone etcd lists when it joins;
+// its Pod has the name and the domain of the peer Service, and its data comes
+// from its claim.
+func TestPodMemberCarriesItsIdentity(t *testing.T) {
+	cluster := testCluster()
+	cluster.UID = types.UID("22222222-2222-2222-2222-222222222222")
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")}}
+	template := PodTemplate(cluster)
+	others := []Member{
+		{ID: 1, Name: MemberName(cluster, 1), PeerURL: PeerURL(cluster, MemberName(cluster, 1)), Ready: true, Leader: true},
+		{ID: 2, Name: MemberName(cluster, 2), PeerURL: PeerURL(cluster, MemberName(cluster, 2))},
+	}
+	first, err := MemberPod(cluster, member, PodSpec{Template: template, Bootstrap: true, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
+	if err != nil {
+		t.Fatalf("building the Pod of the first member: %v", err)
+	}
+	joining, err := MemberPod(cluster, member, PodSpec{Template: template, Bootstrap: false, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleLearner}, testScheme)
+	if err != nil {
+		t.Fatalf("building the Pod of a joining member: %v", err)
+	}
+	if member.Name != "events-0" || first.Name != "events-0" || first.Namespace != "etcd-system" {
+		t.Errorf("member 0 should be called events-0, got member %q and Pod %s/%s", member.Name, first.Namespace, first.Name)
+	}
+	if first.Spec.Hostname != "events-0" || first.Spec.Subdomain != "events-peers" {
+		t.Errorf("the Pod should be named events-0 under the peer Service, got hostname %q and subdomain %q", first.Spec.Hostname, first.Spec.Subdomain)
+	}
+	token := "etcd-system-events-22222222-2222-2222-2222-222222222222"
+	for pod, want := range map[*corev1.Pod]string{
+		first:   "events-0=https://events-0.events-peers.etcd-system.svc:2380",
+		joining: "events-0=https://events-0.events-peers.etcd-system.svc:2380,events-1=https://events-1.events-peers.etcd-system.svc:2380,events-2=https://events-2.events-peers.etcd-system.svc:2380",
+	} {
+		env := map[string]string{}
+		for _, variable := range pod.Spec.Containers[0].Env {
+			env[variable.Name] = variable.Value
+		}
+		if env["POD_NAME"] != "events-0" || env["PEER_URL"] != "https://events-0.events-peers.etcd-system.svc:2380" ||
+			env["CLIENT_URL"] != "https://events-0.events-peers.etcd-system.svc:2379" {
+			t.Errorf("the identity should name the member and where it is reached, got %v", env)
+		}
+		if env["INITIAL_CLUSTER"] != want {
+			t.Errorf("the member should join %q, got %q", want, env["INITIAL_CLUSTER"])
+		}
+		if env["INITIAL_CLUSTER_TOKEN"] != token {
+			t.Errorf("the bootstrap token should be <namespace>-<name>-<uid> %q, got %q", token, env["INITIAL_CLUSTER_TOKEN"])
+		}
+		if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != "hash-a" || pod.Labels[etcdv1alpha1.EtcdMemberLabel] != "events-0" ||
+			pod.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
+			t.Errorf("the Pod should carry its template hash, member and cluster labels, got %v and %v", pod.Annotations, pod.Labels)
+		}
+		var data *corev1.Volume
+		for i := range pod.Spec.Volumes {
+			if pod.Spec.Volumes[i].Name == "data" {
+				data = &pod.Spec.Volumes[i]
+			}
+		}
+		if data == nil || data.PersistentVolumeClaim == nil || data.PersistentVolumeClaim.ClaimName != "events-0-data" {
+			t.Errorf("the data of the member should come from its claim, got %+v", data)
+		}
+		if owner := metav1.GetControllerOf(pod); owner == nil || owner.Kind != "EtcdMember" || owner.UID != member.UID {
+			t.Errorf("the Pod should be controlled by its EtcdMember, got %+v", owner)
+		}
+		if len(pod.Spec.InitContainers) != 0 {
+			t.Errorf("a member without Restore should have no init containers, got %+v", pod.Spec.InitContainers)
+		}
+	}
+	if first.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != etcdv1alpha1.EtcdRoleVoter {
+		t.Errorf("the first member's Pod should be labelled a voter, got %q", first.Labels[etcdv1alpha1.EtcdMemberRoleLabel])
+	}
+	if joining.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != etcdv1alpha1.EtcdRoleLearner {
+		t.Errorf("the joining member's Pod should be labelled a learner, got %q", joining.Labels[etcdv1alpha1.EtcdMemberRoleLabel])
+	}
+	if state := envOf(first, "INITIAL_CLUSTER_STATE"); state != "new" {
+		t.Errorf("the first member should form the cluster, got state %q", state)
+	}
+	if state := envOf(joining, "INITIAL_CLUSTER_STATE"); state != "existing" {
+		t.Errorf("a joining member should join the cluster, got state %q", state)
+	}
+
+	claim, err := MemberPVC(cluster, member, testScheme)
+	if err != nil {
+		t.Fatalf("building the claim of the member: %v", err)
+	}
+	if claim.Name != "events-0-data" || claim.Namespace != "etcd-system" ||
+		claim.Spec.Resources.Requests[corev1.ResourceStorage] != resource.MustParse("1Gi") ||
+		claim.Spec.StorageClassName != nil || !slices.Contains(claim.Spec.AccessModes, corev1.ReadWriteOnce) {
+		t.Errorf("the claim should be events-0-data of 1Gi from the default StorageClass, got %+v", claim)
+	}
+	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" || claim.Labels[etcdv1alpha1.EtcdMemberLabel] != "events-0" {
+		t.Errorf("the claim should carry the cluster and member labels, got %v", claim.Labels)
+	}
+	if owner := metav1.GetControllerOf(claim); owner == nil || owner.UID != member.UID {
+		t.Errorf("the claim should be controlled by its EtcdMember, got %+v", owner)
+	}
+	custom := testCluster()
+	custom.Spec.Storage.StorageClassName = ptr.To("fast")
+	claim, err = MemberPVC(custom, member, testScheme)
+	if err != nil {
+		t.Fatalf("building the claim with a StorageClass: %v", err)
+	}
+	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != "fast" {
+		t.Errorf("the claim should ask for the StorageClass of the spec, got %v", claim.Spec.StorageClassName)
+	}
+	member.UID = ""
+	if _, err := MemberPVC(cluster, member, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
+		t.Errorf("a UID-less EtcdMember should be refused, got %v", err)
+	}
+}
+
+// The seed member of a cluster bootstrapped from a snapshot gets the two
+// restore init containers, the volumes they mount and the arguments that
+// name the snapshot object and the seed's identity; no member gets them
+// when Restore is nil or partial (optional endpoint and CA Secret left out).
+func TestPodRestoreInitContainers(t *testing.T) {
+	cluster := testCluster()
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("44444444-4444-4444-4444-444444444444")}}
+	template := PodTemplate(cluster)
+	restore := &SeedRestore{
+		AgentImage:   "ghcr.io/crochee/etcd-operator:test",
+		SecretName:   "snapshot-credentials",
+		CASecretName: "snapshot-ca",
+		Bucket:       "backups",
+		Key:          "clusters/events/snapshot.db",
+		Endpoint:     "https://s3.example.test",
+		Region:       "us-east-1",
+		Token:        "restore-token",
+	}
+	pod, err := MemberPod(cluster, member, PodSpec{
+		Template: template, Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: restore,
+	}, testScheme)
+	if err != nil {
+		t.Fatalf("building the seed Pod with restore: %v", err)
+	}
+	if pod.Spec.AutomountServiceAccountToken == nil || *pod.Spec.AutomountServiceAccountToken {
+		t.Error("the restore init containers should run without a service account token")
+	}
+	if len(pod.Spec.InitContainers) != 2 {
+		t.Fatalf("two init containers should be prepended, got %+v", pod.Spec.InitContainers)
+	}
+	install, restoreContainer := pod.Spec.InitContainers[0], pod.Spec.InitContainers[1]
+	if install.Name != "install-tools" {
+		t.Errorf("the first init container should be install-tools, got %q", install.Name)
+	}
+	if install.Image != restore.AgentImage {
+		t.Errorf("install-tools should run the agent image %q, got %q", restore.AgentImage, install.Image)
+	}
+	if diff := cmp.Diff([]string{"/etcd-operator", "copy-self", "/tools/etcd-operator"}, install.Command); diff != "" {
+		t.Errorf("install-tools should copy the operator binary, diff (-want +got):\n%s", diff)
+	}
+	if len(install.VolumeMounts) != 1 || install.VolumeMounts[0].Name != toolsVolume || install.VolumeMounts[0].MountPath != "/tools" {
+		t.Errorf("install-tools should mount the tools emptyDir at /tools, got %+v", install.VolumeMounts)
+	}
+	assertLeastPrivilege(t, install.SecurityContext)
+
+	peerURL := PeerURL(cluster, "events-0")
+	if restoreContainer.Name != "restore" {
+		t.Errorf("the second init container should be restore, got %q", restoreContainer.Name)
+	}
+	if restoreContainer.Image != Image(cluster.Spec.Version) {
+		t.Errorf("restore should run in the etcd image %q, got %q", Image(cluster.Spec.Version), restoreContainer.Image)
+	}
+	if diff := cmp.Diff([]string{"/tools/etcd-operator", "snapshot-restore"}, restoreContainer.Command); diff != "" {
+		t.Errorf("restore should run snapshot-restore from the shared tools dir, diff (-want +got):\n%s", diff)
+	}
+	wantArgs := []string{
+		"--data-dir=/var/lib/etcd",
+		"--snapshot-dir=/snapshot",
+		"--name=events-0",
+		"--initial-cluster=events-0=" + peerURL,
+		"--initial-cluster-token=restore-token",
+		"--initial-advertise-peer-urls=" + peerURL,
+		"--bucket=backups",
+		"--key=clusters/events/snapshot.db",
+		"--region=us-east-1",
+		"--credentials-dir=/etc/etcd-snapshot",
+		"--endpoint=https://s3.example.test",
+		"--ca-cert=/etc/etcd-snapshot-ca/ca.crt",
+	}
+	if diff := cmp.Diff(wantArgs, restoreContainer.Args); diff != "" {
+		t.Errorf("restore args, diff (-want +got):\n%s", diff)
+	}
+	wantMounts := []corev1.VolumeMount{
+		{Name: toolsVolume, MountPath: "/tools"},
+		{Name: snapshotVolume, MountPath: "/snapshot"},
+		{Name: dataVolume, MountPath: "/var/lib/etcd"},
+		{Name: snapshotCredentialsVolume, MountPath: "/etc/etcd-snapshot", ReadOnly: true},
+		{Name: snapshotCAVolume, MountPath: "/etc/etcd-snapshot-ca", ReadOnly: true},
+	}
+	if diff := cmp.Diff(wantMounts, restoreContainer.VolumeMounts); diff != "" {
+		t.Errorf("restore mounts, diff (-want +got):\n%s", diff)
+	}
+	assertLeastPrivilege(t, restoreContainer.SecurityContext)
+	checkRestoreVolumes(t, pod, "snapshot-credentials", "snapshot-ca")
+	if dataVolumeOf(t, pod) == nil {
+		t.Error("the restore seed should still mount its data claim")
+	}
+
+	withoutOptional := *restore
+	withoutOptional.Endpoint, withoutOptional.CASecretName = "", ""
+	partial, err := MemberPod(cluster, member, PodSpec{
+		Template: template, Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: &withoutOptional,
+	}, testScheme)
+	if err != nil {
+		t.Fatalf("building the seed Pod with a partial restore spec: %v", err)
+	}
+	if len(partial.Spec.InitContainers) != 2 {
+		t.Fatalf("two init containers should be prepended, got %+v", partial.Spec.InitContainers)
+	}
+	partialArgs := partial.Spec.InitContainers[1].Args
+	for _, arg := range partialArgs {
+		if strings.HasPrefix(arg, "--endpoint=") || strings.HasPrefix(arg, "--ca-cert=") {
+			t.Errorf("restore without endpoint or CA Secret should not take %q, got %v", arg, partialArgs)
+		}
+	}
+	if len(partial.Spec.InitContainers[1].VolumeMounts) != 4 {
+		t.Errorf("restore without a CA Secret should mount four volumes, got %+v", partial.Spec.InitContainers[1].VolumeMounts)
+	}
+	if volumeOf(partial, snapshotCAVolume) != nil {
+		t.Errorf("restore without a CA Secret should not declare the CA Secret volume, got %+v", volumeOf(partial, snapshotCAVolume))
+	}
+
+	plain, err := MemberPod(cluster, member, PodSpec{
+		Template: template, Bootstrap: true, Hash: "hash-p", Role: etcdv1alpha1.EtcdRoleVoter,
+	}, testScheme)
+	if err != nil {
+		t.Fatalf("building the seed Pod without restore: %v", err)
+	}
+	if len(plain.Spec.InitContainers) != 0 {
+		t.Errorf("a member without Restore should have no init containers, got %+v", plain.Spec.InitContainers)
+	}
+	for _, name := range []string{toolsVolume, snapshotVolume, snapshotCredentialsVolume, snapshotCAVolume} {
+		if volumeOf(plain, name) != nil {
+			t.Errorf("a member without Restore should not declare the %s volume", name)
+		}
+	}
+}
+
+// The hash of a member Pod covers the template and the certificate data of
+// the Secrets it mounts, by their bytes: a renewed certificate changes it,
+// re-rendering the same template does not.
+func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
+	template, err := PodTemplateConfigMap(testCluster(), testScheme)
+	if err != nil {
+		t.Fatalf("building the Pod template ConfigMap: %v", err)
+	}
+	bundle := map[string]string{"ca.crt": "the-ca"}
+	first := TemplateHash(template.Data, certificateSecrets(), bundle)
+	if first != TemplateHash(template.Data, certificateSecrets(), bundle) {
+		t.Error("the same template, the same Secrets and the same bundle should hash the same")
+	}
+	if len(first) != 64 {
+		t.Errorf("the hash should be the hex of a sha256, got %q", first)
+	}
+	renewed := certificateSecrets()
+	renewed["events-peer"].Data["tls.crt"] = []byte("peer-renewed.crt")
+	if TemplateHash(template.Data, renewed, bundle) == first {
+		t.Error("a renewed certificate should change the hash")
+	}
+	same := certificateSecrets()
+	same["events-peer"].ResourceVersion = "99"
+	if TemplateHash(template.Data, same, bundle) != first {
+		t.Error("a change of nothing but the resourceVersion should not change the hash")
+	}
+	edited := testCluster()
+	edited.Spec.Version = "3.7.1"
+	other, err := PodTemplateConfigMap(edited, testScheme)
+	if err != nil {
+		t.Fatalf("building the edited Pod template ConfigMap: %v", err)
+	}
+	if TemplateHash(other.Data, certificateSecrets(), bundle) == first {
+		t.Error("an edited template should change the hash")
+	}
+	if TemplateHash(template.Data, certificateSecrets(), map[string]string{"ca.crt": "the-ca\nand-another"}) == first {
+		t.Error("a changed trust bundle should change the hash, so the members roll")
+	}
+}
+
+// The trust bundle is the EtcdCluster's own CA followed by the extra client
+// CAs, sorted and distinct, so that a pass renders the same bytes however
+// the client CAs are listed.
+func TestTrustedCABundleIsTheOwnCAAndTheClientCAsSorted(t *testing.T) {
+	clientCAs := [][]byte{[]byte("client-ca-b"), []byte("client-ca-a"), []byte("client-ca-b"), []byte("own-ca")}
+	if diff := cmp.Diff("own-ca\nclient-ca-a\nclient-ca-b\n", string(TrustedCABundle([]byte("own-ca\n"), clientCAs))); diff != "" {
+		t.Errorf("the trust bundle, diff (-want +got):\n%s", diff)
+	}
+	if got := string(TrustedCABundle([]byte("own-ca"), nil)); got != "own-ca\n" {
+		t.Errorf("a bundle without clients should hold the own CA, got %q", got)
+	}
+	if got := TrustedCABundle(nil, nil); got != nil {
+		t.Errorf("an empty bundle should be nil, got %q", got)
+	}
+}
+
+// The PDB selects the voter Pods of the cluster and lets no disruption take
+// the answering voters below a majority of the larger of the live voters and
+// the desired replicas: 1/3/5/7 members, and a scale-up under way.
+func TestPDBSelectsVoterPodsAndKeepsQuorum(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		live, desired    int
+		wantMinAvailable int
+	}{
+		{"one member", 1, 1, 1},
+		{"three members", 3, 3, 2},
+		{"five members", 5, 5, 3},
+		{"seven members", 7, 7, 4},
+		{"scale-up in progress: desired decides", 1, 3, 2},
+		{"scale-up to five", 3, 5, 3},
+		{"scale-down in progress: live voters decide", 5, 3, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pdb, err := PDB(testCluster(), tc.live, tc.desired, testScheme)
+			if err != nil {
+				t.Fatalf("building the PDB: %v", err)
+			}
+			if pdb.Name != "events" || pdb.Namespace != "etcd-system" {
+				t.Errorf("the PDB should be events in etcd-system, got %s/%s", pdb.Namespace, pdb.Name)
+			}
+			if pdb.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
+				t.Errorf("the PDB should carry the cluster label, got %v", pdb.Labels)
+			}
+			wantSelector := map[string]string{
+				etcdv1alpha1.EtcdClusterLabel:    "events",
+				etcdv1alpha1.EtcdMemberRoleLabel: etcdv1alpha1.EtcdRoleVoter,
+			}
+			if pdb.Spec.Selector == nil {
+				t.Fatal("the PDB should select the voter Pods")
+			}
+			if diff := cmp.Diff(wantSelector, pdb.Spec.Selector.MatchLabels); diff != "" {
+				t.Errorf("the PDB selector, diff (-want +got):\n%s", diff)
+			}
+			if pdb.Spec.MinAvailable == nil {
+				t.Fatal("the PDB should set minAvailable")
+			}
+			if got := pdb.Spec.MinAvailable.IntValue(); got != tc.wantMinAvailable {
+				t.Errorf("minAvailable for %d live voters and %d desired replicas should be %d, got %d",
+					tc.live, tc.desired, tc.wantMinAvailable, got)
+			}
+			if owner := metav1.GetControllerOf(pdb); owner == nil || owner.Kind != "EtcdCluster" || owner.UID != testCluster().UID {
+				t.Errorf("the PDB should be controlled by the EtcdCluster, got %+v", owner)
+			}
+		})
+	}
+}
+
+// assertLeastPrivilege checks the security context every container of a
+// member Pod runs with.
+func assertLeastPrivilege(t *testing.T, sc *corev1.SecurityContext) {
+	t.Helper()
+	if sc == nil {
+		t.Fatal("the container should have a security context")
+	}
+	if sc.AllowPrivilegeEscalation == nil || *sc.AllowPrivilegeEscalation {
+		t.Error("the container should not allow privilege escalation")
+	}
+	if sc.Capabilities == nil || !slices.Contains(sc.Capabilities.Drop, corev1.Capability("ALL")) {
+		t.Errorf("the container should drop ALL capabilities, got %+v", sc.Capabilities)
+	}
+	if sc.ReadOnlyRootFilesystem == nil || !*sc.ReadOnlyRootFilesystem {
+		t.Error("the container should run with a read-only root filesystem")
+	}
+}
+
+func checkRestoreVolumes(t *testing.T, pod *corev1.Pod, credentialsSecret, caSecret string) {
+	t.Helper()
+	if v := volumeOf(pod, toolsVolume); v == nil || v.EmptyDir == nil {
+		t.Errorf("the Pod should declare the tools emptyDir, got %+v", v)
+	}
+	if v := volumeOf(pod, snapshotVolume); v == nil || v.EmptyDir == nil {
+		t.Errorf("the Pod should declare the snapshot emptyDir, got %+v", v)
+	}
+	if v := volumeOf(pod, snapshotCredentialsVolume); v == nil || v.Secret == nil || v.Secret.SecretName != credentialsSecret {
+		t.Errorf("the Pod should declare the credentials Secret %q, got %+v", credentialsSecret, v)
+	}
+	if v := volumeOf(pod, snapshotCAVolume); v == nil || v.Secret == nil || v.Secret.SecretName != caSecret {
+		t.Errorf("the Pod should declare the CA Secret %q, got %+v", caSecret, v)
+	}
+}
+
+func volumeOf(pod *corev1.Pod, name string) *corev1.Volume {
+	for i := range pod.Spec.Volumes {
+		if pod.Spec.Volumes[i].Name == name {
+			return &pod.Spec.Volumes[i]
+		}
+	}
+	return nil
+}
+
+func dataVolumeOf(t *testing.T, pod *corev1.Pod) *corev1.Volume {
+	t.Helper()
+	v := volumeOf(pod, dataVolume)
+	if v == nil || v.PersistentVolumeClaim == nil {
+		return nil
+	}
+	return v
+}
+
+// envOf returns the value of the environment variable of the etcd container.
+func envOf(pod *corev1.Pod, name string) string {
+	for _, variable := range pod.Spec.Containers[0].Env {
+		if variable.Name == name {
+			return variable.Value
+		}
+	}
+	return ""
+}

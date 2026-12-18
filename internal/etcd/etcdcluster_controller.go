@@ -1,0 +1,473 @@
+// What the single reconciler of an EtcdCluster needs in the management
+// cluster; `make manifests` turns it into config/rbac/cluster_role.yaml, and
+// TestOperatorClusterRoleGrantsTheVerbsTheOperatorUses holds the result to
+// the verbs the code issues.
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdclusters,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdclusters/status,verbs=patch
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers,verbs=get;list;watch;create;delete;patch
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers/status,verbs=patch
+// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers;certificates,verbs=get;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=patch
+
+package etcd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
+
+	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+)
+
+const (
+	// memberRequeue comes back after a change or while waiting for etcd.
+	memberRequeue = 5 * time.Second
+	// settledRequeue looks again at a settled cluster: certificate Secrets
+	// are read straight from the API server, where no watch sees a renewal.
+	settledRequeue = 30 * time.Second
+	// retryDelay comes back after a failure nothing the operator does fixes.
+	retryDelay = time.Minute
+
+	// defaultMemberReadyTimeout is how long a member may go without
+	// answering the etcd protocol before its Pod is recreated.
+	defaultMemberReadyTimeout = 5 * time.Minute
+	// defaultMaxRecreates is how many Pod recreates a member gets before it
+	// is replaced at the same ordinal.
+	defaultMaxRecreates = 3
+	// defaultMaxConcurrentReconciles is how many clusters reconcile in
+	// parallel; one cluster always reconciles one pass at a time.
+	defaultMaxConcurrentReconciles = 4
+
+	// etcdRootUser is the user etcd insists on before authentication can be
+	// turned on, holding the root role. It gets no password.
+	etcdRootUser = "root"
+)
+
+// The events of an EtcdCluster: what the operator did with one of its
+// members, an alarm or authentication.
+const (
+	eventMemberCreated   = "MemberCreated"
+	eventMemberAdded     = "MemberAdded"
+	eventMemberPromoted  = "MemberPromoted"
+	eventMemberRemoved   = "MemberRemoved"
+	eventMemberRestarted = "MemberRestarted"
+	eventMemberRecreated = "MemberRecreated"
+	eventMemberReplaced  = "MemberReplaced"
+	eventAuthEnabled     = "AuthEnabled"
+	eventReady           = "MembersReady"
+	eventAlarmDetected   = "AlarmDetected"
+	eventAlarmRemediated = "AlarmRemediated"
+	actionMember         = "Member"
+	actionAuth           = "Auth"
+	actionAlarm          = "Alarm"
+	actionCluster        = "EtcdCluster"
+)
+
+// Options are what the reconciler needs from its manager and the binary. The
+// public controller package fills them from its own options; tests set the
+// clock, the protocol dialer and the timeouts.
+type Options struct {
+	// Client reads and writes the management cluster through the cache of the
+	// manager: the EtcdClusters, their EtcdMembers, the Services, the
+	// ConfigMaps, the Pods, the claims and the PDBs.
+	Client client.Client
+	// PKI reads and writes the Secrets, the Issuers and the Certificates of
+	// an EtcdCluster straight to the API server: a manager embedding this
+	// operator may filter Secrets by another label.
+	PKI client.Client
+	// Scheme knows the types whose owner references the reconciler sets.
+	Scheme *runtime.Scheme
+	// Recorder records the events of the EtcdClusters.
+	Recorder events.EventRecorder
+	// Dial opens the etcd protocol of a cluster as the Identity.
+	Dial DialFunc
+	// Now is the clock condition times count on; nil takes time.Now.
+	Now func() time.Time
+	// MemberReadyTimeout is how long a member may stay unanswered before its
+	// Pod is recreated. Zero takes defaultMemberReadyTimeout.
+	MemberReadyTimeout time.Duration
+	// MaxRecreates is how many Pod recreates a member gets before it is
+	// replaced. Zero takes defaultMaxRecreates.
+	MaxRecreates int32
+	// SnapshotAgentImage is the image of the snapshot restore agent, the
+	// operator image itself: required only by a cluster with spec.snapshot.
+	SnapshotAgentImage string
+	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
+	// zero takes defaultMaxConcurrentReconciles.
+	MaxConcurrentReconciles int
+}
+
+// EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
+// pass: one workqueue key per cluster serializes every change of that
+// cluster, different clusters reconcile in parallel.
+type EtcdClusterReconciler struct {
+	Options
+}
+
+// Reconcile converges the EtcdCluster named in req. It is level-triggered: it
+// reads the EtcdCluster and its EtcdMembers, refreshes live state from etcd,
+// recomputes everything and writes only what differs. A deleted EtcdCluster
+// that is gone is a finished reconcile; one whose members are orphaned by a
+// cluster that no longer exists has their finalizers released.
+func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	var cluster etcdv1alpha1.EtcdCluster
+	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
+		if apierrors.IsNotFound(err) {
+			return ctrl.Result{}, r.releaseOrphanMembers(ctx, req.NamespacedName)
+		}
+		return ctrl.Result{}, fmt.Errorf("reading EtcdCluster %s: %w", req.NamespacedName, err)
+	}
+	members, err := r.etcdMembers(ctx, &cluster)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if !cluster.DeletionTimestamp.IsZero() {
+		return r.reconcileDeletion(ctx, &cluster, members)
+	}
+	if _, err := ensureFinalizer(ctx, r.Client, &cluster, etcdv1alpha1.EtcdClusterFinalizer); err != nil {
+		return ctrl.Result{}, fmt.Errorf("adding the finalizer to EtcdCluster %s: %w", cluster.Name, err)
+	}
+	status := etcdv1alpha1.EtcdClusterStatus{
+		ObservedGeneration: cluster.Generation,
+		Endpoints:          Endpoints(&cluster),
+		Phase:              cluster.Status.Phase,
+		Version:            cluster.Status.Version,
+		AdminSecret:        cluster.Status.AdminSecret,
+		ClusterID:          cluster.Status.ClusterID,
+		CA:                 cluster.Status.CA.DeepCopy(),
+		Maintenance:        cluster.Status.Maintenance.DeepCopy(),
+		Members:            slices.Clone(cluster.Status.Members),
+	}
+	p := &pass{
+		r:       r,
+		cluster: &cluster,
+		status:  &status,
+		members: members,
+		now:     r.now(),
+	}
+	return p.run(ctx)
+}
+
+// releaseOrphanMembers releases the finalizer of every EtcdMember of a
+// cluster that no longer exists: there is nothing left to remove the member
+// from, and the garbage collector takes its Pod and claim.
+func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key client.ObjectKey) error {
+	var list etcdv1alpha1.EtcdMemberList
+	if err := r.Client.List(ctx, &list, client.InNamespace(key.Namespace)); err != nil {
+		return fmt.Errorf("listing the EtcdMembers of a missing EtcdCluster %s: %w", key.Name, err)
+	}
+	for i := range list.Items {
+		member := &list.Items[i]
+		if member.Spec.Cluster != key.Name || member.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if _, err := releaseFinalizer(ctx, r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
+			return fmt.Errorf("removing the finalizer of orphaned EtcdMember %s: %w", member.Name, err)
+		}
+	}
+	return nil
+}
+
+// reconcileDeletion handles an EtcdCluster that is going. While another
+// finalizer holds the object the cluster keeps serving: a consumer that needs
+// the etcd holds a finalizer on it and releases it when done. Once the
+// operator's finalizer is the only one left, the members are deleted with
+// foreground propagation without etcd calls — the etcd cluster is going away
+// — their finalizers are released, the Secrets of the cluster are deleted and
+// the finalizer leaves once no member is left.
+func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	members []*etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
+	if len(cluster.Finalizers) > 1 {
+		return ctrl.Result{RequeueAfter: settledRequeue}, nil
+	}
+	if !slices.Contains(cluster.Finalizers, etcdv1alpha1.EtcdClusterFinalizer) {
+		return ctrl.Result{}, nil
+	}
+	for _, member := range members {
+		if !member.DeletionTimestamp.IsZero() {
+			if _, err := releaseFinalizer(ctx, r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
+				return ctrl.Result{}, fmt.Errorf("removing the finalizer of EtcdMember %s: %w", member.Name, err)
+			}
+			continue
+		}
+		if err := deleteForeground(ctx, r.Client, member); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if len(members) > 0 {
+		return ctrl.Result{RequeueAfter: memberRequeue}, nil
+	}
+	// The Secrets cert-manager wrote for the Certificates carry no owner
+	// reference by default, so nothing deletes them with the Certificates:
+	// they hold the private keys of an etcd cluster that is going, and go
+	// here.
+	for _, suffix := range []string{caSuffix, caRotatingSuffix, peerSuffix, serverSuffix, adminSuffix} {
+		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: cluster.Name + suffix}}
+		if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+			return ctrl.Result{}, fmt.Errorf("deleting the Secret %s of EtcdCluster %s: %w", secret.Name, cluster.Name, err)
+		}
+	}
+	if _, err := releaseFinalizer(ctx, r.Client, cluster, etcdv1alpha1.EtcdClusterFinalizer); err != nil {
+		return ctrl.Result{}, fmt.Errorf("removing the finalizer of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	return ctrl.Result{}, nil
+}
+
+// etcdMembers lists the EtcdMembers of the cluster, by ordinal ascending.
+func (r *EtcdClusterReconciler) etcdMembers(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([]*etcdv1alpha1.EtcdMember, error) {
+	var list etcdv1alpha1.EtcdMemberList
+	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		return nil, fmt.Errorf("listing the EtcdMembers of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	members := make([]*etcdv1alpha1.EtcdMember, 0, len(list.Items))
+	for i := range list.Items {
+		members = append(members, &list.Items[i])
+	}
+	slices.SortFunc(members, func(a, b *etcdv1alpha1.EtcdMember) int {
+		aOrd, aOK := ordinalOf(a.Name)
+		bOrd, bOK := ordinalOf(b.Name)
+		if aOK != bOK {
+			return compareBool(aOK, bOK)
+		}
+		if aOrd != bOrd {
+			return aOrd - bOrd
+		}
+		return strings.Compare(a.Name, b.Name)
+	})
+	return members, nil
+}
+
+func compareBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return -1
+	default:
+		return 1
+	}
+}
+
+// stage is what a pass found: the phase it reports, the reason and the
+// message Ready gets, how long the next pass waits, and an error that ended
+// the pass before it had one.
+type stage struct {
+	phase   etcdv1alpha1.EtcdClusterPhase
+	reason  string
+	message string
+	requeue time.Duration
+	err     error
+}
+
+// progressing is a pass with work under way, naming it, that comes back in
+// memberRequeue.
+func progressing(reason, format string, args ...any) stage {
+	return stage{phase: etcdv1alpha1.EtcdClusterPhaseProvisioning, reason: reason,
+		message: fmt.Sprintf(format, args...), requeue: memberRequeue}
+}
+
+// refused is a pass that stopped before a removal or a restart that would
+// leave fewer voters answering than a majority.
+func refused(format string, args ...any) stage {
+	return progressing(etcdv1alpha1.ReasonEtcdQuorumWouldBreak, format, args...)
+}
+
+// failed is a pass that stopped for a reason only a user fixes.
+func failed(reason, format string, args ...any) stage {
+	return stage{phase: etcdv1alpha1.EtcdClusterPhaseFailed, reason: reason,
+		message: fmt.Sprintf(format, args...), requeue: retryDelay}
+}
+
+// ready is a settled pass.
+func readyStage(format string, args ...any) stage {
+	return stage{phase: etcdv1alpha1.EtcdClusterPhaseReady, reason: etcdv1alpha1.ReasonEtcdMembersReady,
+		message: fmt.Sprintf(format, args...), requeue: settledRequeue}
+}
+
+// stopped reports a pass that ended over an error of the cluster's objects:
+// one no retry fixes is a condition, an error is for what a retry may fix.
+func (r *EtcdClusterReconciler) stopped(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	status etcdv1alpha1.EtcdClusterStatus, err error) (ctrl.Result, error) {
+	var foreign *foreignError
+	var fatal *permanentError
+	switch {
+	case errors.As(err, &foreign):
+		return r.report(ctx, cluster, status, failed(etcdv1alpha1.ReasonEtcdObjectConflict, "%v", err))
+	case errors.As(err, &fatal):
+		return r.report(ctx, cluster, status, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
+	}
+	return ctrl.Result{}, fmt.Errorf("provisioning EtcdCluster %s: %w", cluster.Name, err)
+}
+
+// report writes the status of the EtcdCluster once, when it differs from
+// what is stored, and records what turned: Ready becoming True, and a
+// condition becoming False for good or a quorum refusal.
+func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	status etcdv1alpha1.EtcdClusterStatus, s stage) (ctrl.Result, error) {
+	if s.err != nil {
+		return r.stopped(ctx, cluster, status, s.err)
+	}
+	status.Phase = s.phase
+	status.Conditions = conditions(status, s.reason, s.message, cluster.Generation, metav1.NewTime(r.now()))
+	preserveConditionTransitionTimes(status.Conditions, cluster.Status.Conditions)
+	if apiequality.Semantic.DeepEqual(cluster.Status, status) {
+		return ctrl.Result{RequeueAfter: s.requeue}, nil
+	}
+	base := cluster.DeepCopy()
+	cluster.Status = status
+	if err := r.Client.Status().Patch(ctx, cluster, client.MergeFrom(base)); err != nil {
+		return ctrl.Result{}, fmt.Errorf("reporting the status of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	stored := meta.FindStatusCondition(base.Status.Conditions, etcdv1alpha1.ConditionReady)
+	ready := meta.FindStatusCondition(status.Conditions, etcdv1alpha1.ConditionReady)
+	if ready.Status == metav1.ConditionTrue && (stored == nil || stored.Status != metav1.ConditionTrue) {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, eventReady, actionCluster, "%s", s.message)
+	}
+	if (s.phase == etcdv1alpha1.EtcdClusterPhaseFailed || s.reason == etcdv1alpha1.ReasonEtcdQuorumWouldBreak) &&
+		(stored == nil || stored.Reason != s.reason || stored.Message != s.message) {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, s.reason, actionCluster, "%s", s.message)
+	}
+	return ctrl.Result{RequeueAfter: s.requeue}, nil
+}
+
+// conditions returns the conditions of an EtcdCluster for a pass: Ready says
+// what the stage says; QuorumAtRisk says whether a removal or a restart was
+// refused, or whether fewer voters answer than a majority of them; CARotated
+// says where a CA rotation is.
+func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, generation int64, now metav1.Time) []metav1.Condition {
+	ready := metav1.Condition{
+		Type:               etcdv1alpha1.ConditionReady,
+		Reason:             reason,
+		Message:            message,
+		ObservedGeneration: generation,
+		LastTransitionTime: now,
+		Status:             metav1.ConditionFalse,
+	}
+	if reason == etcdv1alpha1.ReasonEtcdMembersReady {
+		ready.Status = metav1.ConditionTrue
+	}
+	voters, answering := tally(statusVoters(status))
+	quorum := metav1.Condition{
+		Type:               etcdv1alpha1.ConditionQuorumAtRisk,
+		Reason:             etcdv1alpha1.ReasonEtcdQuorumIntact,
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: generation,
+		LastTransitionTime: now,
+	}
+	switch {
+	case reason == etcdv1alpha1.ReasonEtcdQuorumWouldBreak:
+		quorum.Status, quorum.Reason, quorum.Message = metav1.ConditionTrue, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message
+	case voters == 0:
+		quorum.Message = "no member has a vote yet"
+	case answering <= voters/2:
+		quorum.Status, quorum.Reason = metav1.ConditionTrue, etcdv1alpha1.ReasonEtcdQuorumAtRisk
+		quorum.Message = fmt.Sprintf("%d of %d voters answer the etcd protocol: fewer than a majority", answering, voters)
+	default:
+		quorum.Message = fmt.Sprintf("%d of %d voters answer the etcd protocol", answering, voters)
+	}
+	return []metav1.Condition{ready, quorum, etcdCARotatedCondition(status, generation, now)}
+}
+
+// statusVoters turns the voters the status reports into the protocol's
+// members, for the arithmetic of quorum.
+func statusVoters(status etcdv1alpha1.EtcdClusterStatus) []Member {
+	voters := make([]Member, 0, len(status.Members))
+	for _, member := range status.Members {
+		if member.State != etcdv1alpha1.EtcdMemberVoter {
+			continue
+		}
+		voters = append(voters, Member{Name: member.Name, Ready: member.Ready, Leader: member.Leader})
+	}
+	return voters
+}
+
+// preserveConditionTransitionTimes keeps the stored LastTransitionTime of a
+// condition whose Status is unchanged.
+func preserveConditionTransitionTimes(desired []metav1.Condition, stored []metav1.Condition) {
+	for i := range desired {
+		if existing := meta.FindStatusCondition(stored, desired[i].Type); existing != nil && existing.Status == desired[i].Status {
+			desired[i].LastTransitionTime = existing.LastTransitionTime
+		}
+	}
+}
+
+func (r *EtcdClusterReconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now().UTC()
+	}
+	return time.Now().UTC()
+}
+
+func (r *EtcdClusterReconciler) memberReadyTimeout() time.Duration {
+	if r.MemberReadyTimeout > 0 {
+		return r.MemberReadyTimeout
+	}
+	return defaultMemberReadyTimeout
+}
+
+func (r *EtcdClusterReconciler) maxRecreates() int32 {
+	if r.MaxRecreates > 0 {
+		return r.MaxRecreates
+	}
+	return defaultMaxRecreates
+}
+
+// SetupWithManager registers the reconciler with its watches: the
+// EtcdClusters, their EtcdMembers, the Pods and claims of the members
+// (mapped by the cluster label), and the Secrets labelled as client CAs.
+// Different clusters reconcile in parallel; one cluster reconciles one pass
+// at a time.
+func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	labelled := builder.WithPredicates(predicate.NewPredicateFuncs(belongsToAnEtcdCluster))
+	concurrency := r.MaxConcurrentReconciles
+	if concurrency <= 0 {
+		concurrency = defaultMaxConcurrentReconciles
+	}
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&etcdv1alpha1.EtcdCluster{}).
+		Owns(&etcdv1alpha1.EtcdMember{}).
+		Owns(&policyv1.PodDisruptionBudget{}).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
+		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		Complete(r)
+}
+
+// belongsToAnEtcdCluster reports whether an object is one of an EtcdCluster:
+// the Pods and claims of the cluster carry its label.
+func belongsToAnEtcdCluster(object client.Object) bool {
+	return object.GetLabels()[etcdv1alpha1.EtcdClusterLabel] != ""
+}
+
+// clusterOfLabel maps an object to the EtcdCluster its label names.
+func clusterOfLabel(_ context.Context, object client.Object) []ctrl.Request {
+	if !belongsToAnEtcdCluster(object) {
+		return nil
+	}
+	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: object.GetNamespace(), Name: object.GetLabels()[etcdv1alpha1.EtcdClusterLabel]}}}
+}

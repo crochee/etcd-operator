@@ -1,0 +1,332 @@
+# Repository Guidelines
+
+## Project Overview
+
+`etcd-operator` turns the `etcd.crochee.io/v1alpha1` custom resources into
+etcd clusters that behave the way etcd's protocol requires:
+
+- **`EtcdCluster`** (`api/v1alpha1`): a cluster of `spec.replicas` (odd, 1–7)
+  members: image version, storage size (immutable), resources, CA (self-signed
+  or a cert-manager Issuer), `paused`, and an optional S3 snapshot for
+  bootstrap restore. The operator creates one **`EtcdMember`** per ordinal,
+  named `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same
+  name) and PVC (`<member>-data`) are owned by the `EtcdMember`.
+- **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
+  `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
+  `peerURL` and conditions. A deleted member is removed from etcd by its
+  finalizer, then replaced at the same ordinal with a new identity.
+Consumers are not a CRD of this module: a specialist etcd operator serves
+Kubernetes apiservers, services with the etcd client SDK and anything else.
+The operator enables authentication with the passwordless `root` and
+`etcd-admin` users and publishes the admin client certificate in
+`<cluster>-admin`; consumers create their own users and roles with that
+credential. A consumer that needs the members to trust a CA of its own drops
+a Secret labelled `etcd.crochee.io/client-ca=true` (key `ca.crt`) in the
+namespace of the cluster. A consumer that needs a cluster kept alive while the
+`EtcdCluster` is being deleted holds a finalizer on it; the operator keeps
+serving while any other finalizer is present and tears down only when its own
+finalizer is the last one left. `kcm` keeps its own `EtcdClient` CRD and
+controller in `kcm`.
+
+The reconciler is a **single controller** over `EtcdCluster` and its members:
+one workqueue key per cluster serializes every change of that cluster, and
+different clusters run in parallel. Every pass refreshes live state from etcd
+first (`MemberList`, per-member `Status`, `AlarmList`, `AuthEnabled`, cluster
+ID); status observation fields are never decision inputs. Scaling adds one
+learner at a time and promotes it only when etcd's own `MemberPromote`
+accepts it; scale-down removes the highest ordinal whose removal keeps quorum,
+moving the leader first; rolling changes restart followers first and the
+leader last; CORRUPT and NOSPACE alarms are remediated ahead of everything
+else; `Paused` stops mutations but not observation.
+
+The module is both a standalone operator (`cmd/etcd-operator`) and a library
+(`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
+by default (one process for Clusters and etcd), or leaves to the standalone
+operator with `--etcd-operator=external`.
+
+## Architecture & Data Flow
+
+1. A pass over an `EtcdCluster` reads the object and its `EtcdMember`s. If
+   the cluster is not paused and not being deleted, it prepares the PKI and
+   objects (cert-manager Issuers/Certificates, Services, Pod template
+   ConfigMap, trust bundle ConfigMap, labelled client CAs, PDB) and then runs
+   the live refresh against etcd with the admin certificate and trust bundle.
+2. Priority of actions, first match wins: `Paused` (status only) → cluster
+   deletion (while another finalizer holds the cluster it keeps serving;
+   once the operator's finalizer is the only one, clear member finalizers,
+   release) → terminating members (best-effort `MoveLeader`, quorum precheck,
+   `MemberRemove`, delete Pod and claim, release finalizer; skipped while
+   the cluster is going) → CORRUPT alarm → NOSPACE alarm → promote a caught-up
+   learner → add an unlisted member as a learner (all listed voters answering,
+   claim first, one learner) → repair unready members (recreate ladder with
+   `recreateCount`, replace on data loss or at 3) → remove ghosts → readiness
+   gate → scale up (next missing ordinal: PVC before
+   `MemberAddAsLearner`, Pod after it is listed; seed bootstrap uses
+   `--initial-cluster-state=new`) → scale down (highest ordinal that keeps
+   quorum, leader moved first, `MemberRemove`, delete `EtcdMember`
+   foreground) → roll (stale Pod template hash, followers first, leader
+   last) → PDB/Pod role labels → auth (root and `etcd-admin`) → CA rotation →
+   one status write per object when it differs.
+3. Member Pods run `registry.k8s.io/etcd:<spec.version>` on TLS only:
+   peer and client certificates from `<cluster>-peer` and `<cluster>-server`
+   Secrets, the admin certificate in `<cluster>-admin`, the trust bundle in
+   `<cluster>-trusted-ca`. Authentication is enabled on the first member that
+   answers, after the `root` and `etcd-admin` users exist. The admin
+   certificate is the cluster credential: `status.adminSecret` names it and
+   `status.endpoints` is the client Service. Consumers create their own users
+   and roles with it; CAs of other client certificates are trusted through
+   Secrets labelled `etcd.crochee.io/client-ca`.
+4. A `Member` becomes `Ready` as an `EtcdMember` condition only when it
+   answers the etcd protocol **and** is a voter; a learner is never Ready.
+   `EtcdCluster` reports `Ready`, `QuorumAtRisk` and `CARotated`, and its
+   printer columns show the user-facing facts: Ready, Phase, Version,
+   Endpoint, Admin Secret and Age. `kubectl get etcdmembers` is for
+   technicians: Cluster, Phase, State, Ready, Leader, Member ID, Age.
+   Alarms are remediated with progress persisted in `status.maintenance`
+   (`alarm`, `compactedRevision`, `defragmented`).
+5. Snapshot bootstrap: if `spec.snapshot.s3` is set and `status.clusterID` is
+   still empty, the seed Pod (ordinal 0) gets two init containers:
+   `install-tools` copies the operator binary (`copy-self`) into a shared
+   emptyDir, and `restore` runs `snapshot-restore` inside the etcd image so
+   `etcdutl snapshot restore` matches `spec.version`. The agent downloads the
+   exact S3 object with a stdlib SigV4 GET, skips when `<data-dir>/member`
+   exists, wipes a partial data dir, and restores. Once the cluster ID is
+   latched, the init containers are never rendered again.
+6. `kcm` consumes the library: `internal/controller/cluster_etcd.go` creates
+   its own `kcm.io/v1alpha1 EtcdClient` objects, reads `EtcdCluster` status
+   and the trusted CA ConfigMap (`ca.crt`, `own.crt`), sets the
+   `/kcm/<Cluster>` prefix explicitly, declares the Cluster CA as a labelled
+   client CA Secret, holds the referenced `EtcdCluster`s with a
+   `kcm.io/etcd-cluster-in-use-<Cluster>` finalizer, and registers the
+   embedded etcd controllers through
+   `github.com/crochee/etcd-operator/controller` unless
+   `--etcd-operator=external` is passed. A kcm `EtcdClient` controller syncs
+   each consumer's etcd user and role using the admin credential.
+
+The packages, with the direction imports go:
+
+```
+cmd/etcd-operator          flags, manager wiring, subcommands snapshot-restore and copy-self
+  ├─ controller            the public embedding entry: Options, SetupWithManager (what kcm imports)
+  │    └─ internal/etcd    the single reconciler, live protocol client, renderers, CA rotation
+  │         ├─ api/v1alpha1    EtcdCluster, EtcdMember types and constants
+  │         └─ certificate     cert-manager Certificate state and rotation helpers (public, shared with kcm)
+  └─ internal/snapshot     S3 SigV4 client and etcdutl snapshot restore agent
+deploy/build/Dockerfile    the operator + agent image
+config/                    CRDs, RBAC, manager, default kustomization, samples
+test/e2e/                  kind e2e (built with -tags e2e)
+```
+
+Everything that touches an API server is `cmd/`, `controller/`, `internal/etcd`
+and `internal/snapshot`; the renderers and lifecycle decisions are pure.
+
+## Key Directories
+
+| Path | Purpose |
+|---|---|
+| `api/v1alpha1/` | the `EtcdCluster`, `EtcdMember` APIs: spec, status, phases, CEL rules and printer columns as markers |
+| `controller/` | the public `Options` and `SetupWithManager` `kcm` embeds |
+| `internal/etcd/` | the single reconciler, protocol client, renderers, lifecycle decisions, CA rotation and their tests |
+| `internal/snapshot/` | S3 SigV4 GET, `copy-self`, `snapshot-restore` |
+| `certificate/` | cert-manager `Certificate` state (`StateOf`) and rotation helpers shared with `kcm` |
+| `cmd/etcd-operator/` | the `main` package and subcommand dispatch |
+| `config/` | `crd/bases` and `rbac` are generated; `manager`, `default` and `samples` are kustomize sources |
+| `deploy/build/` | the Dockerfile |
+| `test/e2e/` | the kind e2e (built with `-tags e2e`) |
+| `test/ci/` | the workflows' self-check |
+| `docs/adr/`, `docs/agents/` | decision records; how the agent skills use this repo |
+| `.scratch/` | the spec and tickets, tracked locally |
+
+## Important Files
+
+| Path | Purpose |
+|---|---|
+| `go.mod` | module `github.com/crochee/etcd-operator`; the `go` floor; every tool pinned by a `tool` directive |
+| `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup` |
+| `api/v1alpha1/etcdcluster_types.go`, `etcdclient_types.go`, `carotation.go` | edit these, never the generated files |
+| `api/v1alpha1/zz_generated.deepcopy.go`, `config/crd/bases/*.yaml`, `config/rbac/cluster_role.yaml` | generated by `make manifests`; commit the result unchanged |
+| `internal/etcd/etcdcluster_controller.go` | the single reconciler: where a pass starts, the conditions, the RBAC markers |
+| `internal/etcd/lifecycle.go` | pure quorum arithmetic, victim and roll selection, phase decisions |
+| `internal/etcd/client.go`, `membership.go` | the etcd protocol interface and its `client/v3` implementation |
+| `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
+| `internal/etcd/ca_rotation.go` | self-signed CA rotation |
+| `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
+| `GLOSSARY.md`, `docs/adr/` | the vocabulary and the decisions |
+
+## Runtime/Tooling Preferences
+
+- **Runtime: Go**, at the version of the `go` directive of `go.mod` (1.27.5) or
+  newer; a stdlib symbol newer than that directive fails the build.
+- **Module path** `github.com/crochee/etcd-operator`.
+- **Dependencies**: `k8s.io/*` v0.37.0, `sigs.k8s.io/controller-runtime` v0.25.3,
+  cert-manager v1.21.3, `go.etcd.io/etcd/client/v3` v3.7.5 (membership, auth,
+  alarms, maintenance and status are first-class API; no etcdctl is exec'd by
+  the operator; the restore agent execs `etcdutl` from the etcd image).
+  S3 access is stdlib SigV4: no AWS SDK. A new dependency needs a named reason
+  and a pinned version; `go mod tidy -diff` stays empty.
+- **Tools** are pinned in `go.mod` and run as `go tool <name>`: `controller-gen`,
+  `setup-envtest`, `golangci-lint`, `shellcheck`, `govulncheck`.
+- The image is `ghcr.io/crochee/etcd-operator`, tagged `IMG_TAG` (`dev` by
+  default). It holds the controller binary, which also serves as the snapshot
+  restore agent.
+
+## Testing & QA
+
+| Seam | What it proves | Command |
+|---|---|---|
+| envtest | CRDs, defaults, CEL, status subresource, printer columns; the single reconciler against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, zero-write settled pass | `make test` (or `make test-envtest`) |
+| protocol | the real `clientv3` path against a fake etcd gRPC server over TLS: status, cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
+| unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing and restore agent guarding, cert-manager state | `make test` |
+| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, snapshot restore | `make e2e` (needs docker and network) |
+
+- `make test` runs `go test -race -shuffle=on ./...` with `KUBEBUILDER_ASSETS`
+  set, so the suites must not depend on their order: every object is named
+  after its test (`objectName(t)`), and nothing is shared between tests except
+  what a test cleans up itself.
+- Per change: `make fmt`, `make vet`, `make lint`, `make manifests` (no diff)
+  and `go mod tidy -diff` (empty), then `crapper .` and `dryer .` from the
+  repository root, which must both pass; they report under `.metrics/`, which
+  is ignored and never committed.
+
+## Working in this repo
+
+- Change `api/v1alpha1` or a marker, then run `make manifests`; never edit a
+  generated file by hand.
+- The RBAC of the operator is its markers in `internal/etcd` plus the table
+  test in `internal/etcd/rbac_test.go`: a new verb goes into both.
+- Spec, tickets, code and docs use the words of `GLOSSARY.md`; a term that
+  settles is added there in the same change. A decision is an ADR in
+  `docs/adr/`, one file per decision: `status`, the decision, the options
+  considered, the consequences.
+- A member is removed from etcd before its Pod and PVC go; a new member of an
+  ordinal is created only after the old `EtcdMember`, Pod and PVC are gone.
+- An empty data directory never starts with a member's old identity: data loss
+  means replace, never recreate in place.
+- The snapshot restore path exists only at bootstrap (`status.clusterID`
+  empty); a restored data dir has a new cluster ID and cannot join a live
+  cluster.
+
+## Agent skills
+
+### Issue tracker
+
+Issues 以 markdown 文件存在 `.scratch/<feature-slug>/`（本地跟踪，不用 `gh`）。见 `docs/agents/issue-tracker.md`。
+
+### Triage labels
+
+五个标准 triage 角色，标签字符串与角色名相同（`needs-triage` / `needs-info` / `ready-for-agent` / `ready-for-human` / `wontfix`）。见 `docs/agents/triage-labels.md`。
+
+### Domain docs
+
+single-context：根 `GLOSSARY.md` + `docs/adr/`。见 `docs/agents/domain.md`。
+
+### Operator rules
+
+Any CRD, controller, webhook, or conversion work in this repo follows `skill://k8s-operator`
+(read it before designing or reviewing an operator). Its binding rules:
+
+- **Level-triggered, not edge-triggered.** Re-read the CR inside reconcile, recompute the whole
+  desired state, converge. A deleted object is a successful reconcile.
+- **The API is the product.** Schema, defaults, validation, versioning and status are contracts
+  enforced by the API server. Write the CRD before the controller.
+- **Idempotent writes only.** A second reconcile from a settled state performs zero writes:
+  create-then-`AlreadyExists`, patch-by-diff or SSA, delete-then-`NotFound`.
+- **Never mutate an object from the cache** — `DeepCopy` before any change.
+- **No `time.Sleep`, no goroutine without a stop** — return `RequeueAfter`; background work gets a
+  context and a deadline.
+- **One status write per pass, only when it differs** — no changing timestamps in status, no
+  per-item writes.
+- **Permanent failure is a condition, not an error** — `Ready=False` with a stable `reason`;
+  errors are for transients only.
+- **Finalizers are added before external state exists, removed only after cleanup is confirmed**;
+  cleanup must be idempotent and bounded.
+- **Ownership is explicit** — owner refs on every child, deterministic names, never adopt a child
+  without checking labels + owner refs, never fight another controller over one field.
+- **`spec` is user-owned; the controller writes `status` only**, plus the `metadata` fields it
+  documents (finalizers, labels).
+- **RBAC is generated from markers and reviewed as a diff** — no `*` verbs, no cluster-wide write
+  unless the design says so.
+- **Webhooks must have a chosen `failurePolicy`** and a TLS certificate that rotates without a
+  restart loop.
+- **CRDs are applied before the controller that uses them**; a stored version is never dropped
+  until `status.storedVersions` is clean.
+
+Test layers: unit + fake client for branching and requeue decisions; envtest for schema, defaults,
+CEL, immutability, status subresource; kind for workloads and owner-ref GC; `operator-chaos` for
+drift repair. Never assert API semantics on the fake client.
+
+#### Verification per change
+
+- [ ] `controller-gen` regenerates and `make manifests` produces no diff.
+- [ ] The CRD applies to envtest and the sample CR is accepted.
+- [ ] `go test -race -shuffle=on ./...` passes; envtest suites pass with `KUBEBUILDER_ASSETS`
+      set.
+- [ ] A second reconcile performs zero writes (asserted, not assumed).
+- [ ] Every `return` in the diff is classified: done, requeue duration, transient error, or
+      condition.
+- [ ] RBAC diff reviewed: no new `*`, no new cluster-scoped write without a reason.
+
+### Go rules
+
+All Go work in this repo follows `skill://golang-dev` (read it before writing or reviewing Go).
+Its binding rules:
+
+- **No discarded error** — `_ = f()` only with a comment saying why the failure is safe.
+- **No `context.Context` in a struct field, no `nil` context** — first parameter, named `ctx`.
+- **No goroutine without an owner and a stop condition** — `ctx.Done()`, a closed channel, or a
+  bounded `WaitGroup`.
+- **No blocking call while holding a lock** — copy out, unlock, work.
+- **No `panic` in library code** — one `recover` at the process boundary.
+- **Errors are matched by type or sentinel, never by message text**, and wrapped once, at the
+  layer that adds meaning.
+- **Interfaces belong to the consumer, 1–3 methods** — accept an interface, return a concrete
+  type.
+- **`http.Server` sets all four timeouts** — a zero is an intentional decision, not a default.
+- **Every input has a size limit** — body, JSON depth, decompressed bytes, query count, uploads.
+- **Secrets and tokens come from `crypto/rand` and the environment** — never `math/rand`, never a
+  literal, never a log line.
+- **`go.mod`'s `go` directive gates every stdlib symbol** — `stdversion` fails the build on a
+  newer one.
+- **`unsafe` lives behind one safe wrapper** — every conversion states its invariant; no
+  `//go:linkname`.
+- **No new dependency without a named reason and a pinned version** — standard library first.
+
+#### Verification per change
+
+- [ ] `gofmt -l .` is empty; `go vet ./...` passes.
+- [ ] `golangci-lint run` reports nothing new; every new disable carries a reason.
+- [ ] `go test -race -shuffle=on ./...` passes, and the new test fails when the change is
+      reverted.
+- [ ] Parser or decoder boundaries have a fuzz target with a committed seed corpus.
+- [ ] `go mod tidy -diff` is empty.
+- [ ] `govulncheck ./...` reports no reachable vulnerability.
+- [ ] Every new `unsafe` conversion states its invariant and passes `-race` (checkptr).
+
+### Requirement pipeline
+
+任何改动都走这条链，深度按改动大小裁剪：小改动（单文件修 bug、改文案、补测试、纯重构）只走第 0
+步和门禁——`ponytail` 砍到最小完整改动，`tdd` 写完，`ub-mode` 过门禁；其余改动走全链。不用等用户
+手动 `/skill:` 调用。
+
+| 阶段 | skill | 产出 | 何时停 |
+|---|---|---|---|
+| 0 收敛 | `ponytail` | 最小完整改动：先砍需求，再动手 | 决策梯第一级就成立 |
+| 1 澄清 | `grilling`（需要同时落 `GLOSSARY.md`／ADR 时用 `grill-with-docs`） | 共享理解：设计树每个分支都定了 | 用户确认已达成共识 |
+| 2 规格 | `to-spec` | `.scratch/<feature-slug>/spec.md`，`Status: ready-for-agent` | 测试缝经用户确认后发布 |
+| 3 拆票 | `to-tickets` | `.scratch/<feature-slug>/issues/<NN>-<slug>.md`，含 `Blocked by:` | 粒度与阻塞边经用户确认 |
+| 4 实现 | `implement-spec` | 集成分支，每票一个 subagent（各自 worktree，内部走 `tdd`），merger 合并，最后 `code-review` | 全部票 resolved |
+| 5 收尾 | `code-review` / `ponytail-review` / `retro` | 评审结论、流程改进 | — |
+| 门禁 | `ub-mode` | `.metrics/` 报告 | `crapper` 与 `dryer` 通过 |
+
+规则：
+
+- 这些 skill 上游标了 `disable-model-invocation: true`，默认只能用户点名调用；本节在本仓库覆盖
+  这一默认——遇到改动就按阶段顺序自己读 `skill://<name>` 并执行，不要求用户先开口。
+- 不跳阶段：需求没问清不进 `to-spec`（它只综合已有对话，不访谈）；spec 和票据没发布不写代码。
+- 每阶段只停在该停的地方（见「何时停」），其余自动推进。
+- 产物落 `.scratch/`，遵循 `docs/agents/issue-tracker.md`；状态用 `docs/agents/triage-labels.md`
+  的五个角色。
+- spec、票据、代码都用 `GLOSSARY.md` 的词；术语定下来时当场用 `domain-modeling` 更新
+  `GLOSSARY.md`，够 ADR 三条件的决策写进 `docs/adr/`。
+- 任何改动都先写失败测试，`crapper` 与 `dryer` 通过才算完成；冗余和腐化由 `ponytail` 决策梯和
+  `ponytail-review` 拦，需要全仓体检时按需跑 `ponytail-audit` 与 `ponytail-debt`（不进自动链）。

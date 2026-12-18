@@ -1,0 +1,208 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: etcdmembers.etcd.crochee.io
+spec:
+  group: etcd.crochee.io
+  names:
+    kind: EtcdMember
+    listKind: EtcdMemberList
+    plural: etcdmembers
+    shortNames:
+    - em
+    singular: etcdmember
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.cluster
+      name: Cluster
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.state
+      name: State
+      type: string
+    - jsonPath: .status.ready
+      name: Ready
+      type: string
+    - jsonPath: .status.leader
+      name: Leader
+      type: string
+    - jsonPath: .status.memberID
+      name: Member ID
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          EtcdMember is one member of an EtcdCluster: it owns the Pod the member runs
+          in and the claim it keeps its data on. The operator creates the members of
+          an EtcdCluster, named <etcdcluster>-<ordinal>, and adds each to the etcd
+          cluster by the protocol; deleting one forces its replacement at the same
+          ordinal.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: EtcdMemberSpec defines the desired state of an EtcdMember.
+            properties:
+              cluster:
+                description: |-
+                  Cluster is the name of the EtcdCluster the member belongs to. It cannot
+                  change: a member is a member of one etcd cluster for good.
+                maxLength: 53
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                type: string
+            required:
+            - cluster
+            type: object
+            x-kubernetes-validations:
+            - fieldPath: .cluster
+              message: cluster cannot be changed once the EtcdMember is created
+              rule: '!has(oldSelf.cluster) || oldSelf.cluster == self.cluster'
+          status:
+            description: |-
+              EtcdMemberStatus defines the observed state of an EtcdMember.
+              The operator is its only writer.
+            properties:
+              conditions:
+                description: |-
+                  Conditions report the member: Ready says whether it answers the etcd
+                  protocol as a voter.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              leader:
+                description: |-
+                  Leader reports whether the member has the leadership of the etcd cluster.
+                  It is stored even when false.
+                type: boolean
+              memberID:
+                description: |-
+                  MemberID is the ID etcd gave the member, as its decimal string: absent
+                  until etcd lists the member.
+                pattern: ^[0-9]+$
+                type: string
+              observedGeneration:
+                description: ObservedGeneration is the metadata.generation the status
+                  was computed from.
+                format: int64
+                type: integer
+              peerURL:
+                description: PeerURL is where the other members reach this one.
+                type: string
+              phase:
+                description: Phase is the phase of the member's lifecycle.
+                enum:
+                - Pending
+                - Provisioning
+                - Ready
+                - Recreating
+                - Replacing
+                - Terminating
+                type: string
+              ready:
+                description: |-
+                  Ready reports whether the member answers the etcd protocol. It is
+                  stored even when false: the columns of kubectl read it.
+                type: boolean
+              recreateCount:
+                description: |-
+                  RecreateCount is how many times the operator restarted the member's Pod
+                  without it reaching Ready. At three, the cluster removes the member
+                  from etcd and replaces it at the same ordinal. It is written before
+                  the Pod delete and reset when the member becomes Ready.
+                format: int32
+                type: integer
+              state:
+                description: |-
+                  State is the part the member takes in the consensus: absent until etcd
+                  lists the member.
+                enum:
+                - Learner
+                - Voter
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
