@@ -20,14 +20,6 @@ rules:
   - ""
   resources:
   - persistentvolumeclaims
-  verbs:
-  - create
-  - get
-  - list
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - pods
   verbs:
   - create
@@ -41,9 +33,11 @@ rules:
   resources:
   - secrets
   verbs:
+  - create
   - delete
   - get
   - list
+  - patch
 - apiGroups:
   - ""
   - events.k8s.io
