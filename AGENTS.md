@@ -13,8 +13,9 @@ etcd clusters that behave the way etcd's protocol requires:
   template; it must hold a container named `etcd`, and the operator overlays
   what the etcd protocol requires: image, command line, certificate volumes
   and mounts, labels, no service account token), CA (self-signed or a
-  cert-manager Issuer), `paused`, and an optional S3 snapshot for bootstrap
-  restore. The operator creates one **`EtcdMember`** per ordinal, named
+  cert-manager Issuer), `paused`, an optional S3 snapshot for bootstrap
+  restore, and an optional backup schedule (`spec.backup`: `every`, `retention`,
+  `destination`) that takes per-member snapshots. The operator creates one **`EtcdMember`** per ordinal, named
   `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same name),
   PVCs (`<template>-<member>`) and peer/server Certificates and Secrets
   (`<member>-peer`, `<member>-server`) are owned by the `EtcdMember`; the CA,
@@ -28,6 +29,21 @@ etcd clusters that behave the way etcd's protocol requires:
   never removed to scale down (see ADR 0006). A deleted member is removed
   from etcd by its finalizer, then replaced at the same ordinal with a new
   identity.
+- **`EtcdSnapshot`** (`api/v1alpha1`): one runtime snapshot of one member of
+  an `EtcdCluster` (`spec.cluster`, `spec.member`, immutable
+  `spec.destination`: exactly one of `s3` or `pvc`). The operator runs one
+  Job (named after the snapshot, owned by it) with the `snapshot-save`
+  subcommand of the operator image, pointed at the member's own client URL,
+  writing the snapshot to S3 (streaming SigV4 PUT, `UNSIGNED-PAYLOAD`) or to
+  a per-snapshot claim `<snapshot>-data` it creates (`snapshot.db`); the
+  cluster controller creates scheduled snapshots with label
+  `etcd.crochee.io/scheduled=true` from `EtcdCluster.spec.backup` and prunes
+  per member. `status` carries `phase` (`Pending`/`Running`/`Succeeded`/`Failed`),
+  `reason`, `location`, `sizeBytes`, `revision`. Deleting an `EtcdSnapshot`
+  keeps the data unless it carries `etcd.crochee.io/prune=true`; the finalizer
+  `etcd.crochee.io/snapshot-data` enforces that order. Restore stays
+  bootstrap-only (`spec.snapshot.s3`, ADR 0003); an `EtcdSnapshot` is never a
+  restore source.
 Consumers are not a CRD of this module: a specialist etcd operator serves
 Kubernetes apiservers, services with the etcd client SDK and anything else.
 The operator enables authentication with the passwordless `root` and
@@ -41,7 +57,7 @@ serving while any other finalizer is present and tears down only when its own
 finalizer is the last one left. `kcm` keeps its own `EtcdClient` CRD and
 controller in `kcm`.
 
-There are **two controllers, one per CR**. `EtcdClusterReconciler` (one
+There are **three controllers, one per CR**. `EtcdClusterReconciler` (one
 workqueue key per cluster) owns the etcd protocol and the cluster: PKI,
 Services, PDB, trust bundle, the desired member set (creating and deleting
 `EtcdMember`s), every etcd mutation (`MemberAddAsLearner`, `MemberPromote`,
@@ -50,7 +66,20 @@ and the order of a roll. `EtcdMemberReconciler` (one key per member) owns the
 member's local objects: its peer and server Certificates and Secrets, its
 claims and its Pod from the template its spec carries, restarts and recreates,
 and the cleanup of a deleted member (Certificate, Secret, Pod, claims,
-finalizer). They coordinate through annotations of the member:
+finalizer). `EtcdSnapshotReconciler` (one key per snapshot) owns the
+snapshot's Job and claim: it checks the member is Ready and that no earlier
+snapshot of the same cluster is in flight (cluster-level serialization by
+creation time then name), creates the Job and PVC, maps Job/Pod state to
+`Running`/`Succeeded`/`Failed` (size and revision from the Pod termination
+message), and orders prune cleanup before releasing the snapshot finalizer;
+it is the only writer of `EtcdSnapshot` status. The cluster controller's
+backup branch (`internal/etcd/backup.go`) creates one scheduled `EtcdSnapshot`
+per member when `spec.backup.every` is due (`newest scheduled creation +
+every`, immediately when none exists; the tick name is
+`<cluster>-<member>-<unix seconds>`) and enforces per-member `retention`:
+excess scheduled snapshots are annotated `etcd.crochee.io/prune=true` before
+deletion; manual snapshots are never pruned. `Paused` and deletion skip the
+backup branch. Cluster and member controllers coordinate through annotations of the member:
 `etcd.crochee.io/restart-hash` lets one member at a time restart to the
 template hash the cluster controller chose, `etcd.crochee.io/restart-token`
 bumps a recreate, and `etcd.crochee.io/removed-from-etcd` says the member is
@@ -138,7 +167,31 @@ operator with `--etcd-operator=external`.
    exact S3 object with a stdlib SigV4 GET, skips when `<data-dir>/member`
    exists, wipes a partial data dir, and restores. Once the cluster ID is
    latched, the init containers are never rendered again.
-6. `kcm` consumes the library: `internal/controller/cluster_etcd.go` creates
+6. Runtime snapshots: an `EtcdSnapshot` is reconciled by
+   `EtcdSnapshotReconciler`, which creates its `<snapshot>-data` claim (PVC
+   destination) and one Job named after the snapshot. The Job mounts the
+   cluster admin Secret, its trusted CA ConfigMap and the destination (S3
+   credentials/CA Secret, or the claim at `/backup`), then runs
+   `/etcd-operator snapshot-save` against
+   `https://<member>.<cluster>-client.<ns>.svc:2379`: the agent records the
+   member's revision via `Status`, streams `Maintenance.Snapshot` directly to
+   S3 with SigV4 PUT (`x-amz-content-sha256: UNSIGNED-PAYLOAD`) or to
+   `/backup/snapshot.db` via a temp file, and writes
+   `{"sizeBytes":…,"revision":…}` to the Pod termination message. The Job has
+   `backoffLimit: 0`; a failed snapshot is terminal (`Failed`), never retried.
+   Snapshots of one cluster serialize: a snapshot waits as `Pending` with
+   `AnotherSnapshotRunning` while an earlier one is not terminal. On deletion,
+   the finalizer `etcd.crochee.io/snapshot-data` releases only after pruning
+   S3 objects or the claim when `etcd.crochee.io/prune=true`; without the
+   annotation the data is kept and `status.location` remains the pointer.
+7. Backup schedule: when an unpaused `EtcdCluster` has `spec.backup`, its pass
+   takes one `scheduled=true` `EtcdSnapshot` per member at each due tick
+   (newest scheduled creation + `every`, or immediately when none) and prunes
+   each member's scheduled snapshots beyond `retention` by patching
+   `etcd.crochee.io/prune=true` and deleting them; it returns `RequeueAfter`
+   for the next due tick. Deleting the `EtcdCluster` cascades its scheduled
+   `EtcdSnapshot`s, Jobs and PVCs (ownerRefs), while S3 objects stay.
+8. `kcm` consumes the library: `internal/controller/cluster_etcd.go` creates
    its own `kcm.io/v1alpha1 EtcdClient` objects, reads `EtcdCluster` status
    and the trusted CA ConfigMap (`ca.crt`, `own.crt`), sets the
    `/kcm/<Cluster>` prefix explicitly, declares the Cluster CA as a labelled
@@ -152,12 +205,12 @@ operator with `--etcd-operator=external`.
 The packages, with the direction imports go:
 
 ```
-cmd/etcd-operator          flags, manager wiring, subcommands snapshot-restore and copy-self
+cmd/etcd-operator          flags, manager wiring, subcommands snapshot-restore, snapshot-save and copy-self
   ├─ controller            the public embedding entry: Options, SetupWithManager (what kcm imports)
-  │    └─ internal/etcd    the EtcdCluster and EtcdMember reconcilers, live protocol client, renderers, CA rotation
-  │         ├─ api/v1alpha1    EtcdCluster, EtcdMember types and constants
+  │    └─ internal/etcd    the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule, live protocol client, renderers, CA rotation
+  │         ├─ api/v1alpha1    EtcdCluster, EtcdMember, EtcdSnapshot types and constants
   │         └─ certificate     cert-manager Certificate state and rotation helpers (public, shared with kcm)
-  └─ internal/snapshot     S3 SigV4 client and etcdutl snapshot restore agent
+  └─ internal/snapshot     S3 SigV4 GET/PUT/DELETE client, snapshot-save agent and etcdutl snapshot restore agent
 deploy/build/Dockerfile    the operator + agent image
 config/                    CRDs, RBAC, manager, default kustomization, samples
 test/e2e/                  kind e2e (built with -tags e2e)
@@ -170,10 +223,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 
 | Path | Purpose |
 |---|---|
-| `api/v1alpha1/` | the `EtcdCluster`, `EtcdMember` APIs: spec, status, phases, CEL rules and printer columns as markers |
+| `api/v1alpha1/` | the `EtcdCluster`, `EtcdMember`, `EtcdSnapshot` APIs: spec, status, phases, CEL rules and printer columns as markers |
 | `controller/` | the public `Options` and `SetupWithManager` `kcm` embeds |
-| `internal/etcd/` | the EtcdCluster and EtcdMember reconcilers, protocol client, renderers, lifecycle decisions, CA rotation and their tests |
-| `internal/snapshot/` | S3 SigV4 GET, `copy-self`, `snapshot-restore` |
+| `internal/etcd/` | the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule and retention, protocol client, renderers, lifecycle decisions, CA rotation and their tests |
+| `internal/snapshot/` | S3 SigV4 GET/PUT/DELETE, `snapshot-save`, `copy-self`, `snapshot-restore` |
 | `certificate/` | cert-manager `Certificate` state (`StateOf`) and rotation helpers shared with `kcm` |
 | `cmd/etcd-operator/` | the `main` package and subcommand dispatch |
 | `config/` | `crd/bases` and `rbac` are generated; `manager`, `default` and `samples` are kustomize sources |
@@ -189,9 +242,11 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 |---|---|
 | `go.mod` | module `github.com/crochee/etcd-operator`; the `go` floor; every tool pinned by a `tool` directive |
 | `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup` |
-| `api/v1alpha1/etcdcluster_types.go`, `etcdclient_types.go`, `carotation.go` | edit these, never the generated files |
+| `api/v1alpha1/etcdcluster_types.go`, `etcdsnapshot_types.go`, `etcdclient_types.go`, `carotation.go` | edit these, never the generated files |
 | `api/v1alpha1/zz_generated.deepcopy.go`, `config/crd/bases/*.yaml`, `config/rbac/cluster_role.yaml` | generated by `make manifests`; commit the result unchanged |
-| `internal/etcd/etcdcluster_controller.go`, `member_controller.go` | the two reconcilers: where a pass of each starts, the conditions, the RBAC markers |
+| `internal/etcd/etcdcluster_controller.go`, `member_controller.go` | the cluster and member reconcilers: where a pass of each starts, the conditions, the RBAC markers |
+| `internal/etcd/snapshot_controller.go`, `backup.go` | the EtcdSnapshot reconciler, its Job/PVC renderers and prune ordering; the cluster backup schedule and per-member retention |
+| `internal/snapshot/save.go`, `s3.go` | the `snapshot-save` agent and the streaming SigV4 PUT/DELETE client |
 | `internal/etcd/lifecycle.go` | pure quorum arithmetic, victim and roll selection, phase decisions |
 | `internal/etcd/client.go`, `membership.go` | the etcd protocol interface and its `client/v3` implementation |
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
@@ -212,18 +267,20 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   and a pinned version; `go mod tidy -diff` stays empty.
 - **Tools** are pinned in `go.mod` and run as `go tool <name>`: `controller-gen`,
   `setup-envtest`, `golangci-lint`, `shellcheck`, `govulncheck`.
-- The image is `ghcr.io/crochee/etcd-operator`, tagged `IMG_TAG` (`dev` by
+-   The image is `ghcr.io/crochee/etcd-operator`, tagged `IMG_TAG` (`dev` by
   default). It holds the controller binary, which also serves as the snapshot
-  restore agent.
+  agent (`snapshot-save` in snapshot Jobs and restore init containers) and
+  `copy-self`; `make e2e` and the manager Deployment pass it as
+  `-snapshot-agent-image`.
 
 ## Testing & QA
 
 | Seam | What it proves | Command |
 |---|---|---|
-| envtest | CRDs, defaults, CEL, status subresource, printer columns; the single reconciler against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, zero-write settled pass | `make test` (or `make test-envtest`) |
+| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization, backup schedule and retention, zero-write settled pass | `make test` (or `make test-envtest`) |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS: status, cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
-| unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing and restore agent guarding, cert-manager state | `make test` |
-| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, snapshot restore | `make e2e` (needs docker and network) |
+| unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state | `make test` |
+| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
 
 - `make test` runs `go test -race -shuffle=on ./...` with `KUBEBUILDER_ASSETS`
   set, so the suites must not depend on their order: every object is named
@@ -250,7 +307,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   means replace, never recreate in place.
 - The snapshot restore path exists only at bootstrap (`status.clusterID`
   empty); a restored data dir has a new cluster ID and cannot join a live
-  cluster.
+  cluster. Runtime snapshots (`EtcdSnapshot`) never feed restore.
+- Deleting an `EtcdSnapshot` keeps its S3 object or PVC unless it carries
+  `etcd.crochee.io/prune=true`; retention pruning sets that annotation
+  before deletion.
 
 ## Agent skills
 

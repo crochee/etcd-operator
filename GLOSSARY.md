@@ -80,6 +80,14 @@ _Avoid_: initial member, seed（单独使用）
 新集群的 bootstrap 路径：种子成员 Pod 的 initContainer 从 S3 兼容存储下载指定对象、`etcdutl snapshot restore` 后以单成员新集群启动（得到新的 cluster ID）；运行中的集群扩容只走 learner 追赶，不能用恢复快照加入。
 _Avoid_: snapshot seeding, learner snapshot
 
+**EtcdSnapshot**:
+`etcd.crochee.io` API 中的一个自定义资源，代表**一个成员的一份运行期快照**：`EtcdSnapshotReconciler` 为它建一个 Job，Job 跑 operator 镜像的 `snapshot-save` 子命令，从该成员自己的 client URL 流式读出快照并写到目标（`spec.destination` 恰好一个 `s3` 或 `pvc`，创建后不可变）；PVC 目标由 operator 新建 `<snapshot>-data`，S3 目标流式 SigV4 PUT。同集群同一时刻只有一个快照在跑（其余 `Pending` + `AnotherSnapshotRunning`）。`status.location`（`s3://…` 或 `pvc://<claim>/snapshot.db`）记录留存位置；`EtcdSnapshotPhase` 为 `Pending`、`Running`、`Succeeded`、`Failed`（失败终态，不重试）。finalizer `etcd.crochee.io/snapshot-data` 在删除时生效：带 `etcd.crochee.io/prune=true` 时先删数据再放行，否则只放行 finalizer、数据保留；`etcd.crochee.io/scheduled=true` 标记备份调度生成的快照，按成员保留最近 `retention` 个。
+_Avoid_: backup CR（泛称时）, etcd backup job
+
+**Backup schedule**:
+`EtcdCluster.spec.backup`（`every`、`retention`、`destination`，三者全有或全无）：`EtcdClusterReconciler` 在未 `paused`、未删除时到期为每个成员建一个 `scheduled=true` 的 `EtcdSnapshot`（名字 `<cluster>-<member>-<tick unix 秒>`），并按成员保留最近 `retention` 个，超出的先打 `etcd.crochee.io/prune=true` 再删除；手工 CR 不被剪。
+_Avoid_: cron, snapshot policy
+
 **ClusterID latch**:
 `status.clusterID`：首次从 etcd 应答中取得后永久锁存；只有它为空时才会渲染 snapshot restore initContainer。
 _Avoid_: cluster id cache
