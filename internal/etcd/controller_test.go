@@ -411,6 +411,45 @@ func TestTerminatingMemberReportsQuorumAtRiskWhileMembershipCannotBeListed(t *te
 	}
 }
 
+// Holding a terminating member while etcd is unreachable must not stop the
+// pass: the missing Pods of the other members are how quorum comes back.
+func TestTerminatingMemberHeldWhileUnreachableStillRecreatesMissingMemberPods(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	victim := memberByName(t, members, "east-0").DeepCopy()
+	if err := h.client.Delete(context.Background(), victim); err != nil {
+		t.Fatalf("deleting the EtcdMember: %v", err)
+	}
+	for _, name := range []string{"east-1", "east-2"} {
+		if err := h.client.Delete(context.Background(), h.pod(memberByName(t, members, name))); err != nil {
+			t.Fatalf("deleting the Pod of %s: %v", name, err)
+		}
+		h.setMemberReady(cluster, name, false)
+	}
+	h.protocol.mu.Lock()
+	h.protocol.failures["Members"] = errUnreachable
+	h.protocol.mu.Unlock()
+	// One write per pass: each missing Pod is created in its own pass.
+	for range 3 {
+		h.reconcile(cluster)
+	}
+	for _, name := range []string{"east-1", "east-2"} {
+		if h.pod(memberByName(t, members, name)) == nil {
+			t.Errorf("the Pod of %s should be recreated while the terminating member is held", name)
+		}
+	}
+	stored := h.storedMember(victim)
+	var quorum *metav1.Condition
+	for i := range stored.Status.Conditions {
+		if stored.Status.Conditions[i].Type == etcdv1alpha1.ConditionQuorumAtRisk {
+			quorum = &stored.Status.Conditions[i]
+		}
+	}
+	if quorum == nil || quorum.Status != metav1.ConditionTrue || quorum.Reason != etcdv1alpha1.ReasonEtcdQuorumAtRisk {
+		t.Errorf("the terminating member should report QuorumAtRisk=True (QuorumAtRisk), got %+v", quorum)
+	}
+}
+
 // setLeader makes the listed member called name the leader in the fake.
 func (h *harness) setLeader(cluster *etcdv1alpha1.EtcdCluster, name string) {
 	h.t.Helper()

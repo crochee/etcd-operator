@@ -152,7 +152,9 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 				if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
 					return true, stage{}, err
 				}
-				return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s", message), nil
+				// Do not stop the pass: the missing Pods of the other members
+				// are what brings quorum back, and ensurePods recreates them.
+				continue
 			}
 		}
 		gone, err := p.deleteMemberData(ctx, member)
