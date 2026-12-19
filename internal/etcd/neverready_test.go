@@ -8,7 +8,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -36,8 +35,7 @@ func TestNeverReadyMemberOnNewTemplateIsNotRecreatedOrReplaced(t *testing.T) {
 	// (east-0 leads), and restarts its Pod on it; the other members keep the
 	// old template because the roll stops at a member that is not Ready.
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	cluster.Spec.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
-		Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--no-such-flag=true"}
 	cluster = h.reupdate(cluster)
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
@@ -130,7 +128,7 @@ func TestNeverReadyMemberOnNewTemplateIsNotRecreatedOrReplaced(t *testing.T) {
 	// Fix the template: the member takes the old template back, its Pod is
 	// restarted on it, it becomes Ready again and its recreate count resets.
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	cluster.Spec.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{}
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = nil
 	cluster = h.reupdate(cluster)
 	cluster, after := h.settle(cluster)
 	if !h.allReady(cluster) {
@@ -177,8 +175,7 @@ func TestNeverReadyMemberWithAnUnstartingPodIsReported(t *testing.T) {
 	claimUID := claim.UID
 
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	cluster.Spec.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
-		Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--no-such-flag=true"}
 	cluster = h.reupdate(cluster)
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
