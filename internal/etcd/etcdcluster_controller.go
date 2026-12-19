@@ -15,7 +15,8 @@
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;patch
-// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers;certificates,verbs=get;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;create;patch;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=patch
 
 package etcd
@@ -251,7 +252,7 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	// reference by default, so nothing deletes them with the Certificates:
 	// they hold the private keys of an etcd cluster that is going, and go
 	// here.
-	for _, suffix := range []string{caSuffix, caRotatingSuffix, peerSuffix, serverSuffix, adminSuffix} {
+	for _, suffix := range []string{caSuffix, caRotatingSuffix, adminSuffix} {
 		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: cluster.Name + suffix}}
 		if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("deleting the Secret %s of EtcdCluster %s: %w", secret.Name, cluster.Name, err)

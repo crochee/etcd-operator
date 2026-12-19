@@ -74,6 +74,7 @@ func TestClusterRoleGrantsWhatTheOperatorNeeds(t *testing.T) {
 		{"policy", "poddisruptionbudgets", "patch"},
 		{"cert-manager.io", "issuers", "patch"},
 		{"cert-manager.io", "certificates", "patch"},
+		{"cert-manager.io", "certificates", "delete"},
 		{"cert-manager.io", "certificates/status", "patch"},
 	}
 	for _, w := range want {

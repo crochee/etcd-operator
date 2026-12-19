@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -216,7 +217,7 @@ func Certificates(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) ([]
 // private key on re-issuance.
 func CertificatesForRotation(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme,
 	rotating bool) ([]*certmanagerv1.Certificate, error) {
-	issuer := cmmeta.IssuerReference{Name: cluster.Name + caSuffix, Kind: issuerKind, Group: issuerGroup}
+	issuer := clusterIssuerRef(cluster)
 	var certificates []*certmanagerv1.Certificate
 	if cluster.Spec.CA == nil || cluster.Spec.CA.IssuerRef == nil {
 		rootIssuer := cmmeta.IssuerReference{Name: cluster.Name + bootstrapSuffix, Kind: issuerKind, Group: issuerGroup}
@@ -232,23 +233,8 @@ func CertificatesForRotation(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.
 			},
 			PrivateKey: &certmanagerv1.CertificatePrivateKey{RotationPolicy: certmanagerv1.RotationPolicyAlways},
 		}))
-		issuer = cmmeta.IssuerReference{Name: cluster.Name + caSuffix, Kind: issuerKind, Group: issuerGroup}
-	} else {
-		issuer.Name = cluster.Spec.CA.IssuerRef.Name
 	}
-	domain := peerDomain(cluster)
-	// A member is reached by the other members and by the operator on its
-	// name under the peer Service; the wildcard covers every member.
-	names := []string{peerServiceName(cluster), domain, domain + ".cluster.local", "localhost", "*." + domain}
-	peerAndServer := []certmanagerv1.KeyUsage{certmanagerv1.UsageServerAuth, certmanagerv1.UsageClientAuth}
-	clientDomain := clientServiceName(cluster) + "." + cluster.Namespace + ".svc"
 	certificates = append(certificates,
-		newCertificate(cluster, cluster.Name+peerSuffix, issuer, certmanagerv1.CertificateSpec{
-			CommonName: cluster.Name + peerSuffix, DNSNames: names, IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
-		newCertificate(cluster, cluster.Name+serverSuffix, issuer, certmanagerv1.CertificateSpec{
-			CommonName:  cluster.Name + serverSuffix,
-			DNSNames:    []string{clientServiceName(cluster), clientDomain, clientDomain + ".cluster.local", "*." + domain, "localhost"},
-			IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
 		newCertificate(cluster, cluster.Name+adminSuffix, issuer, certmanagerv1.CertificateSpec{
 			CommonName: etcdv1alpha1.EtcdAdminUser, Usages: []certmanagerv1.KeyUsage{certmanagerv1.UsageClientAuth}}))
 	for _, certificate := range certificates {
@@ -257,6 +243,66 @@ func CertificatesForRotation(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.
 		}
 	}
 	return certificates, nil
+}
+
+// clusterIssuerRef returns the Issuer that signs the certificates of the
+// cluster and of its members: the one spec.ca.issuerRef names, or the CA
+// Issuer the operator built from its own root.
+func clusterIssuerRef(cluster *etcdv1alpha1.EtcdCluster) cmmeta.IssuerReference {
+	if cluster.Spec.CA != nil && cluster.Spec.CA.IssuerRef != nil {
+		return cmmeta.IssuerReference{Name: cluster.Spec.CA.IssuerRef.Name, Kind: issuerKind, Group: issuerGroup}
+	}
+	return cmmeta.IssuerReference{Name: cluster.Name + caSuffix, Kind: issuerKind, Group: issuerGroup}
+}
+
+// MemberCertificates returns the Certificates of a member: the peer
+// certificate it shows the other members and the server certificate it
+// serves with. Both are issued by the Issuer of the cluster into Secrets
+// named after the member and owned by it: they go with the member.
+func MemberCertificates(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	scheme *runtime.Scheme) ([]*certmanagerv1.Certificate, error) {
+	issuer := clusterIssuerRef(cluster)
+	domain := peerDomain(cluster)
+	// A member is reached by the other members and by the operator on its
+	// name under the peer Service; clients reach it by its name too.
+	memberDNS := []string{
+		member.Name, member.Name + "." + peerServiceName(cluster),
+		member.Name + "." + domain, member.Name + "." + domain + ".cluster.local",
+	}
+	peerAndServer := []certmanagerv1.KeyUsage{certmanagerv1.UsageServerAuth, certmanagerv1.UsageClientAuth}
+	clientDomain := clientServiceName(cluster) + "." + cluster.Namespace + ".svc"
+	certificates := []*certmanagerv1.Certificate{
+		newMemberCertificate(cluster, member, member.Name+peerSuffix, issuer, certmanagerv1.CertificateSpec{
+			CommonName: member.Name, DNSNames: append(slices.Clone(memberDNS), "localhost"),
+			IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
+		newMemberCertificate(cluster, member, member.Name+serverSuffix, issuer, certmanagerv1.CertificateSpec{
+			CommonName: member.Name,
+			DNSNames: append(slices.Clone(memberDNS),
+				clientServiceName(cluster), clientDomain, clientDomain+".cluster.local", "localhost"),
+			IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
+	}
+	for _, certificate := range certificates {
+		if err := own(member, certificate, scheme); err != nil {
+			return nil, fmt.Errorf("the Certificate %s: %w", certificate.Name, err)
+		}
+	}
+	return certificates, nil
+}
+
+// newMemberCertificate returns the Certificate of a member called name,
+// issued by issuer into the Secret of the same name, labelled for the member.
+func newMemberCertificate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	name string, issuer cmmeta.IssuerReference, spec certmanagerv1.CertificateSpec) *certmanagerv1.Certificate {
+	spec.SecretName, spec.IssuerRef = name, issuer
+	labels := map[string]string{
+		etcdv1alpha1.EtcdClusterLabel: cluster.Name,
+		etcdv1alpha1.EtcdMemberLabel:  member.Name,
+	}
+	spec.SecretTemplate = &certmanagerv1.CertificateSecretTemplate{Labels: maps.Clone(labels)}
+	return &certmanagerv1.Certificate{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cluster.Namespace, Labels: labels},
+		Spec:       spec,
+	}
 }
 
 // newCertificate returns the Certificate called name, issued by issuer into

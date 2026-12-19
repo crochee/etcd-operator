@@ -745,20 +745,20 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != member.UID {
 			continue
 		}
+		hash, hashErr := p.memberHash(ctx, member)
 		if isManualMember(member) {
 			// A manual member keeps the template its user gave it: its Pod is
 			// restarted when that template with the protocol overlaid, the
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
-			hash, err := p.memberHash(member)
-			if err != nil || member.Spec.PodTemplate == nil ||
+			if hashErr != nil || member.Spec.PodTemplate == nil ||
 				pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != p.podHash() {
+			hashErr != nil || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -793,13 +793,9 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 	}
-	hash := p.podHash()
-	if isManualMember(member) {
-		var err error
-		hash, err = p.memberHash(member)
-		if err != nil {
-			return true, stage{}, err
-		}
+	hash, err := p.memberHash(ctx, member)
+	if err != nil {
+		return true, stage{}, err
 	}
 	if err := p.authorizeRestart(ctx, member, hash); err != nil {
 		return true, stage{}, err
@@ -1083,7 +1079,11 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 			pod := &corev1.Pod{}
 			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
 			case err == nil:
-				if !pod.DeletionTimestamp.IsZero() || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != p.podHash() {
+				hash, hashErr := p.templateHash(ctx, member, p.template)
+				if hashErr != nil {
+					return true, stage{}, hashErr
+				}
+				if !pod.DeletionTimestamp.IsZero() || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
 					continue
 				}
 			case !apierrors.IsNotFound(err):

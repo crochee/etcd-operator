@@ -41,9 +41,9 @@ rules:
   - cert-manager.io
   resources:
   - certificates
-  - issuers
   verbs:
   - create
+  - delete
   - get
   - patch
 - apiGroups:
@@ -51,6 +51,14 @@ rules:
   resources:
   - certificates/status
   verbs:
+  - patch
+- apiGroups:
+  - cert-manager.io
+  resources:
+  - issuers
+  verbs:
+  - create
+  - get
   - patch
 - apiGroups:
   - coordination.k8s.io

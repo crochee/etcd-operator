@@ -290,13 +290,21 @@ func (r *EtcdClusterReconciler) existingOwnCA(ctx context.Context,
 	return nil, false, nil
 }
 
-// etcdLeavesNotIssuedBy returns the peer, server and admin Certificates of
-// the EtcdCluster whose certificate has not been issued by the active CA.
+// etcdLeavesNotIssuedBy returns the admin Certificate of the EtcdCluster and
+// the peer and server Certificates of every member whose certificate has not
+// been issued by the active CA.
 func (r *EtcdClusterReconciler) etcdLeavesNotIssuedBy(ctx context.Context,
 	cluster *etcdv1alpha1.EtcdCluster, active []byte) ([]string, error) {
+	members, err := r.etcdMembers(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
+	names := []string{cluster.Name + adminSuffix}
+	for _, member := range members {
+		names = append(names, member.Name+peerSuffix, member.Name+serverSuffix)
+	}
 	var unsigned []string
-	for _, role := range []string{peerSuffix, serverSuffix, adminSuffix} {
-		name := cluster.Name + role
+	for _, name := range names {
 		secret, err := r.pkiGetSecret(ctx, cluster.Namespace, name)
 		if err != nil {
 			return nil, err

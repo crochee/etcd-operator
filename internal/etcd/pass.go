@@ -31,9 +31,6 @@ type pass struct {
 	template    *corev1.PodTemplateSpec
 	trustBundle map[string]string
 	identity    Identity
-	// hash is what a Pod made of the template, the Secrets and the trust
-	// bundle of this pass is annotated with, computed once.
-	hash string
 	// block is why the members cannot move to the template the cluster
 	// renders now, nil when they can.
 	block *upgradeBlock
@@ -156,10 +153,10 @@ func (p *pass) prepare(ctx context.Context) (*stage, error) {
 		keepOld = hasActive && !leavesReady
 	}
 	var fallback []byte
-	if server, err := p.r.pkiGetSecret(ctx, cluster.Namespace, cluster.Name+serverSuffix); err != nil {
+	if admin, err := p.r.pkiGetSecret(ctx, cluster.Namespace, cluster.Name+adminSuffix); err != nil {
 		return nil, err
-	} else if server != nil {
-		fallback = server.Data["ca.crt"]
+	} else if admin != nil {
+		fallback = admin.Data["ca.crt"]
 	}
 	var triggerNames []string
 	if state.triggerRoot {
@@ -235,24 +232,29 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
-// podHash returns what a Pod started from the template, the Secrets and the
-// trust bundle of this pass is annotated with.
-func (p *pass) podHash() string {
-	if p.hash == "" {
-		p.hash = TemplateHash(p.template, p.secrets, p.trustBundle)
-	}
-	return p.hash
-}
-
-// memberHash returns what a Pod built from the template in the spec of member
-// is annotated with: the template with what the protocol requires overlaid,
-// the Secrets and the trust bundle.
-func (p *pass) memberHash(member *etcdv1alpha1.EtcdMember) (string, error) {
-	template, err := overlayTemplate(p.cluster, member.Spec.PodTemplate)
+// templateHash returns what a Pod of member built from template is annotated
+// with: the template with what the etcd protocol requires overlaid, the peer,
+// server and admin Secrets and the trust bundle.
+func (p *pass) templateHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (string, error) {
+	built, err := memberTemplate(p.cluster, member, template)
 	if err != nil {
 		return "", err
 	}
-	return TemplateHash(template, p.secrets, p.trustBundle), nil
+	secrets, ok, err := readMemberSecrets(ctx, p.r.PKI, p.cluster, member)
+	if err != nil {
+		return "", err
+	}
+	if !ok {
+		return "", fmt.Errorf("the certificates of EtcdMember %s are not issued yet", member.Name)
+	}
+	return TemplateHash(built, secrets, p.trustBundle), nil
+}
+
+// memberHash returns what a Pod built from the template in the spec of member
+// is annotated with.
+func (p *pass) memberHash(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, error) {
+	return p.templateHash(ctx, member, member.Spec.PodTemplate)
 }
 
 // loadTrustBundle reads the trust bundle ConfigMap the members mount.
@@ -283,8 +285,7 @@ func (p *pass) refresh(ctx context.Context) {
 		return
 	}
 	admin := p.secrets[p.cluster.Name+adminSuffix]
-	server := p.secrets[p.cluster.Name+serverSuffix]
-	p.identity = Identity{CA: server.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
+	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
 	protocol, err := p.r.Dial(ctx, endpoints, p.identity)
 	if err != nil {
 		p.liveErr = err

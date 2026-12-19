@@ -15,8 +15,10 @@ etcd clusters that behave the way etcd's protocol requires:
   and mounts, labels, no service account token), CA (self-signed or a
   cert-manager Issuer), `paused`, and an optional S3 snapshot for bootstrap
   restore. The operator creates one **`EtcdMember`** per ordinal, named
-  `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same name)
-  and PVCs (`<template>-<member>`) are owned by the `EtcdMember`.
+  `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same name),
+  PVCs (`<template>-<member>`) and peer/server Certificates and Secrets
+  (`<member>-peer`, `<member>-server`) are owned by the `EtcdMember`; the CA,
+  the admin certificate and the trust bundle stay cluster-level.
 - **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
   `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
   `peerURL` and conditions, and, in `spec.podTemplate`, the current template
@@ -45,9 +47,10 @@ Services, PDB, trust bundle, the desired member set (creating and deleting
 `EtcdMember`s), every etcd mutation (`MemberAddAsLearner`, `MemberPromote`,
 `MemberRemove`, `MoveLeader`, alarms, auth), the cluster and member status,
 and the order of a roll. `EtcdMemberReconciler` (one key per member) owns the
-member's local objects: its claims and its Pod from the template its spec
-carries, restarts and recreates, and the cleanup of a deleted member (Pod,
-claims, finalizer). They coordinate through annotations of the member:
+member's local objects: its peer and server Certificates and Secrets, its
+claims and its Pod from the template its spec carries, restarts and recreates,
+and the cleanup of a deleted member (Certificate, Secret, Pod, claims,
+finalizer). They coordinate through annotations of the member:
 `etcd.crochee.io/restart-hash` lets one member at a time restart to the
 template hash the cluster controller chose, `etcd.crochee.io/restart-token`
 bumps a recreate, and `etcd.crochee.io/removed-from-etcd` says the member is

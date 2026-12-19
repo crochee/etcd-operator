@@ -197,8 +197,8 @@ func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
 	for _, certificate := range certificates {
 		names = append(names, certificate.Name)
 	}
-	if diff := cmp.Diff([]string{"events-ca", "events-peer", "events-server", "events-admin"}, names); diff != "" {
-		t.Fatalf("the Certificates, the CA first, diff (-want +got):\n%s", diff)
+	if diff := cmp.Diff([]string{"events-ca", "events-admin"}, names); diff != "" {
+		t.Fatalf("the cluster Certificates, the CA first, diff (-want +got):\n%s", diff)
 	}
 	root := certificates[0].Spec
 	if !root.IsCA || root.SecretName != "events-ca" || root.IssuerRef.Name != "events-ca-bootstrap" ||
@@ -206,26 +206,9 @@ func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
 		t.Errorf("the root should be a CA for etcd:events:ca good for ten years, issued into events-ca by the bootstrap Issuer, got %+v", root)
 	}
 	issuer := cmmeta.IssuerReference{Name: "events-ca", Kind: "Issuer", Group: "cert-manager.io"}
-	peer, server, admin := certificates[1].Spec, certificates[2].Spec, certificates[3].Spec
-	if peer.IssuerRef != issuer || server.IssuerRef != issuer || admin.IssuerRef != issuer {
-		t.Errorf("the peer, server and admin certificates should be issued by events-ca, got %+v", []cmmeta.IssuerReference{peer.IssuerRef, server.IssuerRef, admin.IssuerRef})
-	}
-	// Every member is reached by the other members on its name under the
-	// peer Service, and the wildcard covers the members there are.
-	for dns, want := range map[string][]string{"events-peers": {"events-peers", "events-peers.etcd-system.svc", "*.events-peers.etcd-system.svc", "localhost"},
-		"events-client": {"events-client", "events-client.etcd-system.svc", "*.events-peers.etcd-system.svc", "localhost"}} {
-		got := peer.DNSNames
-		if dns == "events-client" {
-			got = server.DNSNames
-		}
-		for _, name := range want {
-			if !slices.Contains(got, name) {
-				t.Errorf("the %s certificate should be valid for %s, got %v", dns, name, got)
-			}
-		}
-	}
-	if !slices.Equal(peer.IPAddresses, []string{"127.0.0.1"}) || !slices.Equal(server.IPAddresses, []string{"127.0.0.1"}) {
-		t.Errorf("the peer and server certificates should be valid on the loopback, for the probes, got %v and %v", peer.IPAddresses, server.IPAddresses)
+	admin := certificates[1].Spec
+	if admin.IssuerRef != issuer {
+		t.Errorf("the admin certificate should be issued by events-ca, got %+v", admin.IssuerRef)
 	}
 	if admin.CommonName != etcdv1alpha1.EtcdAdminUser || !slices.Contains(admin.Usages, certmanagerv1.UsageClientAuth) || len(admin.DNSNames) != 0 {
 		t.Errorf("the admin certificate should be a client certificate for %s, got %+v", etcdv1alpha1.EtcdAdminUser, admin)
@@ -237,6 +220,53 @@ func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
 		}
 		if owner := metav1.GetControllerOf(certificate); owner == nil || owner.UID != testCluster().UID {
 			t.Errorf("Certificate %s should be controlled by the EtcdCluster, got %+v", certificate.Name, owner)
+		}
+	}
+
+	// The peer and server certificates are the member's own: named after it,
+	// valid for its name under the peer Service and, for the server, for the
+	// client Service; issued by the same CA and owned by the member.
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "events-0", Namespace: "etcd-system",
+		UID: types.UID("44444444-4444-4444-4444-444444444444")}}
+	memberCertificates, err := MemberCertificates(testCluster(), member, testScheme)
+	if err != nil {
+		t.Fatalf("building the Certificates of the member: %v", err)
+	}
+	var memberNames []string
+	for _, certificate := range memberCertificates {
+		memberNames = append(memberNames, certificate.Name)
+	}
+	if diff := cmp.Diff([]string{"events-0-peer", "events-0-server"}, memberNames); diff != "" {
+		t.Fatalf("the Certificates of the member, diff (-want +got):\n%s", diff)
+	}
+	peer, server := memberCertificates[0].Spec, memberCertificates[1].Spec
+	if peer.IssuerRef != issuer || server.IssuerRef != issuer {
+		t.Errorf("the peer and server certificates should be issued by events-ca, got %+v and %+v", peer.IssuerRef, server.IssuerRef)
+	}
+	for dns, want := range map[string][]string{
+		"peer":   {"events-0", "events-0.events-peers", "events-0.events-peers.etcd-system.svc", "localhost"},
+		"server": {"events-0.events-peers.etcd-system.svc", "events-client", "events-client.etcd-system.svc", "localhost"},
+	} {
+		got := peer.DNSNames
+		if dns == "server" {
+			got = server.DNSNames
+		}
+		for _, name := range want {
+			if !slices.Contains(got, name) {
+				t.Errorf("the %s certificate should be valid for %s, got %v", dns, name, got)
+			}
+		}
+	}
+	if !slices.Equal(peer.IPAddresses, []string{"127.0.0.1"}) || !slices.Equal(server.IPAddresses, []string{"127.0.0.1"}) {
+		t.Errorf("the peer and server certificates should be valid on the loopback, for the probes, got %v and %v", peer.IPAddresses, server.IPAddresses)
+	}
+	for _, certificate := range memberCertificates {
+		if certificate.Spec.SecretName != certificate.Name || certificate.Spec.SecretTemplate == nil ||
+			certificate.Spec.SecretTemplate.Labels[etcdv1alpha1.EtcdMemberLabel] != "events-0" {
+			t.Errorf("Certificate %s should be issued into a Secret of its name labelled for the member, got %+v", certificate.Name, certificate.Spec)
+		}
+		if owner := metav1.GetControllerOf(certificate); owner == nil || owner.UID != member.UID {
+			t.Errorf("Certificate %s should be controlled by its EtcdMember, got %+v", certificate.Name, owner)
 		}
 	}
 }
@@ -254,10 +284,16 @@ func TestRenderTheIssuerNamedIsTheOneThatSigns(t *testing.T) {
 	if err != nil {
 		t.Fatalf("building the Certificates: %v", err)
 	}
-	if len(certificates) != 3 {
-		t.Fatalf("three Certificates should be built, got %+v", certificates)
+	if len(certificates) != 1 {
+		t.Fatalf("the admin Certificate alone should be built, got %+v", certificates)
 	}
-	for _, certificate := range certificates {
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "events-0", Namespace: "etcd-system",
+		UID: types.UID("55555555-5555-5555-5555-555555555555")}}
+	memberCertificates, err := MemberCertificates(cluster, member, testScheme)
+	if err != nil {
+		t.Fatalf("building the Certificates of the member: %v", err)
+	}
+	for _, certificate := range append(certificates, memberCertificates...) {
 		if certificate.Spec.IssuerRef.Name != "cluster-ca" {
 			t.Errorf("Certificate %s should be issued by cluster-ca, got %+v", certificate.Name, certificate.Spec.IssuerRef)
 		}
@@ -273,11 +309,11 @@ func TestOverlayTemplateKeepsTheUserAndAddsTheProtocol(t *testing.T) {
 	cluster := testCluster()
 	cluster.Spec.PodTemplate.Spec.Containers[0].Image = "example.com/etcd:9.9.9"
 	cluster.Spec.PodTemplate.Spec.Volumes = []corev1.Volume{
-		{Name: "peer", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "admin", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 	}
 	cluster.Spec.PodTemplate.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
-		{Name: "peer", MountPath: "/etc/etcd/peer"},
+		{Name: "admin", MountPath: "/etc/etcd/admin"},
 		{Name: "scratch", MountPath: "/scratch"},
 	}
 	template := mustTemplate(t, cluster)
@@ -345,7 +381,7 @@ func TestOverlayTemplateKeepsTheUserAndAddsTheProtocol(t *testing.T) {
 		}
 	}
 	slices.Sort(volumes)
-	if diff := cmp.Diff([]string{"configmap events-trusted-ca", "emptydir scratch", "secret events-admin", "secret events-peer", "secret events-server"}, volumes); diff != "" {
+	if diff := cmp.Diff([]string{"configmap events-trusted-ca", "emptydir scratch", "secret events-admin"}, volumes); diff != "" {
 		t.Errorf("the template's volumes, diff (-want +got):\n%s", diff)
 	}
 

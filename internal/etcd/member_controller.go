@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"slices"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -97,19 +98,32 @@ func (r *EtcdMemberReconciler) cleanUp(ctx context.Context, member *etcdv1alpha1
 	return ctrl.Result{}, nil
 }
 
-// converge ensures the claims and the Pod of the member.
+// converge ensures the certificates, the claims and the Pod of the member.
 func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
 	if cluster.Spec.Paused {
 		return ctrl.Result{}, nil
 	}
-	secrets, ok, err := readCertificateSecrets(ctx, r.PKI, cluster)
+	// The peer and server certificates of the member are its own: issued by
+	// the Issuer of the cluster into Secrets named after the member, owned by
+	// it, so that they go with the member.
+	certificates, err := MemberCertificates(cluster, member, r.Scheme)
+	if err != nil {
+		return ctrl.Result{}, &permanentError{err: err}
+	}
+	for _, certificate := range certificates {
+		if _, err := converge(ctx, r.PKI, &certmanagerv1.Certificate{}, certificate,
+			adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "Certificate", replaceField(certificateSpec))); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	secrets, ok, err := readMemberSecrets(ctx, r.PKI, cluster, member)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	if !ok {
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
-	template, err := overlayTemplate(cluster, member.Spec.PodTemplate)
+	template, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
 	if err != nil {
 		// The cluster controller reports an invalid template on the cluster.
 		return ctrl.Result{}, nil
@@ -317,6 +331,37 @@ func deleteMemberData(ctx context.Context, c client.Client, member *etcdv1alpha1
 		}
 		gone = false
 	}
+	// The certificates and Secrets of the member go with it: a member
+	// replaced at the same ordinal must not find a Certificate owned by the
+	// member it replaces.
+	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix} {
+		certificate := &certmanagerv1.Certificate{}
+		switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, certificate); {
+		case apierrors.IsNotFound(err):
+		case err != nil:
+			return false, fmt.Errorf("reading the Certificate %s of EtcdMember %s: %w", name, member.Name, err)
+		default:
+			if certificate.DeletionTimestamp.IsZero() {
+				if err := c.Delete(ctx, certificate); err != nil && !apierrors.IsNotFound(err) {
+					return false, fmt.Errorf("deleting the Certificate %s of EtcdMember %s: %w", name, member.Name, err)
+				}
+			}
+			gone = false
+		}
+		secret := &corev1.Secret{}
+		switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, secret); {
+		case apierrors.IsNotFound(err):
+		case err != nil:
+			return false, fmt.Errorf("reading the Secret %s of EtcdMember %s: %w", name, member.Name, err)
+		default:
+			if secret.DeletionTimestamp.IsZero() {
+				if err := c.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+					return false, fmt.Errorf("deleting the Secret %s of EtcdMember %s: %w", name, member.Name, err)
+				}
+			}
+			gone = false
+		}
+	}
 	return gone, nil
 }
 
@@ -339,13 +384,13 @@ func memberClaimsPresent(ctx context.Context, c client.Client, cluster *etcdv1al
 	return true, nil
 }
 
-// readCertificateSecrets reads the peer, server and admin Secrets of the
-// cluster: false when one of them is not there yet.
-func readCertificateSecrets(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster) (map[string]*corev1.Secret, bool, error) {
+// readMemberSecrets reads the peer and server Secrets of the member and the
+// admin Secret of the cluster: false when one of them is not there yet.
+func readMemberSecrets(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
+	member *etcdv1alpha1.EtcdMember) (map[string]*corev1.Secret, bool, error) {
 	secrets := make(map[string]*corev1.Secret, 3)
-	for _, role := range []string{peerSuffix, serverSuffix, adminSuffix} {
+	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix, cluster.Name + adminSuffix} {
 		secret := &corev1.Secret{}
-		name := cluster.Name + role
 		err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
 		switch {
 		case apierrors.IsNotFound(err):

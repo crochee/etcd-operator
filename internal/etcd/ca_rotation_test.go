@@ -161,12 +161,18 @@ func TestEtcdClusterCARotationPhasesAndTrustBundle(t *testing.T) {
 	h.etcdSecret(cluster, cluster.Name+caSuffix, map[string][]byte{
 		"tls.crt": oldPEM, "tls.key": oldKey.keyPEM(t), "ca.crt": oldPEM,
 	})
+	leafSecrets := map[string]string{
+		peerSuffix:   cluster.Name + "-0" + peerSuffix,
+		serverSuffix: cluster.Name + "-0" + serverSuffix,
+		adminSuffix:  cluster.Name + adminSuffix,
+	}
 	leafPEM := map[string][]byte{}
 	for i, role := range []string{peerSuffix, serverSuffix, adminSuffix} {
-		leaf := oldKey.leaf(t, oldCA, oldKey.PrivateKey, int64(10+i), now.Add(-time.Hour), cluster.Name+role)
+		name := leafSecrets[role]
+		leaf := oldKey.leaf(t, oldCA, oldKey.PrivateKey, int64(10+i), now.Add(-time.Hour), name)
 		data := map[string][]byte{"tls.crt": etcdCertPEM(leaf), "tls.key": []byte("leaf-key"), "ca.crt": oldPEM}
 		leafPEM[role] = data["tls.crt"]
-		h.etcdSecret(cluster, cluster.Name+role, data)
+		h.etcdSecret(cluster, name, data)
 	}
 	initialBundle, err := TrustedCAConfigMapWithOwn(cluster, etcdScheme, []byte(string(oldPEM)+"\n"), oldPEM)
 	if err != nil {
@@ -280,10 +286,11 @@ func TestEtcdClusterCARotationPhasesAndTrustBundle(t *testing.T) {
 
 	// The three leaves are re-issued by the new CA; Overlap moves to Waiting.
 	for i, role := range []string{peerSuffix, serverSuffix, adminSuffix} {
-		leaf := newKey.leaf(t, newCA, newKey.PrivateKey, int64(20+i), now, cluster.Name+role)
+		name := leafSecrets[role]
+		leaf := newKey.leaf(t, newCA, newKey.PrivateKey, int64(20+i), now, name)
 		data := map[string][]byte{"tls.crt": etcdCertPEM(leaf), "tls.key": []byte("leaf-key"), "ca.crt": oldPEM}
 		leafPEM[role] = data["tls.crt"]
-		h.replaceEtcdSecret(cluster, cluster.Name+role, data)
+		h.replaceEtcdSecret(cluster, name, data)
 	}
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	state, err = h.reconciler.etcdCARotationState(ctx, cluster, now)
@@ -377,6 +384,16 @@ func (h *harness) createRotationCluster() *etcdv1alpha1.EtcdCluster {
 	cluster.Spec.Version = "3.7.0"
 	if err := h.client.Create(context.Background(), cluster); err != nil {
 		h.t.Fatalf("creating EtcdCluster %s/%s: %v", namespace, cluster.Name, err)
+	}
+	// One member stands for the leaves: the rotation checks the peer and
+	// server certificates of every member.
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name + "-0", Namespace: namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(h.t, cluster)},
+	}
+	if err := h.client.Create(context.Background(), member); err != nil {
+		h.t.Fatalf("creating EtcdMember %s/%s: %v", namespace, member.Name, err)
 	}
 	return h.storedCluster(namespace, cluster.Name)
 }

@@ -76,10 +76,12 @@ func (h *harness) createCluster(name, spec string) *etcdv1alpha1.EtcdCluster {
 }
 
 // issueCertificates writes the Secrets cert-manager issues for the
-// certificates of the cluster.
+// cluster-level certificates of the cluster: the CA of a self-CA cluster and
+// the admin certificate. The peer and server certificates belong to the
+// members (issueMemberCertificates).
 func (h *harness) issueCertificates(cluster *etcdv1alpha1.EtcdCluster) {
 	h.t.Helper()
-	for _, role := range []string{caSuffix, peerSuffix, serverSuffix, adminSuffix} {
+	for _, role := range []string{caSuffix, adminSuffix} {
 		secret := &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: cluster.Name + role, Namespace: cluster.Namespace,
 				Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
@@ -87,6 +89,40 @@ func (h *harness) issueCertificates(cluster *etcdv1alpha1.EtcdCluster) {
 		}
 		if err := h.client.Create(context.Background(), secret); err != nil {
 			h.t.Fatalf("issuing Secret %s: %v", secret.Name, err)
+		}
+	}
+}
+
+// issueMemberCertificates writes the peer and server Secrets cert-manager
+// issues for the Certificates of a member, when they are not there yet.
+func (h *harness) issueMemberCertificates(cluster *etcdv1alpha1.EtcdCluster, members []etcdv1alpha1.EtcdMember) {
+	h.t.Helper()
+	for i := range members {
+		if !members[i].DeletionTimestamp.IsZero() {
+			continue
+		}
+		name := members[i].Name
+		for _, role := range []string{peerSuffix, serverSuffix} {
+			key := client.ObjectKey{Namespace: cluster.Namespace, Name: name + role}
+			existing := &corev1.Secret{}
+			err := h.client.Get(context.Background(), key, existing)
+			if err == nil {
+				continue
+			}
+			if !apierrors.IsNotFound(err) {
+				h.t.Fatalf("reading Secret %s: %v", key, err)
+			}
+			secret := &corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: name + role, Namespace: cluster.Namespace,
+					Labels: map[string]string{
+						etcdv1alpha1.EtcdClusterLabel: cluster.Name,
+						etcdv1alpha1.EtcdMemberLabel:  name,
+					}},
+				Data: map[string][]byte{"ca.crt": []byte("the-ca"), "tls.crt": []byte("the " + role + " certificate of " + name), "tls.key": []byte("the key")},
+			}
+			if err := h.client.Create(context.Background(), secret); err != nil && !apierrors.IsAlreadyExists(err) {
+				h.t.Fatalf("issuing Secret %s: %v", secret.Name, err)
+			}
 		}
 	}
 }
@@ -114,7 +150,10 @@ func (h *harness) reconcile(cluster *etcdv1alpha1.EtcdCluster) ctrl.Result {
 	}
 	for range 10 {
 		before := h.counter.writes
-		for _, member := range h.members(h.storedCluster(cluster.Namespace, cluster.Name)) {
+		cluster := h.storedCluster(cluster.Namespace, cluster.Name)
+		// cert-manager issues the peer and server Secrets of each member.
+		h.issueMemberCertificates(cluster, h.members(cluster))
+		for _, member := range h.members(cluster) {
 			if _, err := h.memberReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&member)}); err != nil {
 				h.t.Fatalf("reconciling EtcdMember %s: %v", member.Name, err)
 			}

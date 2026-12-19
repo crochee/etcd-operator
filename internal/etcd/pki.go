@@ -117,11 +117,12 @@ func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, 
 	return nil
 }
 
-// issued returns the Secrets the peer, the server and the admin certificates
-// of the EtcdCluster are issued into, once cert-manager has written them all;
-// until then it returns nil and the stage the pass reports. The Issuer the
-// spec names has to exist, and a Certificate cert-manager failed to issue is
-// reported as such rather than waited for.
+// issued returns the Secrets the cluster-level certificates of the EtcdCluster
+// (the admin certificate, and the root CA of a self-CA cluster) are issued
+// into, once cert-manager has written them all; until then it returns nil and
+// the stage the pass reports. The Issuer the spec names has to exist, and a
+// Certificate cert-manager failed to issue is reported as such rather than
+// waited for. The peer and server certificates are the members' own.
 func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage) {
 	issuerName := cluster.Name + caSuffix
@@ -180,11 +181,23 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	return secrets, stage{}
 }
 
-// readSecrets reads the Secrets of the member certificates straight from the
-// API server, without writing anything: what a paused pass refreshes from.
-// The second result is false while any of them is missing or incomplete.
+// readSecrets reads the admin Secret of the cluster straight from the API
+// server, without writing anything: what a paused pass refreshes from. The
+// second result is false while it is missing or incomplete.
 func (r *EtcdClusterReconciler) readSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) (map[string]*corev1.Secret, bool, error) {
-	return readCertificateSecrets(ctx, r.PKI, cluster)
+	secret := &corev1.Secret{}
+	name := cluster.Name + adminSuffix
+	err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
+	}
+	if len(secret.Data["ca.crt"]) == 0 || len(secret.Data["tls.crt"]) == 0 || len(secret.Data["tls.key"]) == 0 {
+		return nil, false, nil
+	}
+	return map[string]*corev1.Secret{name: secret}, true, nil
 }
 
 // clientCAs returns the client CA PEMs declared by Secrets in the namespace

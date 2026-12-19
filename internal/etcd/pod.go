@@ -118,6 +118,19 @@ func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemp
 	return out, nil
 }
 
+// memberTemplate returns the Pod template of a member: the template its spec
+// carries with what the etcd protocol requires overlaid, and the certificate
+// volumes of the member pointing at the member's own Secrets.
+func memberTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
+	out, err := overlayTemplate(cluster, template)
+	if err != nil {
+		return nil, err
+	}
+	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, memberCertificateVolumes(cluster, member.Name))
+	return out, nil
+}
+
 // ensureVolumes lays the required volumes over the template's: a required
 // volume replaces the one of the same name, the others stay.
 func ensureVolumes(volumes, required []corev1.Volume) []corev1.Volume {
@@ -188,23 +201,28 @@ func claimVolumes(cluster *etcdv1alpha1.EtcdCluster, member string) []corev1.Vol
 	return volumes
 }
 
-// certificateVolumes is what a member mounts besides its data: the Secrets
-// cert-manager issues the peer, the server and the admin certificates into,
-// and the trust bundle.
+// certificateVolumes is what the cluster mounts besides the member's own
+// certificates: the admin certificate the probes authenticate with and the
+// trust bundle. The peer and server certificates belong to the member
+// (memberCertificateVolumes).
 func certificateVolumes(cluster *etcdv1alpha1.EtcdCluster) []corev1.Volume {
-	var volumes []corev1.Volume
-	for _, role := range []string{"peer", "server", "admin"} {
-		volumes = append(volumes, corev1.Volume{
-			Name:         role,
-			VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: cluster.Name + "-" + role}},
-		})
-	}
-	return append(volumes, corev1.Volume{
-		Name: "ca",
-		VolumeSource: corev1.VolumeSource{
+	return []corev1.Volume{
+		{Name: "admin", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: cluster.Name + adminSuffix}}},
+		{Name: "ca", VolumeSource: corev1.VolumeSource{
 			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: trustedCAName(cluster)}},
-		},
-	})
+		}},
+	}
+}
+
+// memberCertificateVolumes is the certificate volumes of a member: the peer
+// and server certificates issued into the Secrets named after the member,
+// and the admin certificate and the trust bundle of the cluster.
+func memberCertificateVolumes(cluster *etcdv1alpha1.EtcdCluster, member string) []corev1.Volume {
+	volumes := []corev1.Volume{
+		{Name: "peer", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: member + peerSuffix}}},
+		{Name: "server", VolumeSource: corev1.VolumeSource{Secret: &corev1.SecretVolumeSource{SecretName: member + serverSuffix}}},
+	}
+	return append(volumes, certificateVolumes(cluster)...)
 }
 
 // etcdContainerName is the name of the etcd container of every member Pod.
@@ -339,7 +357,7 @@ func initialCluster(cluster *etcdv1alpha1.EtcdCluster, member string, members []
 // the cluster; members is what etcd lists as it starts. A seed restoring from
 // a snapshot gets the restore init containers ahead of its etcd container.
 func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
-	template, err := overlayTemplate(cluster, member.Spec.PodTemplate)
+	template, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
 	if err != nil {
 		return nil, fmt.Errorf("the Pod of member %s: %w", member.Name, err)
 	}
