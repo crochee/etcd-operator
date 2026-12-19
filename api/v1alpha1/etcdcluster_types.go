@@ -27,6 +27,13 @@ const (
 	EtcdRoleLearner = "learner"
 )
 
+// EtcdRetainedDataLabel marks the data claim of the last member of an
+// EtcdCluster scaled to zero: its value is "true", the claim is owned by the
+// EtcdCluster instead of the EtcdMember, and the member controller skips it
+// when it cleans up the member. It is the claim the operator keeps so that
+// scaling to zero does not lose the data.
+const EtcdRetainedDataLabel = "etcd.crochee.io/retained-data"
+
 // EtcdTrustedCAConfigMapSuffix is what follows the name of an EtcdCluster in
 // the name of the ConfigMap holding the CA bundle its members mount, under
 // ca.crt, and its own CA under EtcdOwnCAKey.
@@ -209,6 +216,10 @@ const (
 	// ReasonEtcdSnapshotRestorePending: the seed member is restoring the
 	// configured snapshot before the cluster forms.
 	ReasonEtcdSnapshotRestorePending = "SnapshotRestorePending"
+	// ReasonEtcdScaledToZero: spec.replicas is 0 and no member runs; the
+	// cluster is stopped on purpose. status.retainedDataClaim names the
+	// data claim kept for scaling back up, when one is retained.
+	ReasonEtcdScaledToZero = "ScaledToZero"
 
 	// Reasons Ready is False and no retry of the operator's moves it on.
 	//
@@ -403,7 +414,7 @@ type EtcdClusterBackupSpec struct {
 // EtcdClusterSpec defines the desired state of an EtcdCluster.
 // The first rule judges a spec without replicas too, because the API server
 // checks every default, the default of replicas included, against the rules.
-// +kubebuilder:validation:XValidation:rule="!has(self.replicas) || self.replicas % 2 == 1",fieldPath=.replicas,message="replicas must be an odd number: 1, 3, 5 or 7"
+// +kubebuilder:validation:XValidation:rule="!has(self.replicas) || self.replicas == 0 || self.replicas % 2 == 1",fieldPath=.replicas,message="replicas must be 0 or an odd number: 0, 1, 3, 5 or 7"
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.ca) && has(oldSelf.ca.issuerRef)) == (has(self.ca) && has(self.ca.issuerRef))",fieldPath=.ca,message="ca.issuerRef cannot be added or removed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.issuerRef) || (has(oldSelf.ca) && has(oldSelf.ca.issuerRef) && oldSelf.ca.issuerRef == self.ca.issuerRef)",fieldPath=.ca,message="ca.issuerRef cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.rotateBefore) || duration(self.ca.rotateBefore) > duration('0s')",message="ca.rotateBefore must be positive"
@@ -425,17 +436,19 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:Pattern=`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$`
 	Version string `json:"version"`
 
-	// Replicas is the number of members of the etcd cluster. It must be odd
-	// for etcd to keep quorum. Growing it adds members one at a time, each
-	// as a learner promoted once it has caught up; shrinking it removes the
-	// highest ordinal that keeps quorum, one at a time. It sizes the members
-	// the operator creates: an EtcdMember a user created by hand does not
-	// count against it and is never removed to scale down.
+	// Replicas is the number of members of the etcd cluster. It must be 0 or
+	// odd for etcd to keep quorum. Growing it adds members one at a time,
+	// each as a learner promoted once it has caught up; shrinking it removes
+	// the highest ordinal that keeps quorum, one at a time. Zero stops the
+	// cluster: no member runs, and the data claim of the last member is kept
+	// and named by status.retainedDataClaim. It sizes the members the
+	// operator creates: an EtcdMember a user created by hand does not count
+	// against it and is never removed to scale down.
 	// +kubebuilder:default=3
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=7
 	// +optional
-	Replicas int32 `json:"replicas,omitempty"`
+	Replicas int32 `json:"replicas"`
 
 	// VolumeClaimTemplates are the claims every member keeps its data on: one
 	// claim per template per member, named <name>-<member>. The one named
@@ -578,6 +591,14 @@ type EtcdClusterStatus struct {
 	// +listMapKey=name
 	// +optional
 	Members []EtcdClusterMember `json:"members,omitempty"`
+
+	// RetainedDataClaim is the name of the data claim, data-<member>, the
+	// operator kept from the last member of an EtcdCluster scaled to zero:
+	// the claim is owned by the EtcdCluster and marked with
+	// EtcdRetainedDataLabel. The member is named by what follows data-.
+	// Absent while nothing is retained.
+	// +optional
+	RetainedDataClaim string `json:"retainedDataClaim,omitempty"`
 
 	// Maintenance reports the progress of the alarm remediation under way.
 	// +optional
