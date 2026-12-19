@@ -83,6 +83,7 @@ const (
 	eventMemberRecreated = "MemberRecreated"
 	eventMemberReplaced  = "MemberReplaced"
 	eventDataRetained    = "DataRetained"
+	eventDataRestored    = "DataRestored"
 	eventAuthEnabled     = "AuthEnabled"
 	eventReady           = "MembersReady"
 	eventAlarmDetected   = "AlarmDetected"

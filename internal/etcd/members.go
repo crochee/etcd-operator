@@ -38,10 +38,8 @@ func observedVersion(cluster *etcdv1alpha1.EtcdCluster, listed []Member) string 
 	return cluster.Spec.Version
 }
 
-// createMember creates the EtcdMember of the ordinal, named
-// <cluster>-<ordinal> and owned by the cluster.
-func (p *pass) createMember(ctx context.Context, ordinal int) (*etcdv1alpha1.EtcdMember, error) {
-	name := MemberName(p.cluster, ordinal)
+// createMember creates the EtcdMember called name and owned by the cluster.
+func (p *pass) createMember(ctx context.Context, name string) (*etcdv1alpha1.EtcdMember, error) {
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       name,
@@ -259,6 +257,31 @@ func dataClaimName(member *etcdv1alpha1.EtcdMember) string {
 	return ClaimName(dataVolume, member.Name)
 }
 
+// memberNameOfDataClaim returns the member a data claim names: the claim is
+// data-<member>.
+func memberNameOfDataClaim(claim string) (string, bool) {
+	name, ok := strings.CutPrefix(claim, dataVolume+"-")
+	if !ok || name == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// retainedMemberName returns the member that status.retainedDataClaim names,
+// when a data claim is retained.
+func retainedMemberName(cluster *etcdv1alpha1.EtcdCluster) (string, bool) {
+	if cluster.Status.RetainedDataClaim == "" {
+		return "", false
+	}
+	return memberNameOfDataClaim(cluster.Status.RetainedDataClaim)
+}
+
+// resumingRetainedData reports whether the member is the one whose retained
+// data claim the cluster kept to scale back up from zero.
+func resumingRetainedData(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
+	return cluster.Status.RetainedDataClaim == dataClaimName(member)
+}
+
 // retainedDataClaim reports whether claim is the retained data claim of
 // cluster: owned by the EtcdCluster and marked with EtcdRetainedDataLabel.
 func retainedDataClaim(cluster *etcdv1alpha1.EtcdCluster, claim *corev1.PersistentVolumeClaim) bool {
@@ -286,6 +309,27 @@ func retainDataClaim(cluster *etcdv1alpha1.EtcdCluster, claim *corev1.Persistent
 		claim.Labels = map[string]string{}
 	}
 	claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel] = "true"
+	return true, nil
+}
+
+// restoreDataClaim returns a retained data claim to member: the claim's
+// controller owner becomes member again and the retention marker is removed,
+// while its other labels stay as they are. It reports whether it changed
+// anything; a claim already owned by the member and unmarked is left as it
+// is.
+func restoreDataClaim(member *etcdv1alpha1.EtcdMember, claim *corev1.PersistentVolumeClaim,
+	scheme *runtime.Scheme) (bool, error) {
+	_, marked := claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel]
+	if metav1.IsControlledBy(claim, member) && !marked {
+		return false, nil
+	}
+	claim.OwnerReferences = slices.DeleteFunc(claim.OwnerReferences, func(ref metav1.OwnerReference) bool {
+		return ref.Controller != nil && *ref.Controller
+	})
+	if err := own(member, claim, scheme); err != nil {
+		return false, fmt.Errorf("returning the claim %s to EtcdMember %s: %w", claim.Name, member.Name, err)
+	}
+	delete(claim.Labels, etcdv1alpha1.EtcdRetainedDataLabel)
 	return true, nil
 }
 
@@ -351,6 +395,9 @@ func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
 	}
 	if done, s := p.readinessGate(); done {
 		return true, s, nil
+	}
+	if done, s, err := p.restoreRetainedData(ctx); done || err != nil {
+		return true, s, err
 	}
 	if done, s, err := p.scaleDown(ctx); done || err != nil {
 		return done, s, err
@@ -754,6 +801,59 @@ func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		"%s is stopped to scale down to 0 members; its data is kept on claim %s", member.Name, claimName), nil
 }
 
+// restoreRetainedData returns the retained data claim to its member and
+// clears status.retainedDataClaim once that member answers as a healthy
+// voter. It waits while the member is not a listed Ready voter or the claim
+// is not there: the cluster is only restored once etcd itself is back.
+func (p *pass) restoreRetainedData(ctx context.Context) (bool, stage, error) {
+	if p.cluster.Spec.Replicas == 0 {
+		return false, stage{}, nil
+	}
+	name, ok := retainedMemberName(p.cluster)
+	if !ok {
+		return false, stage{}, nil
+	}
+	var member *etcdv1alpha1.EtcdMember
+	for _, candidate := range p.members {
+		if candidate.Name == name && candidate.DeletionTimestamp.IsZero() &&
+			foreignOwner(candidate, p.cluster) == nil {
+			member = candidate
+			break
+		}
+	}
+	if member == nil {
+		return false, stage{}, nil
+	}
+	entry := p.entry(member)
+	if entry == nil || !memberReady(*entry) {
+		return false, stage{}, nil
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: dataClaimName(member)}, claim); {
+	case apierrors.IsNotFound(err):
+		return false, stage{}, nil
+	case err != nil:
+		return true, stage{}, fmt.Errorf("reading the retained data claim of %s: %w", member.Name, err)
+	case !claim.DeletionTimestamp.IsZero():
+		return false, stage{}, nil
+	}
+	base := claim.DeepCopy()
+	changed, err := restoreDataClaim(member, claim, p.r.Scheme)
+	if err != nil {
+		return true, stage{}, &permanentError{err: err}
+	}
+	if changed {
+		if err := p.r.Client.Patch(ctx, claim, client.MergeFrom(base)); err != nil {
+			return true, stage{}, fmt.Errorf("returning the data claim %s to %s: %w", claim.Name, member.Name, err)
+		}
+	}
+	p.status.RetainedDataClaim = ""
+	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventDataRestored, actionMember,
+		"%s resumed on its retained data; the claim %s is owned by the member again", member.Name, claim.Name)
+	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+		"%s resumed on its retained data; the claim %s is owned by the member again", member.Name, claim.Name), nil
+}
+
 // scaleUp creates the EtcdMember of the lowest ordinal that is missing, once
 // every existing member is a Ready voter. Only the members the operator
 // creates count against spec.replicas; a member a user created by hand holds
@@ -797,7 +897,7 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 			"waiting for %s to finish terminating before %s replaces it", old, MemberName(p.cluster, next)), nil
 	}
-	member, err := p.createMember(ctx, next)
+	member, err := p.createMember(ctx, MemberName(p.cluster, next))
 	if err != nil {
 		return true, stage{}, err
 	}
