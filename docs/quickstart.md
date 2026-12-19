@@ -141,9 +141,20 @@ client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
 
 ## 6. Change, pause, expand
 
-- **Scale**: set `spec.replicas` to another odd number (1–7). Scale-up adds
-  one learner at a time; scale-down removes the highest ordinal whose removal
-  keeps quorum, moving the leader first.
+- **Scale**: set `spec.replicas` to another odd number (1, 3, 5, 7) or to `0`.
+  Scale-up adds one learner at a time; scale-down removes the highest ordinal
+  whose removal keeps quorum, moving the leader first.
+- **Scale to zero**: `spec.replicas: 0` stops the cluster: its members and
+  Pods go away, but the last operator-managed member's `data` claim is kept,
+  owned by the `EtcdCluster`, marked `etcd.crochee.io/retained-data=true` and
+  named in `status.retainedDataClaim`; the cluster reports `Ready=False` with
+  reason `ScaledToZero`. Scaling back up to 1 recreates the original member on
+  that claim: etcd restores from the WAL, so the cluster ID and its data come
+  back. If the retained claim is gone or no longer holds the latched cluster
+  ID, scaling up is refused with `RetainedDataUnavailable` and no empty
+  cluster is created; set the annotation
+  `etcd.crochee.io/accept-empty-cluster: "true"` on the `EtcdCluster` to
+  discard the retained data and form a new empty cluster.
 - **Roll the version**: change `spec.version` (for example `3.7.1-0`). Members
   roll one at a time, followers first, leader last. A downgrade or more than
   one minor jump leaves members untouched and reports `UpgradeBlocked=True`.
@@ -236,9 +247,10 @@ kind delete cluster --name etcd-operator-e2e    # local kind only
 ```
 
 Deleting the cluster makes the operator remove each member from etcd, then
-delete the member, its Pod, claims and certificates. Snapshot data (S3 objects
-and snapshot claims) is kept. If another finalizer holds the cluster (for
-example a consumer still using it), the operator keeps serving until that
-finalizer is gone.
+delete the member, its Pod, claims and certificates; a retained data claim of
+a cluster scaled to zero is owned by the `EtcdCluster` and goes with it.
+Snapshot data (S3 objects and snapshot claims) is kept. If another finalizer
+holds the cluster (for example a consumer still using it), the operator keeps
+serving until that finalizer is gone.
 
 See `GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.
