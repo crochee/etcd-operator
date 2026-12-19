@@ -548,7 +548,12 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 			fmt.Sprintf("removed %s, whose claim is %s, from the etcd cluster; a new member takes its place", member.Name, state))
 	}
 	// Recreate ladder: a member whose etcd does not answer past the timeout
-	// has its Pod recreated; at MaxRecreates it is replaced.
+	// has its Pod recreated; at MaxRecreates it is replaced. A member that
+	// has not answered once since the Pod template in its spec was last set
+	// never enters the ladder: its Pod does not come up on the template it
+	// was given, so recreating it cannot help and replacing it would delete
+	// its data. It is handed another template when the cluster asks for one,
+	// and reported otherwise.
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
 			continue
@@ -565,11 +570,22 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if !unready {
 			continue
 		}
-		pod := p.pods[member.Name]
-		if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		timeout := p.now.Sub(unreadySince(member, p.now)) >= p.r.memberReadyTimeout()
+		if neverReadyOnTemplate(p.cluster, member) {
+			if done, s, err := p.rollNeverReady(ctx, member); done || err != nil {
+				return done, s, err
+			}
+			if !timeout {
+				continue
+			}
+			return true, failed(etcdv1alpha1.ReasonEtcdMemberNeverReady,
+				"%s has not been Ready once on the Pod template it was given; it is neither recreated nor replaced", member.Name), nil
+		}
+		if !timeout {
 			continue
 		}
-		if p.now.Sub(unreadySince(member, p.now)) < p.r.memberReadyTimeout() {
+		pod := p.pods[member.Name]
+		if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 			continue
 		}
 		if member.Status.RecreateCount >= p.r.maxRecreates() {
@@ -1244,6 +1260,11 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
+		}
+		if p.live && listed && entry.Ready {
+			if err := p.recordReadyTemplate(ctx, member); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
