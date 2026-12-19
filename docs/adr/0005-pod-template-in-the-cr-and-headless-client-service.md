@@ -1,6 +1,6 @@
 ---
 status: accepted
-note: 模板渲染部分被 ADR 0008 替换：spec.podTemplate 是用户输入，operator 只叠加协议必需项
+note: 模板渲染部分被 ADR 0008 替换：spec.podTemplate 是用户输入，operator 只叠加协议必需项；客户端 Service 与 status.endpoint 部分被 ADR 0012 替换：只保留一个以集群命名的 headless Service，删除 status.endpoint
 ---
 
 # Pod 模板放进 CR，客户端 Service 改为 headless

@@ -549,12 +549,6 @@ type EtcdClusterStatus struct {
 	// +optional
 	Endpoints []string `json:"endpoints,omitempty"`
 
-	// Endpoint is where clients reach the etcd cluster by one name: the
-	// headless client Service of the EtcdCluster, which resolves to every
-	// member that is Ready.
-	// +optional
-	Endpoint string `json:"endpoint,omitempty"`
-
 	// Version is the etcd version the cluster runs, as the leader reports
 	// it; spec.version until a member reports.
 	// +optional
@@ -603,7 +597,7 @@ type EtcdClusterStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
-// +kubebuilder:resource:scope=Namespaced,shortName=ec
+// +kubebuilder:resource:scope=Namespaced,shortName=ec;etcd
 // The members are named <etcdcluster>-<ordinal>, and that is the hostname of
 // the member's Pod, at most 63 characters; a longer name is refused here
 // rather than by the kubelet scheduling the member.
@@ -611,7 +605,7 @@ type EtcdClusterStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=".status.version"
-// +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=".status.endpoint"
+// +kubebuilder:printcolumn:name="Endpoints",type=string,JSONPath=".status.endpoints"
 // +kubebuilder:printcolumn:name="Admin Secret",type=string,JSONPath=".status.adminSecret"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 

@@ -72,15 +72,13 @@ func scheduledSnapshotName(cluster, member string, tick int64) string {
 // The suffixes of the names of the objects an EtcdCluster owns, each appended
 // to its name, and of the claim of a member.
 const (
-	peerServiceSuffix   = "-peers"
-	clientServiceSuffix = "-client"
-	trustedCASuffix     = etcdv1alpha1.EtcdTrustedCAConfigMapSuffix
-	bootstrapSuffix     = "-ca-bootstrap"
-	caSuffix            = "-ca"
-	caRotatingSuffix    = "-ca-rotating"
-	peerSuffix          = "-peer"
-	serverSuffix        = "-server"
-	adminSuffix         = "-admin"
+	trustedCASuffix  = etcdv1alpha1.EtcdTrustedCAConfigMapSuffix
+	bootstrapSuffix  = "-ca-bootstrap"
+	caSuffix         = "-ca"
+	caRotatingSuffix = "-ca-rotating"
+	peerSuffix       = "-peer"
+	serverSuffix     = "-server"
+	adminSuffix      = "-admin"
 )
 
 // The ports of an etcd member: peers on 2380, clients on 2379.
@@ -104,36 +102,24 @@ func MemberToken(cluster *etcdv1alpha1.EtcdCluster) string {
 }
 
 // The names under the EtcdCluster's name.
-func peerServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
-	return cluster.Name + peerServiceSuffix
-}
-func clientServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
-	return cluster.Name + clientServiceSuffix
-}
 func trustedCAName(cluster *etcdv1alpha1.EtcdCluster) string {
 	return cluster.Name + trustedCASuffix
 }
 
-// peerDomain is the domain of the headless peer Service: every member is
-// reached on its name under it.
-func peerDomain(cluster *etcdv1alpha1.EtcdCluster) string {
-	return peerServiceName(cluster) + "." + cluster.Namespace + ".svc"
+// memberDomain is the domain of the headless Service named after the cluster:
+// every member is reached on its name under it, peers and clients alike.
+func memberDomain(cluster *etcdv1alpha1.EtcdCluster) string {
+	return cluster.Name + "." + cluster.Namespace + ".svc"
 }
 
 // PeerURL returns where the other members reach the member.
 func PeerURL(cluster *etcdv1alpha1.EtcdCluster, member string) string {
-	return fmt.Sprintf("https://%s.%s:%d", member, peerDomain(cluster), peerPort)
+	return fmt.Sprintf("https://%s.%s:%d", member, memberDomain(cluster), peerPort)
 }
 
 // ClientURL returns where clients reach the member.
 func ClientURL(cluster *etcdv1alpha1.EtcdCluster, member string) string {
-	return fmt.Sprintf("https://%s.%s:%d", member, peerDomain(cluster), clientPort)
-}
-
-// ClientServiceURL returns where clients reach the etcd cluster by one name:
-// the headless client Service, which resolves to every member that answers.
-func ClientServiceURL(cluster *etcdv1alpha1.EtcdCluster) string {
-	return fmt.Sprintf("https://%s.%s.svc:%d", clientServiceName(cluster), cluster.Namespace, clientPort)
+	return fmt.Sprintf("https://%s.%s:%d", member, memberDomain(cluster), clientPort)
 }
 
 // EndpointURLs returns where clients reach each of the members named, sorted

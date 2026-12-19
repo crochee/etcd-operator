@@ -11,9 +11,8 @@ status: accepted
 
 - 两个 Certificate：`<member>-peer` 与 `<member>-server`，ownerRef 指向该 `EtcdMember`，由
   `EtcdMemberReconciler` 创建/收敛（`MemberCertificates`），签发到同名 Secret。
-- SAN：两者都含 `<member>`、`<member>.<cluster>-peers`、`<member>.<cluster>-peers.<ns>.svc`、
-  `localhost` 与 `127.0.0.1`；server 证书另含 `<cluster>-client.<ns>.svc`（客户端经 headless
-  client Service 连到任一成员）。
+- SAN：两者都含 `<member>`、`<member>.<cluster>`、`<member>.<cluster>.<ns>.svc`、`localhost`
+  与 `127.0.0.1`（`<cluster>` 是以集群命名的那个 headless Service，见 ADR 0012）。
 - 删除：`EtcdMemberReconciler` 清理成员时显式删除这两个 Certificate 与其 Secret（cert-manager
   不给 Secret 设 ownerRef，GC 不会级联），因此同名 ordinal 的替换成员不会撞上旧成员拥有的
   Certificate，凭据也不残留。

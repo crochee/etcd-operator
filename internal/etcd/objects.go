@@ -29,15 +29,16 @@ const (
 // against it.
 const clusterCADuration = 87600 * time.Hour
 
-// PeerService returns the headless Service of the EtcdCluster. It gives every
-// member a stable name, <member>.<name>-peers.<ns>.svc, that the members know
-// each other by and that the operator reaches them on. It publishes the
-// addresses of members that are not Ready, because a member is Ready only
-// once the cluster has a leader, and a leader is elected only once the
-// members have found each other.
-func PeerService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*corev1.Service, error) {
+// HeadlessService returns the headless Service of the EtcdCluster, named after
+// the cluster. It gives every member a stable name,
+// <member>.<cluster>.<ns>.svc, that the members know each other by, that the
+// operator reaches them on and that clients dial; it carries both the peer and
+// the client port. It publishes the addresses of members that are not Ready,
+// because a member is Ready only once the cluster has a leader, and a leader
+// is elected only once the members have found each other.
+func HeadlessService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*corev1.Service, error) {
 	service := &corev1.Service{
-		ObjectMeta: objectMeta(cluster, peerServiceName(cluster)),
+		ObjectMeta: objectMeta(cluster, cluster.Name),
 		Spec: corev1.ServiceSpec{
 			Type:                     corev1.ServiceTypeClusterIP,
 			ClusterIP:                corev1.ClusterIPNone,
@@ -50,29 +51,7 @@ func PeerService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*co
 		},
 	}
 	if err := own(cluster, service, scheme); err != nil {
-		return nil, fmt.Errorf("the peer Service %s: %w", service.Name, err)
-	}
-	return service, nil
-}
-
-// ClientService returns the headless Service the clients of the EtcdCluster
-// are pointed at: its name resolves to every member that is Ready, so a
-// client that dials it reaches a member that answers. It publishes the
-// addresses of Ready members only.
-func ClientService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*corev1.Service, error) {
-	service := &corev1.Service{
-		ObjectMeta: objectMeta(cluster, clientServiceName(cluster)),
-		Spec: corev1.ServiceSpec{
-			Type:      corev1.ServiceTypeClusterIP,
-			ClusterIP: corev1.ClusterIPNone,
-			Selector:  selector(cluster),
-			Ports: []corev1.ServicePort{
-				{Name: "client", Protocol: corev1.ProtocolTCP, Port: clientPort, TargetPort: intstr.FromInt32(clientPort)},
-			},
-		},
-	}
-	if err := own(cluster, service, scheme); err != nil {
-		return nil, fmt.Errorf("the client Service %s: %w", service.Name, err)
+		return nil, fmt.Errorf("the headless Service %s: %w", service.Name, err)
 	}
 	return service, nil
 }
@@ -262,23 +241,21 @@ func clusterIssuerRef(cluster *etcdv1alpha1.EtcdCluster) cmmeta.IssuerReference 
 func MemberCertificates(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	scheme *runtime.Scheme) ([]*certmanagerv1.Certificate, error) {
 	issuer := clusterIssuerRef(cluster)
-	domain := peerDomain(cluster)
+	domain := memberDomain(cluster)
 	// A member is reached by the other members and by the operator on its
-	// name under the peer Service; clients reach it by its name too.
+	// name under the headless Service; clients reach it by its name too.
 	memberDNS := []string{
-		member.Name, member.Name + "." + peerServiceName(cluster),
+		member.Name, member.Name + "." + cluster.Name,
 		member.Name + "." + domain, member.Name + "." + domain + ".cluster.local",
 	}
 	peerAndServer := []certmanagerv1.KeyUsage{certmanagerv1.UsageServerAuth, certmanagerv1.UsageClientAuth}
-	clientDomain := clientServiceName(cluster) + "." + cluster.Namespace + ".svc"
 	certificates := []*certmanagerv1.Certificate{
 		newMemberCertificate(cluster, member, member.Name+peerSuffix, issuer, certmanagerv1.CertificateSpec{
 			CommonName: member.Name, DNSNames: append(slices.Clone(memberDNS), "localhost"),
 			IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
 		newMemberCertificate(cluster, member, member.Name+serverSuffix, issuer, certmanagerv1.CertificateSpec{
-			CommonName: member.Name,
-			DNSNames: append(slices.Clone(memberDNS),
-				clientServiceName(cluster), clientDomain, clientDomain+".cluster.local", "localhost"),
+			CommonName:  member.Name,
+			DNSNames:    append(slices.Clone(memberDNS), "localhost"),
 			IPAddresses: []string{"127.0.0.1"}, Usages: peerAndServer}),
 	}
 	for _, certificate := range certificates {

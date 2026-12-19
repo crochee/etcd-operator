@@ -21,20 +21,13 @@ import (
 // earlier version of the operator wrote the Pod template into is gone.
 func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	rotating bool) error {
-	peer, err := PeerService(cluster, r.Scheme)
-	if err != nil {
-		return &permanentError{err: err}
-	}
-	clientService, err := ClientService(cluster, r.Scheme)
+	peer, err := HeadlessService(cluster, r.Scheme)
 	if err != nil {
 		return &permanentError{err: err}
 	}
 	if _, err := converge(ctx, r.Client, &corev1.Service{}, peer,
 		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Service", overlaySpec(serviceSpec))); err != nil {
 		return fmt.Errorf("the Service %s/%s: %w", cluster.Namespace, peer.Name, err)
-	}
-	if err := r.convergeClientService(ctx, cluster, clientService); err != nil {
-		return err
 	}
 	if err := r.deletePodTemplateConfigMap(ctx, cluster); err != nil {
 		return err
@@ -60,33 +53,6 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 			adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Certificate", replaceField(certificateSpec))); err != nil {
 			return fmt.Errorf("the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)
 		}
-	}
-	return nil
-}
-
-// convergeClientService converges the headless client Service. One that
-// still carries a ClusterIP was written by an earlier version of the
-// operator, and clusterIP is immutable: it is deleted and created again.
-func (r *EtcdClusterReconciler) convergeClientService(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	desired *corev1.Service) error {
-	key := client.ObjectKeyFromObject(desired)
-	stored := &corev1.Service{}
-	err := r.Client.Get(ctx, key, stored)
-	switch {
-	case err == nil && stored.Spec.ClusterIP != corev1.ClusterIPNone:
-		if err := r.Client.Delete(ctx, stored); err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("deleting the client Service %s with a ClusterIP: %w", key, err)
-		}
-		if err := r.Client.Create(ctx, desired); err != nil {
-			return fmt.Errorf("creating the headless client Service %s: %w", key, permanent(err))
-		}
-		return nil
-	case err != nil && !apierrors.IsNotFound(err):
-		return fmt.Errorf("reading the client Service %s: %w", key, err)
-	}
-	if _, err := converge(ctx, r.Client, &corev1.Service{}, desired,
-		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Service", overlaySpec(serviceSpec))); err != nil {
-		return fmt.Errorf("the Service %s/%s: %w", cluster.Namespace, desired.Name, err)
 	}
 	return nil
 }

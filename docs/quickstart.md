@@ -91,21 +91,24 @@ contain one named `data`.
 
 ```sh
 kubectl -n default get etcdclusters,etcdmembers,pods -w
-kubectl -n default get etcdclusters
+kubectl -n default get etcd
 ```
 
-`kubectl get etcdclusters` shows `Ready`, `Phase`, `Version`, `Endpoint`,
-`Admin Secret` and `Age`. Members appear one at a time: each new
+`kubectl get etcd` (the short name of `etcdclusters`) shows `Ready`, `Phase`,
+`Version`, `Endpoints` and `Admin Secret`. Members appear one at a time: each new
 `EtcdMember` joins as a learner and is promoted only when etcd accepts the
 promotion (a learner is never `Ready`). `kubectl get etcdmembers` is the
 technician view (`Cluster`, `Phase`, `State`, `Ready`, `Leader`, `Member ID`,
 `Age`).
 
-The cluster answers on `status.endpoint`, the headless client Service that
-resolves to the Ready members:
+Every member answers under the headless Service named after the cluster, and
+`status.endpoints` lists the client URL of each one:
 
 ```sh
-kubectl -n default get etcdcluster demo -o jsonpath='{.status.endpoint}{"\n"}'
+kubectl -n default get etcdcluster demo -o jsonpath='{range .status.endpoints[*]}{@}{"\n"}{end}'
+# https://demo-0.demo.default.svc:2379
+# https://demo-1.demo.default.svc:2379
+# https://demo-2.demo.default.svc:2379
 ```
 
 ## 5. Connect with the admin certificate
@@ -120,17 +123,17 @@ kubectl -n default get secret demo-admin -o jsonpath='{.data.ca\.crt}' | base64 
 kubectl -n default get secret demo-admin -o jsonpath='{.data.tls\.crt}' | base64 -d > client.crt
 kubectl -n default get secret demo-admin -o jsonpath='{.data.tls\.key}' | base64 -d > client.key
 
-kubectl -n default port-forward svc/demo-client 2379:2379 &
+kubectl -n default port-forward svc/demo 2379:2379 &
 etcdctl --endpoints=https://127.0.0.1:2379 \
   --cacert=ca.crt --cert=client.crt --key=client.key \
   endpoint status -w table
 ```
 
-Inside the cluster the same certificate works against
-`https://demo-client.<ns>.svc:2379` (Ready members) or any per-member URL in
-`status.endpoints`. A consumer that needs extra client CAs drops a Secret
-labelled `etcd.crochee.io/client-ca=true` (key `ca.crt`) in the cluster's
-namespace.
+Inside the cluster the same certificate works against every per-member URL in
+`status.endpoints`; give the etcd client all of them so it balances across
+members and fails over when one is unreachable. A consumer that needs extra
+client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
+`ca.crt`) in the cluster's namespace.
 
 ## 6. Change, pause, expand
 

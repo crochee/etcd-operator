@@ -159,7 +159,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	}
 	status := etcdv1alpha1.EtcdClusterStatus{
 		ObservedGeneration: cluster.Generation,
-		Endpoint:           ClientServiceURL(&cluster),
 		Endpoints:          EndpointURLs(&cluster, activeMemberNames(members)),
 		Phase:              cluster.Status.Phase,
 		Version:            cluster.Status.Version,

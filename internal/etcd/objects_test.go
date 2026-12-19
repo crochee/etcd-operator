@@ -103,48 +103,29 @@ func certificateSecrets() map[string]*corev1.Secret {
 	return secrets
 }
 
-func TestRenderPeerServiceGivesEveryMemberAName(t *testing.T) {
-	service := mustBuild(t, PeerService)
-	if service.Name != "events-peers" || service.Namespace != "etcd-system" {
-		t.Errorf("the peer Service should be events-peers in etcd-system, got %s/%s", service.Namespace, service.Name)
+func TestRenderHeadlessServiceGivesEveryMemberAName(t *testing.T) {
+	service := mustBuild(t, HeadlessService)
+	if service.Name != "events" || service.Namespace != "etcd-system" {
+		t.Errorf("the headless Service should be events in etcd-system, got %s/%s", service.Namespace, service.Name)
 	}
 	if service.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
-		t.Errorf("the peer Service should carry the cluster label, got %v", service.Labels)
+		t.Errorf("the headless Service should carry the cluster label, got %v", service.Labels)
 	}
 	if service.Spec.ClusterIP != corev1.ClusterIPNone || !service.Spec.PublishNotReadyAddresses {
-		t.Error("the peer Service should be headless and publish the addresses of members that are not Ready")
+		t.Error("the headless Service should be headless and publish the addresses of members that are not Ready")
 	}
 	ports := map[string]int32{}
 	for _, port := range service.Spec.Ports {
 		ports[port.Name] = port.Port
 	}
 	if diff := cmp.Diff(map[string]int32{"peer": 2380, "client": 2379}, ports); diff != "" {
-		t.Errorf("the peer Service should serve the peer and the client port, diff (-want +got):\n%s", diff)
+		t.Errorf("the headless Service should serve the peer and the client port, diff (-want +got):\n%s", diff)
 	}
 	if diff := cmp.Diff(map[string]string{etcdv1alpha1.EtcdClusterLabel: "events"}, service.Spec.Selector); diff != "" {
-		t.Errorf("the peer Service should select the members by their cluster label, diff (-want +got):\n%s", diff)
+		t.Errorf("the headless Service should select the members by their cluster label, diff (-want +got):\n%s", diff)
 	}
 	if owner := metav1.GetControllerOf(service); owner == nil || owner.Kind != "EtcdCluster" || owner.Name != "events" || owner.UID != testCluster().UID {
-		t.Errorf("the peer Service should be controlled by the EtcdCluster, got %+v", owner)
-	}
-}
-
-func TestRenderClientServiceIsHeadlessAndNamesEveryReadyMember(t *testing.T) {
-	service := mustBuild(t, ClientService)
-	if service.Name != "events-client" || service.Namespace != "etcd-system" || service.Spec.ClusterIP != corev1.ClusterIPNone {
-		t.Errorf("the client Service should be the headless events-client, got %s/%s with ClusterIP %q", service.Namespace, service.Name, service.Spec.ClusterIP)
-	}
-	if service.Spec.PublishNotReadyAddresses {
-		t.Error("the client Service should resolve to Ready members only")
-	}
-	if len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Port != 2379 || service.Spec.Ports[0].Name != "client" {
-		t.Errorf("the client Service should serve the client port, got %+v", service.Spec.Ports)
-	}
-	if diff := cmp.Diff(map[string]string{etcdv1alpha1.EtcdClusterLabel: "events"}, service.Spec.Selector); diff != "" {
-		t.Errorf("the client Service should select the members by their cluster label, diff (-want +got):\n%s", diff)
-	}
-	if owner := metav1.GetControllerOf(service); owner == nil || owner.UID != testCluster().UID {
-		t.Errorf("the client Service should be controlled by the EtcdCluster, got %+v", owner)
+		t.Errorf("the headless Service should be controlled by the EtcdCluster, got %+v", owner)
 	}
 }
 
@@ -154,13 +135,13 @@ func TestRenderClientServiceIsHeadlessAndNamesEveryReadyMember(t *testing.T) {
 func TestObjectsRefuseAnOwnerWithoutUID(t *testing.T) {
 	cluster := testCluster()
 	cluster.UID = ""
-	if _, err := PeerService(cluster, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
+	if _, err := HeadlessService(cluster, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
 		t.Errorf("a UID-less EtcdCluster should be refused, got %v", err)
 	}
 	if _, err := PDB(cluster, 3, 3, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
 		t.Errorf("a UID-less EtcdCluster should be refused by the PDB, got %v", err)
 	}
-	if _, err := PeerService(testCluster(), testScheme); err != nil {
+	if _, err := HeadlessService(testCluster(), testScheme); err != nil {
 		t.Fatalf("an EtcdCluster with a UID should do: %v", err)
 	}
 }
@@ -224,8 +205,8 @@ func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
 	}
 
 	// The peer and server certificates are the member's own: named after it,
-	// valid for its name under the peer Service and, for the server, for the
-	// client Service; issued by the same CA and owned by the member.
+	// valid for its name under the headless Service; issued by the same CA and
+	// owned by the member.
 	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "events-0", Namespace: "etcd-system",
 		UID: types.UID("44444444-4444-4444-4444-444444444444")}}
 	memberCertificates, err := MemberCertificates(testCluster(), member, testScheme)
@@ -244,8 +225,8 @@ func TestRenderTheCAIsBuiltWhereNoIssuerIsNamed(t *testing.T) {
 		t.Errorf("the peer and server certificates should be issued by events-ca, got %+v and %+v", peer.IssuerRef, server.IssuerRef)
 	}
 	for dns, want := range map[string][]string{
-		"peer":   {"events-0", "events-0.events-peers", "events-0.events-peers.etcd-system.svc", "localhost"},
-		"server": {"events-0.events-peers.etcd-system.svc", "events-client", "events-client.etcd-system.svc", "localhost"},
+		"peer":   {"events-0", "events-0.events", "events-0.events.etcd-system.svc", "localhost"},
+		"server": {"events-0.events.etcd-system.svc", "localhost"},
 	} {
 		got := peer.DNSNames
 		if dns == "server" {
@@ -424,7 +405,7 @@ func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
 
 // A member adds its identity to the template: the cluster it joins is itself
 // alone when it forms the cluster, and everyone etcd lists when it joins;
-// its Pod has the name and the domain of the peer Service, and its data comes
+// its Pod has the name and the domain of the headless Service, and its data comes
 // from its claim.
 func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	cluster := testCluster()
@@ -448,20 +429,20 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	if member.Name != "events-0" || first.Name != "events-0" || first.Namespace != "etcd-system" {
 		t.Errorf("member 0 should be called events-0, got member %q and Pod %s/%s", member.Name, first.Namespace, first.Name)
 	}
-	if first.Spec.Hostname != "events-0" || first.Spec.Subdomain != "events-peers" {
-		t.Errorf("the Pod should be named events-0 under the peer Service, got hostname %q and subdomain %q", first.Spec.Hostname, first.Spec.Subdomain)
+	if first.Spec.Hostname != "events-0" || first.Spec.Subdomain != "events" {
+		t.Errorf("the Pod should be named events-0 under the headless Service, got hostname %q and subdomain %q", first.Spec.Hostname, first.Spec.Subdomain)
 	}
 	token := "etcd-system-events-22222222-2222-2222-2222-222222222222"
 	for pod, want := range map[*corev1.Pod]string{
-		first:   "events-0=https://events-0.events-peers.etcd-system.svc:2380",
-		joining: "events-0=https://events-0.events-peers.etcd-system.svc:2380,events-1=https://events-1.events-peers.etcd-system.svc:2380,events-2=https://events-2.events-peers.etcd-system.svc:2380",
+		first:   "events-0=https://events-0.events.etcd-system.svc:2380",
+		joining: "events-0=https://events-0.events.etcd-system.svc:2380,events-1=https://events-1.events.etcd-system.svc:2380,events-2=https://events-2.events.etcd-system.svc:2380",
 	} {
 		env := map[string]string{}
 		for _, variable := range pod.Spec.Containers[0].Env {
 			env[variable.Name] = variable.Value
 		}
-		if env["POD_NAME"] != "events-0" || env["PEER_URL"] != "https://events-0.events-peers.etcd-system.svc:2380" ||
-			env["CLIENT_URL"] != "https://events-0.events-peers.etcd-system.svc:2379" {
+		if env["POD_NAME"] != "events-0" || env["PEER_URL"] != "https://events-0.events.etcd-system.svc:2380" ||
+			env["CLIENT_URL"] != "https://events-0.events.etcd-system.svc:2379" {
 			t.Errorf("the identity should name the member and where it is reached, got %v", env)
 		}
 		if env["INITIAL_CLUSTER"] != want {
@@ -726,17 +707,14 @@ func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
 	}
 }
 
-// The status tells a client where the cluster is: one name that resolves to
-// every member that answers, and the client URL of each member, by name.
-func TestClientServiceURLAndEndpointURLs(t *testing.T) {
+// The status tells a client where the cluster is: the client URL of each
+// member, by name.
+func TestEndpointURLs(t *testing.T) {
 	cluster := testCluster()
-	if got := ClientServiceURL(cluster); got != "https://events-client.etcd-system.svc:2379" {
-		t.Errorf("the client Service URL should be the headless Service on the client port, got %q", got)
-	}
 	want := []string{
-		"https://events-0.events-peers.etcd-system.svc:2379",
-		"https://events-1.events-peers.etcd-system.svc:2379",
-		"https://events-2.events-peers.etcd-system.svc:2379",
+		"https://events-0.events.etcd-system.svc:2379",
+		"https://events-1.events.etcd-system.svc:2379",
+		"https://events-2.events.etcd-system.svc:2379",
 	}
 	if diff := cmp.Diff(want, EndpointURLs(cluster, []string{"events-2", "events-0", "events-1"})); diff != "" {
 		t.Errorf("the endpoints should be the client URL of each member, sorted by name, diff (-want +got):\n%s", diff)

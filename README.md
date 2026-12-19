@@ -23,15 +23,14 @@ New to the operator? See [`docs/quickstart.md`](docs/quickstart.md).
   Job running the operator image's `snapshot-save` agent (`phase`, `location`,
   `sizeBytes`, `revision`).
 Consumers are not a CRD here. The operator publishes `<cluster>-admin` (the
-`etcd-admin` client certificate, root role), `status.endpoint` (the headless
-client Service, one name that resolves to every answering member) and
-`status.endpoints` (the client URL of each member); clients create their own
-users and roles with that credential, and declare extra client CAs with a
-Secret labelled `etcd.crochee.io/client-ca=true`. A
+`etcd-admin` client certificate, root role) and `status.endpoints` (the client
+URL of each member, under the headless Service named after the cluster);
+clients create their own users and roles with that credential, and declare
+extra client CAs with a Secret labelled `etcd.crochee.io/client-ca=true`. A
 consumer that needs a cluster kept alive holds a finalizer on the
 `EtcdCluster`; the operator keeps serving while another finalizer is present.
-`kubectl get etcdclusters` shows Ready, Phase, Version, Endpoint, Admin Secret
-and Age; `kubectl get etcdmembers` is the technician view.
+`kubectl get etcdclusters` (or `kubectl get etcd`) shows Ready, Phase, Version,
+Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 
 ## Design rules
 
@@ -56,13 +55,15 @@ and Age; `kubectl get etcdmembers` is the technician view.
   and roll without interruption: followers first, best-effort leader move,
   quorum precheck before every restart or removal, one change per pass per
   cluster. Clusters reconcile in parallel (`--max-concurrent-reconciles`).
-- Access: `status.endpoint` is the headless client Service
-  (`https://<cluster>-client.<ns>.svc:2379`, Ready members only),
-  `status.endpoints` lists the client URL of every member, `status.adminSecret`
-  is the Secret carrying the `etcd-admin` client certificate and CA bundle;
-  extra client CAs are trusted via Secrets labelled
-  `etcd.crochee.io/client-ca=true`. Consumers hold a finalizer on an
-  `EtcdCluster` to keep it serving while a consumer still uses it.
+- Access: every member is reached under the headless Service named after the
+  cluster (`https://<member>.<cluster>.<ns>.svc:2379`); `status.endpoints`
+  lists the client URL of every member, sorted by member name, and a client
+  takes the list as its endpoints (etcd clients balance across members;
+  a single DNS name would be one endpoint). `status.adminSecret` is the Secret
+  carrying the `etcd-admin` client certificate and CA bundle; extra client CAs
+  are trusted via Secrets labelled `etcd.crochee.io/client-ca=true`. Consumers
+  hold a finalizer on an `EtcdCluster` to keep it serving while a consumer
+  still uses it.
 - Pod template: `EtcdCluster.spec.podTemplate` is the user's input; the
   operator overlays only what the protocol requires (image, command line,
   certificate and data mounts, labels). Each `EtcdMember` carries the

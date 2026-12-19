@@ -29,9 +29,9 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   `/etcd-operator snapshot-save …`，`backoffLimit: 0`，`automountServiceAccountToken: false`，
   非 root；挂载 `<cluster>-admin` Secret 与 `<cluster>-trusted-ca` ConfigMap，S3 目标另挂凭据
   Secret（与可选 CA Secret），PVC 目标挂 `<snapshot>-data`。
-- **端点用该成员自己的 client URL**：`https://<member>.<cluster>-peers.<ns>.svc:2379`（headless
-  peers Service 的每成员 DNS：成员 Pod 的 hostname/subdomain 与 server 证书 SAN 都覆盖它；
-  client Service 只提供集群级 Service DNS，没有每成员记录）。agent 先用 `Status` 取 revision，
+- **端点用该成员自己的 client URL**：`https://<member>.<cluster>.<ns>.svc:2379`（以集群命名的
+  headless Service 的每成员 DNS：成员 Pod 的 hostname/subdomain 与 server 证书 SAN 都覆盖它，
+  见 ADR 0012）。agent 先用 `Status` 取 revision，
   再用 `Maintenance.Snapshot` 流式读出快照。快照由成员自己服务；它只读，不改成员配置。
 - **S3 落盘方式是流式 SigV4 PUT**：stdlib 签名，`x-amz-content-sha256: UNSIGNED-PAYLOAD`，不落
   盘；prune 用 SigV4 DELETE。要求 S3 端点支持未签名 payload（AWS S3、MinIO 支持）。**PVC 目标**

@@ -191,10 +191,9 @@ func TestClusterTemplateAndEndpoints(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster: %v", err)
 	}
-	cluster.Status.Endpoint = "https://east-client." + namespace + ".svc:2379"
 	cluster.Status.Endpoints = []string{
-		"https://east-0.east-peers." + namespace + ".svc:2379",
-		"https://east-1.east-peers." + namespace + ".svc:2379",
+		"https://east-0.east." + namespace + ".svc:2379",
+		"https://east-1.east." + namespace + ".svc:2379",
 	}
 	if err := c.Status().Update(ctx, cluster); err != nil {
 		t.Fatalf("setting the status: %v", err)
@@ -202,9 +201,6 @@ func TestClusterTemplateAndEndpoints(t *testing.T) {
 	stored := &etcdv1alpha1.EtcdCluster{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), stored); err != nil {
 		t.Fatalf("reading the EtcdCluster back: %v", err)
-	}
-	if stored.Status.Endpoint != cluster.Status.Endpoint {
-		t.Errorf("endpoint should survive as written, got %q", stored.Status.Endpoint)
 	}
 	if diff := cmp.Diff(cluster.Status.Endpoints, stored.Status.Endpoints); diff != "" {
 		t.Errorf("endpoints should survive as written, diff (-want +got):\n%s", diff)

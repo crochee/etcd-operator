@@ -368,7 +368,7 @@ func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 			Labels:      maps.Clone(template.Labels),
 			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: spec.Hash},
 		},
-		// The member is named and hosted as its name under the peer Service:
+		// The member is named and hosted as its name under the headless Service:
 		// that is where the others reach it.
 		Spec: *template.Spec.DeepCopy(),
 	}
@@ -378,7 +378,7 @@ func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 	pod.Labels[etcdv1alpha1.EtcdMemberLabel] = member.Name
 	pod.Labels[etcdv1alpha1.EtcdMemberRoleLabel] = spec.Role
 	pod.Spec.Hostname = member.Name
-	pod.Spec.Subdomain = peerServiceName(cluster)
+	pod.Spec.Subdomain = cluster.Name
 	etcd, ok := etcdContainerIn(&pod.Spec)
 	if !ok {
 		return nil, fmt.Errorf("the Pod of member %s: the template has no container named %s", member.Name, etcdContainerName)

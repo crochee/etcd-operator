@@ -35,6 +35,9 @@ func TestEtcdClusterCRDShape(t *testing.T) {
 	if crd.Spec.Names.Kind != "EtcdCluster" || crd.Spec.Names.ListKind != "EtcdClusterList" || crd.Spec.Names.Plural != "etcdclusters" {
 		t.Errorf("names of the CRD: %+v", crd.Spec.Names)
 	}
+	if !slices.Contains(crd.Spec.Names.ShortNames, "ec") || !slices.Contains(crd.Spec.Names.ShortNames, "etcd") {
+		t.Errorf("kubectl should reach the cluster by ec and etcd, got %v", crd.Spec.Names.ShortNames)
+	}
 	if len(crd.Spec.Versions) != 1 {
 		t.Fatalf("expected the single version v1alpha1, got %d versions", len(crd.Spec.Versions))
 	}
@@ -49,7 +52,7 @@ func TestEtcdClusterCRDShape(t *testing.T) {
 		{Name: "Ready", Type: "string", JSONPath: `.status.conditions[?(@.type=="Ready")].status`},
 		{Name: "Phase", Type: "string", JSONPath: ".status.phase"},
 		{Name: "Version", Type: "string", JSONPath: ".status.version"},
-		{Name: "Endpoint", Type: "string", JSONPath: ".status.endpoint"},
+		{Name: "Endpoints", Type: "string", JSONPath: ".status.endpoints"},
 		{Name: "Admin Secret", Type: "string", JSONPath: ".status.adminSecret"},
 		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
 	}
@@ -285,18 +288,17 @@ func TestEtcdClusterStatusIsASubresource(t *testing.T) {
 	generation := stored.Generation
 	// A write of a status through the main resource is dropped.
 	changed := stored.DeepCopy()
-	changed.Status.Endpoint = "https://elsewhere:2379"
+	changed.Status.Endpoints = []string{"https://elsewhere:2379"}
 	if err := c.Update(ctx, changed); err != nil {
 		t.Fatalf("updating the EtcdCluster: %v", err)
 	}
 	if err := c.Get(ctx, key, stored); err != nil {
 		t.Fatalf("reading the EtcdCluster back: %v", err)
 	}
-	if stored.Status.Endpoint != "" {
-		t.Errorf("a status written through the main resource should be dropped, got %q", stored.Status.Endpoint)
+	if len(stored.Status.Endpoints) != 0 {
+		t.Errorf("a status written through the main resource should be dropped, got %v", stored.Status.Endpoints)
 	}
-	stored.Status.Endpoint = "https://etcd-client.default.svc:2379"
-	stored.Status.Endpoints = []string{"https://etcd-abcde.etcd-peers.default.svc:2379"}
+	stored.Status.Endpoints = []string{"https://etcd-abcde.etcd.default.svc:2379"}
 	stored.Status.Members = []etcdv1alpha1.EtcdClusterMember{{Name: "etcd-abcde", MemberID: "18281111111111111111", State: etcdv1alpha1.EtcdMemberVoter}}
 	if err := c.Status().Update(ctx, stored); err != nil {
 		t.Fatalf("setting the status: %v", err)
@@ -323,8 +325,10 @@ func TestEtcdClusterColumnsAsKubectlPrintsThem(t *testing.T) {
 	}
 	cluster.Status.Phase = etcdv1alpha1.EtcdClusterPhaseReady
 	cluster.Status.Version = "3.7.0"
-	cluster.Status.Endpoint = "https://" + cluster.Name + "-client." + namespace + ".svc:2379"
-	cluster.Status.Endpoints = []string{"https://" + cluster.Name + "-0." + cluster.Name + "-peers." + namespace + ".svc:2379"}
+	cluster.Status.Endpoints = []string{
+		"https://" + cluster.Name + "-0." + cluster.Name + "." + namespace + ".svc:2379",
+		"https://" + cluster.Name + "-1." + cluster.Name + "." + namespace + ".svc:2379",
+	}
 	cluster.Status.AdminSecret = cluster.Name + "-admin"
 	cluster.Status.Conditions = []metav1.Condition{
 		{Type: "Ready", Status: metav1.ConditionTrue, Reason: "MembersReady", Message: "1 of 2", LastTransitionTime: metav1.Now()},
@@ -348,12 +352,16 @@ func TestEtcdClusterColumnsAsKubectlPrintsThem(t *testing.T) {
 	for _, column := range table.ColumnDefinitions {
 		columns = append(columns, column.Name)
 	}
-	if diff := cmp.Diff([]string{"Name", "Ready", "Phase", "Version", "Endpoint", "Admin Secret", "Age"}, columns); diff != "" {
+	if diff := cmp.Diff([]string{"Name", "Ready", "Phase", "Version", "Endpoints", "Admin Secret", "Age"}, columns); diff != "" {
 		t.Errorf("columns of `kubectl get etcdclusters`, diff (-want +got):\n%s", diff)
+	}
+	endpoints, err := json.Marshal(cluster.Status.Endpoints)
+	if err != nil {
+		t.Fatalf("marshalling the endpoints: %v", err)
 	}
 	for _, row := range table.Rows {
 		if row.Cells[0] == cluster.Name {
-			if diff := cmp.Diff([]any{"True", "Ready", "3.7.0", cluster.Status.Endpoint, cluster.Status.AdminSecret}, row.Cells[1:6]); diff != "" {
+			if diff := cmp.Diff([]any{"True", "Ready", "3.7.0", string(endpoints), cluster.Status.AdminSecret}, row.Cells[1:6]); diff != "" {
 				t.Errorf("the row of the EtcdCluster, diff (-want +got):\n%s", diff)
 			}
 			return

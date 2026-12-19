@@ -13,6 +13,7 @@ spec:
     plural: etcdclusters
     shortNames:
     - ec
+    - etcd
     singular: etcdcluster
   scope: Namespaced
   versions:
@@ -26,8 +27,8 @@ spec:
     - jsonPath: .status.version
       name: Version
       type: string
-    - jsonPath: .status.endpoint
-      name: Endpoint
+    - jsonPath: .status.endpoints
+      name: Endpoints
       type: string
     - jsonPath: .status.adminSecret
       name: Admin Secret
@@ -9568,12 +9569,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              endpoint:
-                description: |-
-                  Endpoint is where clients reach the etcd cluster by one name: the
-                  headless client Service of the EtcdCluster, which resolves to every
-                  member that is Ready.
-                type: string
               endpoints:
                 description: |-
                   Endpoints is where clients reach the members of the etcd cluster: one

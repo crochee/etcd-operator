@@ -47,7 +47,7 @@ func TestBootstrapAndScaleUpThroughLearners(t *testing.T) {
 		t.Error("the cluster ID should be latched")
 	}
 	wantEndpoints := []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-1"), ClientURL(cluster, "east-2")}
-	if cluster.Status.Endpoint != ClientServiceURL(cluster) || !slices.Equal(cluster.Status.Endpoints, wantEndpoints) ||
+	if !slices.Equal(cluster.Status.Endpoints, wantEndpoints) ||
 		cluster.Status.AdminSecret != "east-admin" || cluster.Status.Version != "3.7.0" {
 		t.Errorf("user-facing status should carry the endpoints, admin secret and version, got %+v", cluster.Status)
 	}
@@ -118,45 +118,17 @@ func TestLeftoverPodTemplateConfigMapIsDeleted(t *testing.T) {
 	}
 }
 
-// The client Service an earlier version of the operator wrote carries a
-// ClusterIP, and clusterIP cannot change: it is deleted and created again
-// headless.
-func TestClientServiceWithAClusterIPIsReplacedHeadless(t *testing.T) {
+// The cluster publishes its per-member client URLs (status.endpoints) and no
+// cluster-wide client Service: a single DNS name gives an etcd client one
+// endpoint, not the list its failover needs.
+func TestClusterHasNoClientService(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
 	cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1}`)
-	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-client"}
-	old := &corev1.Service{
-		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
-			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
-		Spec: corev1.ServiceSpec{
-			Selector: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name},
-			Ports:    []corev1.ServicePort{{Name: "client", Port: 2379}},
-		},
-	}
-	if err := own(cluster, old, etcdScheme); err != nil {
-		t.Fatalf("owning the old client Service: %v", err)
-	}
-	if err := h.client.Create(ctx, old); err != nil {
-		t.Fatalf("creating the old client Service: %v", err)
-	}
-	stored := &corev1.Service{}
-	if err := h.client.Get(ctx, key, stored); err != nil {
-		t.Fatalf("reading the old client Service: %v", err)
-	}
-	if stored.Spec.ClusterIP == "" || stored.Spec.ClusterIP == corev1.ClusterIPNone {
-		t.Fatalf("test bug: the API server should have given the Service a ClusterIP, got %q", stored.Spec.ClusterIP)
-	}
 	h.reconcile(cluster)
-	if err := h.client.Get(ctx, key, stored); err != nil {
-		t.Fatalf("reading the client Service: %v", err)
-	}
-	if stored.Spec.ClusterIP != corev1.ClusterIPNone || stored.Spec.PublishNotReadyAddresses {
-		t.Errorf("the client Service should be headless and resolve to Ready members only, got clusterIP %q and publishNotReadyAddresses %v",
-			stored.Spec.ClusterIP, stored.Spec.PublishNotReadyAddresses)
-	}
-	if owner := metav1.GetControllerOf(stored); owner == nil || owner.UID != cluster.UID {
-		t.Errorf("the headless client Service should be controlled by the EtcdCluster, got %+v", owner)
+	err := h.client.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-client"}, &corev1.Service{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("there should be no <cluster>-client Service, got %v", err)
 	}
 }
 

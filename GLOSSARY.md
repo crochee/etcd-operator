@@ -17,7 +17,7 @@ _Avoid_: replica, etcd Pod, ordinal（单独使用）
 _Avoid_: slot, index
 
 **Admin credential**:
-`<cluster>-admin` Secret：`tls.crt`/`tls.key` 是 `etcd-admin`（root 角色）的客户端证书与私钥，`ca.crt` 是信任包；`status.adminSecret` 指向它，`status.endpoint` 是 headless 客户端 Service URL（`https://<cluster>-client.<ns>.svc:2379`，只解析 Ready 成员），`status.endpoints` 是每个成员的 client URL 列表（按成员名排序）。消费方用它自建用户与角色（`kcm` 的 `EtcdClient` 控制器就是这么做的）。
+`<cluster>-admin` Secret：`tls.crt`/`tls.key` 是 `etcd-admin`（root 角色）的客户端证书与私钥，`ca.crt` 是信任包；`status.adminSecret` 指向它，`status.endpoints` 是每个成员的 client URL 列表（`https://<member>.<cluster>.<ns>.svc:2379`，按成员名排序；成员 DNS 在以集群命名的那个 headless Service 下，该 Service 同时承载 peer 与 client 端口，并发布未 Ready 成员的地址以便成员互相发现）。消费方用它自建用户与角色（`kcm` 的 `EtcdClient` 控制器就是这么做的）。
 _Avoid_: root password, admin key
 
 **Pod template**:

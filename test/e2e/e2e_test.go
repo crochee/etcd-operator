@@ -58,22 +58,13 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 		t.Fatalf("reading the EtcdCluster: %v", err)
 	}
 	wantEndpoints := []string{
-		"https://e2e-0.e2e-peers." + namespace + ".svc:2379",
-		"https://e2e-1.e2e-peers." + namespace + ".svc:2379",
-		"https://e2e-2.e2e-peers." + namespace + ".svc:2379",
+		"https://e2e-0.e2e." + namespace + ".svc:2379",
+		"https://e2e-1.e2e." + namespace + ".svc:2379",
+		"https://e2e-2.e2e." + namespace + ".svc:2379",
 	}
-	if stored.Status.AdminSecret != "e2e-admin" || stored.Status.Endpoint != "https://e2e-client."+namespace+".svc:2379" ||
+	if stored.Status.AdminSecret != "e2e-admin" ||
 		!slices.Equal(stored.Status.Endpoints, wantEndpoints) || stored.Status.ClusterID == "" {
 		t.Errorf("status should carry admin secret, endpoints and cluster ID, got %+v", stored.Status)
-	}
-	// The client Service is headless: its name resolves to every member that
-	// answers.
-	clientService := &corev1.Service{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "e2e-client"}, clientService); err != nil {
-		t.Fatalf("reading the client Service: %v", err)
-	}
-	if clientService.Spec.ClusterIP != corev1.ClusterIPNone || clientService.Spec.PublishNotReadyAddresses {
-		t.Errorf("the client Service should be headless and resolve to Ready members only, got %+v", clientService.Spec)
 	}
 	if stored.Spec.PodTemplate == nil || len(stored.Spec.PodTemplate.Spec.Containers) != 1 ||
 		stored.Spec.PodTemplate.Spec.Containers[0].Name != "etcd" {
@@ -192,7 +183,7 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 		t.Fatalf("creating the EtcdMember by hand: %v", err)
 	}
 
-	wantEndpoint := "https://manual-9.manual-peers." + namespace + ".svc:2379"
+	wantEndpoint := "https://manual-9.manual." + namespace + ".svc:2379"
 	deadline := time.Now().Add(10 * time.Minute)
 	stored := &etcdv1alpha1.EtcdMember{}
 	for {

@@ -111,8 +111,8 @@ operator with `--etcd-operator=external`.
    from: the template plus the member's identity, its claims and its restore
    init containers. If the cluster is not paused and not being deleted, the
    pass prepares the PKI and objects (cert-manager Issuers/Certificates, the
-   headless peer and client Services, the trust bundle ConfigMap, labelled
-   client CAs, PDB) and then runs the live refresh against etcd with the
+   headless Service named after the cluster, the trust bundle ConfigMap,
+   labelled client CAs, PDB) and then runs the live refresh against etcd with the
    admin certificate and trust bundle (see
    `docs/adr/0008-user-pod-template-and-claim-templates.md`).
 2. Priority of actions, first match wins: `Paused` (status only) → cluster
@@ -146,9 +146,9 @@ operator with `--etcd-operator=external`.
    `<cluster>-trusted-ca`. Authentication is enabled on the first member that
    answers, after the `root` and `etcd-admin` users exist. The admin
    certificate is the cluster credential: `status.adminSecret` names it and
-   `status.endpoint` is the headless client Service (`https://<cluster>-client.<ns>.svc:2379`),
-   which resolves to every member that is Ready; `status.endpoints` lists the
-   client URL of each member, sorted by member name. Consumers create their
+   `status.endpoints` lists the client URL of each member
+   (`https://<member>.<cluster>.<ns>.svc:2379`, under the headless Service
+   named after the cluster), sorted by member name. Consumers create their
    own users and roles with it; CAs of other client certificates are trusted
    through Secrets labelled `etcd.crochee.io/client-ca`.
 4. A `Member` becomes `Ready` as an `EtcdMember` condition only when it
@@ -156,8 +156,8 @@ operator with `--etcd-operator=external`.
    `EtcdCluster` reports `Ready`, `QuorumAtRisk`, `CARotated` and
    `UpgradeBlocked` (the etcd version of the desired template cannot be
    rolled out to the members), and its printer columns show the user-facing
-   facts: Ready, Phase, Version, Endpoint (`.status.endpoint`), Admin Secret
-   and Age.
+   facts: Ready, Phase, Version, Endpoints (the member client URLs) and Admin
+   Secret. `kubectl get etcd` is the short name of `etcdclusters`.
    `kubectl get etcdmembers` is for technicians: Cluster, Phase, State,
    Ready, Leader, Member ID, Age. Alarms are remediated with progress
    persisted in `status.maintenance` (`alarm`, `compactedRevision`,
@@ -176,9 +176,9 @@ operator with `--etcd-operator=external`.
    cluster admin Secret, its trusted CA ConfigMap and the destination (S3
    credentials/CA Secret, or the claim at `/backup`), then runs
    `/etcd-operator snapshot-save` against
-   `https://<member>.<cluster>-peers.<ns>.svc:2379` (the member's client URL
-   under the headless peers Service, covered by the member hostname/subdomain
-   and server cert SAN): the agent records the
+   `https://<member>.<cluster>.<ns>.svc:2379` (the member's client URL under
+   the headless Service named after the cluster, covered by the member
+   hostname/subdomain and server cert SAN): the agent records the
    member's revision via `Status`, streams `Maintenance.Snapshot` directly to
    S3 with SigV4 PUT (`x-amz-content-sha256: UNSIGNED-PAYLOAD`) or to
    `/backup/snapshot.db` via a temp file, and writes

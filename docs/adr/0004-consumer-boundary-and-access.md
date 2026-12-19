@@ -18,9 +18,9 @@ client SDK 的服务等），不为某个平台定义消费方 CRD。模块的 A
 - 需要集群在 `EtcdCluster` 删除时继续服务的消费方，在 `EtcdCluster` 上持有一个
   非本模块的 finalizer：只要还有别的 finalizer，操作员保持 etcd 集群服务，最后
   才拆除成员；这替代了 `InUse` 条件与消费方扫描。
-- `kubectl get etcdclusters` 面向用户展示 Ready、Phase、Version、Endpoint、
-  Admin Secret、Age；`EtcdMember` 的列（Phase、State、Ready、Leader、Member
-  ID）面向技术人员。
+- `kubectl get etcdclusters`（短名 `etcd`）面向用户展示 Ready、Phase、Version、
+  Endpoints、Admin Secret、Age；`EtcdMember` 的列（Phase、State、Ready、Leader、
+  Member ID）面向技术人员。
 
 ## Considered Options
 
