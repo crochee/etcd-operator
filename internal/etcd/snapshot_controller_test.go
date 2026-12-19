@@ -2,10 +2,13 @@ package etcd
 
 import (
 	"context"
+	"encoding/pem"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +16,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -572,5 +576,520 @@ func TestSnapshotAgentImageMissing(t *testing.T) {
 	}
 	if jobs := jobsIn(t, h, cluster.Namespace); len(jobs) != 0 {
 		t.Errorf("a snapshot without an agent image should create no Job, got %d", len(jobs))
+	}
+}
+
+// createPVCSnapshot creates a manual snapshot of member with a PVC
+// destination.
+func createPVCSnapshot(t *testing.T, h *harness, name string, cluster *etcdv1alpha1.EtcdCluster,
+	member, size, storageClassName string) *etcdv1alpha1.EtcdSnapshot {
+	t.Helper()
+	snapshot := &etcdv1alpha1.EtcdSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				etcdv1alpha1.EtcdClusterLabel: cluster.Name,
+				etcdv1alpha1.EtcdMemberLabel:  member,
+			},
+		},
+		Spec: etcdv1alpha1.EtcdSnapshotSpec{
+			Cluster: cluster.Name,
+			Member:  member,
+			Destination: etcdv1alpha1.EtcdSnapshotDestination{
+				PVC: &etcdv1alpha1.EtcdSnapshotPVC{
+					Size:             resource.MustParse(size),
+					StorageClassName: ptr.To(storageClassName),
+				},
+			},
+		},
+	}
+	if err := h.client.Create(context.Background(), snapshot); err != nil {
+		t.Fatalf("creating EtcdSnapshot %s: %v", name, err)
+	}
+	return h.storedSnapshot(snapshot)
+}
+
+// snapshotClaimOf reads the claim named name.
+func snapshotClaimOf(t *testing.T, h *harness, namespace, name string) *corev1.PersistentVolumeClaim {
+	t.Helper()
+	claim := &corev1.PersistentVolumeClaim{}
+	key := client.ObjectKey{Namespace: namespace, Name: name}
+	if err := h.client.Get(context.Background(), key, claim); err != nil {
+		t.Fatalf("reading claim %s: %v", key, err)
+	}
+	return claim
+}
+
+// bindSnapshotClaim marks the claim named name Bound, as the volume binder
+// does.
+func bindSnapshotClaim(t *testing.T, h *harness, namespace, name string) {
+	t.Helper()
+	claim := snapshotClaimOf(t, h, namespace, name)
+	claim.Status.Phase = corev1.ClaimBound
+	if err := h.client.Status().Update(context.Background(), claim); err != nil {
+		t.Fatalf("binding claim %s: %v", name, err)
+	}
+}
+
+// A snapshot with a PVC destination first creates its own claim, waits for
+// it to be Bound, and only then creates a Job that writes the snapshot to
+// the claim.
+func TestSnapshotPVCSuccess(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 1)
+	name := objectName(t)
+	snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+
+	h.counter.writes = 0
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a snapshot waiting for its claim should requeue")
+	}
+	stored := h.storedSnapshot(snapshot)
+	if !slices.Contains(stored.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
+		t.Errorf("the snapshot should carry its finalizer, got %v", stored.Finalizers)
+	}
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhasePending {
+		t.Errorf("a snapshot whose claim is not bound should be Pending, got %+v", stored.Status)
+	}
+	if jobs := jobsIn(t, h, cluster.Namespace); len(jobs) != 0 {
+		t.Errorf("a snapshot whose claim is not bound should create no Job, got %d", len(jobs))
+	}
+	claim := snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	owner := metav1.GetControllerOf(claim)
+	if owner == nil || owner.Kind != "EtcdSnapshot" || owner.Name != name || owner.UID != stored.UID {
+		t.Errorf("the claim should be owned by the EtcdSnapshot, got %+v", owner)
+	}
+	wantSize := resource.MustParse("1Gi")
+	if got := claim.Spec.Resources.Requests[corev1.ResourceStorage]; got.Cmp(wantSize) != 0 {
+		t.Errorf("the claim should request %s, got %s", wantSize.String(), got.String())
+	}
+	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != "fast" {
+		t.Errorf("the claim should use storage class fast, got %v", claim.Spec.StorageClassName)
+	}
+
+	// A settled Pending pass writes nothing.
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled unbound-claim pass should write nothing, made %d writes", h.counter.writes)
+	}
+
+	bindSnapshotClaim(t, h, cluster.Namespace, name+"-data")
+	h.counter.writes = 0
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a snapshot whose Job is running should requeue")
+	}
+	stored = h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseRunning || stored.Status.JobName != name ||
+		stored.Status.StartedAt == nil || stored.Status.Location != "" {
+		t.Errorf("a snapshot with its Job created should be Running, got %+v", stored.Status)
+	}
+	job := jobOf(t, h, cluster.Namespace, name)
+	if len(job.Spec.Template.Spec.Containers) != 1 {
+		t.Fatalf("the Job Pod should have one container, got %d", len(job.Spec.Template.Spec.Containers))
+	}
+	container := job.Spec.Template.Spec.Containers[0]
+	if !hasArg(container.Args, "--output=/backup/snapshot.db") {
+		t.Errorf("the PVC Job should write to /backup/snapshot.db, got args %v", container.Args)
+	}
+	for _, arg := range container.Args {
+		for _, forbidden := range []string{"--bucket=", "--key=", "--region=", "--credentials-dir=", "--s3-endpoint="} {
+			if strings.HasPrefix(arg, forbidden) {
+				t.Errorf("a PVC Job should carry no S3 argument %s, got %v", forbidden, container.Args)
+			}
+		}
+	}
+	volumes := map[string]corev1.Volume{}
+	for _, volume := range job.Spec.Template.Spec.Volumes {
+		volumes[volume.Name] = volume
+	}
+	if _, ok := volumes["snapshot-credentials"]; ok {
+		t.Error("a PVC Job should mount no S3 credentials")
+	}
+	pvcMount := false
+	for _, volume := range job.Spec.Template.Spec.Volumes {
+		if volume.PersistentVolumeClaim == nil || volume.PersistentVolumeClaim.ClaimName != name+"-data" {
+			continue
+		}
+		pvcMount = true
+		var mount *corev1.VolumeMount
+		for i := range container.VolumeMounts {
+			if container.VolumeMounts[i].Name == volume.Name {
+				mount = &container.VolumeMounts[i]
+			}
+		}
+		if mount == nil || mount.MountPath != "/backup" || mount.ReadOnly {
+			t.Errorf("the Job should mount claim %s read-write at /backup, got %+v", name+"-data", mount)
+		}
+	}
+	if !pvcMount {
+		t.Errorf("the Job should mount the snapshot claim %s, got volumes %+v", name+"-data", job.Spec.Template.Spec.Volumes)
+	}
+
+	// A settled Running pass writes nothing.
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled Running pass should write nothing, made %d writes", h.counter.writes)
+	}
+
+	finishSnapshotJob(t, h, job, `{"sizeBytes": 654321, "revision": 99}`, false)
+	h.counter.writes = 0
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a Succeeded snapshot should not requeue, got %v", result.RequeueAfter)
+	}
+	stored = h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseSucceeded || stored.Status.Reason != "" ||
+		stored.Status.JobName != name || stored.Status.Location != "pvc://"+name+"-data/snapshot.db" ||
+		stored.Status.SizeBytes != 654321 || stored.Status.Revision != 99 {
+		t.Errorf("the PVC snapshot should report its success, got %+v", stored.Status)
+	}
+	if stored.Status.CompletedAt == nil || !stored.Status.CompletedAt.Time.Equal(h.now) {
+		t.Errorf("completedAt should be the pass time %v, got %v", h.now, stored.Status.CompletedAt)
+	}
+
+	// A settled Succeeded pass writes nothing at all.
+	before := h.versionsOf(cluster.Namespace)
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled Succeeded pass should write nothing, made %d writes", h.counter.writes)
+	}
+	after := h.versionsOf(cluster.Namespace)
+	for key, version := range before {
+		if after[key] != version {
+			t.Errorf("%s changed resourceVersion from %s to %s on a settled pass", key, version, after[key])
+		}
+	}
+}
+
+// recordedS3Request is one request the fake S3 endpoint saw.
+type recordedS3Request struct {
+	method, path, authorization, sessionToken string
+}
+
+// fakeS3 is an S3-compatible endpoint a prune test points the controller at:
+// it records the requests it receives and answers with the status the test
+// sets.
+type fakeS3 struct {
+	server   *httptest.Server
+	mu       sync.Mutex
+	status   int
+	requests []recordedS3Request
+}
+
+func newFakeS3(t *testing.T) *fakeS3 {
+	t.Helper()
+	f := &fakeS3{status: http.StatusOK}
+	f.server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		f.requests = append(f.requests, recordedS3Request{
+			method:        r.Method,
+			path:          r.URL.EscapedPath(),
+			authorization: r.Header.Get("Authorization"),
+			sessionToken:  r.Header.Get("X-Amz-Security-Token"),
+		})
+		status := f.status
+		f.mu.Unlock()
+		w.WriteHeader(status)
+	}))
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func (f *fakeS3) setStatus(status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.status = status
+}
+
+func (f *fakeS3) seen() []recordedS3Request {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.requests)
+}
+
+func (f *fakeS3) caPEM() []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: f.server.Certificate().Raw})
+}
+
+// createPrunableS3Snapshot creates an S3 snapshot whose S3 endpoint has a CA
+// of its own, so pruning has to read the CA Secret to reach it.
+func createPrunableS3Snapshot(t *testing.T, h *harness, name string, cluster *etcdv1alpha1.EtcdCluster,
+	member, endpoint string) *etcdv1alpha1.EtcdSnapshot {
+	t.Helper()
+	snapshot := &etcdv1alpha1.EtcdSnapshot{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				etcdv1alpha1.EtcdClusterLabel: cluster.Name,
+				etcdv1alpha1.EtcdMemberLabel:  member,
+			},
+		},
+		Spec: etcdv1alpha1.EtcdSnapshotSpec{
+			Cluster: cluster.Name,
+			Member:  member,
+			Destination: etcdv1alpha1.EtcdSnapshotDestination{
+				S3: &etcdv1alpha1.EtcdS3Snapshot{
+					Bucket:            "backups",
+					Key:               "etcd/east-0.db",
+					Endpoint:          endpoint,
+					Region:            "us-east-1",
+					CredentialsSecret: corev1.LocalObjectReference{Name: "s3-creds"},
+					CACertSecret:      &corev1.LocalObjectReference{Name: "s3-ca"},
+				},
+			},
+		},
+	}
+	if err := h.client.Create(context.Background(), snapshot); err != nil {
+		t.Fatalf("creating EtcdSnapshot %s: %v", name, err)
+	}
+	return h.storedSnapshot(snapshot)
+}
+
+// createSnapshotS3Secrets creates the S3 credentials and CA Secrets a
+// prunable snapshot names.
+func createSnapshotS3Secrets(t *testing.T, h *harness, namespace string, caPEM []byte) {
+	t.Helper()
+	for _, secret := range []*corev1.Secret{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "s3-creds", Namespace: namespace},
+			Data: map[string][]byte{
+				"accessKeyID":     []byte("AKIDEXAMPLE"),
+				"secretAccessKey": []byte("SECRETEXAMPLE"),
+				"sessionToken":    []byte("SESSIONEXAMPLE"),
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "s3-ca", Namespace: namespace},
+			Data:       map[string][]byte{"ca.crt": caPEM},
+		},
+	} {
+		if err := h.client.Create(context.Background(), secret); err != nil {
+			t.Fatalf("creating Secret %s: %v", secret.Name, err)
+		}
+	}
+}
+
+// noSecretClient refuses Secret reads through the cached client: the
+// snapshot reconciler must read the S3 credentials and CA through PKI.
+type noSecretClient struct{ client.Client }
+
+func (c noSecretClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Secret); ok {
+		return fmt.Errorf("Secret %s/%s read through the cached client", key.Namespace, key.Name)
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+// Deleting an S3 snapshot with the prune annotation deletes the object with
+// a SigV4 DELETE, reading the credentials and CA through the direct PKI
+// client, and only then releases the finalizer.
+func TestSnapshotPruneS3DeletesObject(t *testing.T) {
+	h := newHarness(t)
+	s3 := newFakeS3(t)
+	cluster, members := h.readyCluster("east", 1)
+	snapshot := createPrunableS3Snapshot(t, h, objectName(t), cluster, members[0].Name, s3.server.URL)
+	h.reconcileSnapshot(snapshot)
+	stored := h.storedSnapshot(snapshot)
+	if !slices.Contains(stored.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
+		t.Fatalf("the snapshot should carry its finalizer before deletion, got %v", stored.Finalizers)
+	}
+	createSnapshotS3Secrets(t, h, cluster.Namespace, s3.caPEM())
+	stored.Annotations = map[string]string{etcdv1alpha1.EtcdSnapshotPruneAnnotation: "true"}
+	if err := h.client.Update(context.Background(), stored); err != nil {
+		t.Fatalf("annotating the EtcdSnapshot for prune: %v", err)
+	}
+	if err := h.client.Delete(context.Background(), stored); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+
+	options := h.snapshotReconciler.Options
+	options.Client = noSecretClient{Client: options.Client}
+	options.PKI = h.client
+	reconciler := &EtcdSnapshotReconciler{Options: options}
+	key := client.ObjectKeyFromObject(snapshot)
+	result, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key})
+	if err != nil {
+		t.Fatalf("reconciling the pruned EtcdSnapshot: %v", err)
+	}
+	if result.RequeueAfter != 0 {
+		t.Errorf("a pruned snapshot should not requeue, got %v", result.RequeueAfter)
+	}
+	requests := s3.seen()
+	if len(requests) != 1 {
+		t.Fatalf("pruning should send one S3 DELETE, got %d requests: %+v", len(requests), requests)
+	}
+	request := requests[0]
+	if request.method != http.MethodDelete {
+		t.Errorf("prune should send DELETE, got %s", request.method)
+	}
+	if request.path != "/backups/etcd/east-0.db" {
+		t.Errorf("prune should delete /backups/etcd/east-0.db, got %s", request.path)
+	}
+	if !strings.HasPrefix(request.authorization, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/") {
+		t.Errorf("prune should sign the request with the Secret credentials, got Authorization %q", request.authorization)
+	}
+	if !strings.Contains(request.authorization, "/us-east-1/s3/aws4_request") {
+		t.Errorf("prune should sign for the region of the destination, got Authorization %q", request.authorization)
+	}
+	if request.sessionToken != "SESSIONEXAMPLE" {
+		t.Errorf("prune should sign with the session token, got %q", request.sessionToken)
+	}
+	remaining := &etcdv1alpha1.EtcdSnapshot{}
+	err = h.client.Get(context.Background(), key, remaining)
+	if err != nil && !apierrors.IsNotFound(err) {
+		t.Fatalf("reading the deleted EtcdSnapshot: %v", err)
+	}
+	if err == nil && len(remaining.Finalizers) != 0 {
+		t.Errorf("the finalizer should have been released after the S3 delete, got %v", remaining.Finalizers)
+	}
+
+	// A settled pass on the deleted snapshot writes nothing and sends no
+	// further S3 request.
+	h.counter.writes = 0
+	if _, err := reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("reconciling the deleted EtcdSnapshot: %v", err)
+	}
+	if h.counter.writes != 0 {
+		t.Errorf("reconciling a deleted snapshot should write nothing, made %d writes", h.counter.writes)
+	}
+	if got := len(s3.seen()); got != 1 {
+		t.Errorf("a settled pass should send no further S3 request, saw %d", got)
+	}
+}
+
+// A failed S3 delete keeps the finalizer on the snapshot and the retry
+// deletes the object and releases it.
+func TestSnapshotPruneS3FailureKeepsFinalizer(t *testing.T) {
+	h := newHarness(t)
+	s3 := newFakeS3(t)
+	cluster, members := h.readyCluster("east", 1)
+	snapshot := createPrunableS3Snapshot(t, h, objectName(t), cluster, members[0].Name, s3.server.URL)
+	h.reconcileSnapshot(snapshot)
+	stored := h.storedSnapshot(snapshot)
+	createSnapshotS3Secrets(t, h, cluster.Namespace, s3.caPEM())
+	stored.Annotations = map[string]string{etcdv1alpha1.EtcdSnapshotPruneAnnotation: "true"}
+	if err := h.client.Update(context.Background(), stored); err != nil {
+		t.Fatalf("annotating the EtcdSnapshot for prune: %v", err)
+	}
+	if err := h.client.Delete(context.Background(), stored); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+
+	key := client.ObjectKeyFromObject(snapshot)
+	s3.setStatus(http.StatusInternalServerError)
+	if _, err := h.snapshotReconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err == nil {
+		t.Fatal("a failed S3 delete should return an error")
+	}
+	remaining := h.storedSnapshot(snapshot)
+	if !slices.Contains(remaining.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
+		t.Errorf("the finalizer should stay after a failed S3 delete, got %v", remaining.Finalizers)
+	}
+	if got := len(s3.seen()); got != 1 {
+		t.Errorf("the failed prune should have sent one S3 DELETE, got %d", got)
+	}
+
+	s3.setStatus(http.StatusNoContent)
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a pruned snapshot should not requeue, got %v", result.RequeueAfter)
+	}
+	if got := len(s3.seen()); got != 2 {
+		t.Errorf("the retry should send a second S3 DELETE, got %d requests", got)
+	}
+	err := h.client.Get(context.Background(), key, &etcdv1alpha1.EtcdSnapshot{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("the snapshot should be gone once its data is deleted, got %v", err)
+	}
+}
+
+// Deleting a PVC snapshot with the prune annotation deletes its claim and
+// releases the finalizer only once the claim is gone.
+func TestSnapshotPrunePVCDeletesClaimBeforeFinalizer(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, members := h.readyCluster("east", 1)
+	name := objectName(t)
+	snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+	h.reconcileSnapshot(snapshot)
+	// Hold the claim with a finalizer so it stays until the test releases it,
+	// as PVC protection does while a Pod still mounts it.
+	claim := snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	claim.Finalizers = append(claim.Finalizers, "test.crochee.io/hold")
+	if err := h.client.Update(ctx, claim); err != nil {
+		t.Fatalf("holding the claim: %v", err)
+	}
+	stored := h.storedSnapshot(snapshot)
+	stored.Annotations = map[string]string{etcdv1alpha1.EtcdSnapshotPruneAnnotation: "true"}
+	if err := h.client.Update(ctx, stored); err != nil {
+		t.Fatalf("annotating the EtcdSnapshot for prune: %v", err)
+	}
+	if err := h.client.Delete(ctx, stored); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a prune waiting for the claim to go should requeue")
+	}
+	remaining := h.storedSnapshot(snapshot)
+	if !slices.Contains(remaining.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
+		t.Errorf("the finalizer should stay until the claim is gone, got %v", remaining.Finalizers)
+	}
+	claim = snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	if claim.DeletionTimestamp.IsZero() {
+		t.Error("pruning should delete the claim of the snapshot")
+	}
+
+	// Release the claim as PVC protection does when no Pod mounts it.
+	claim.Finalizers = nil
+	if err := h.client.Update(ctx, claim); err != nil {
+		t.Fatalf("releasing the claim: %v", err)
+	}
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a pruned snapshot should not requeue once its claim is gone, got %v", result.RequeueAfter)
+	}
+	err := h.client.Get(ctx, client.ObjectKeyFromObject(snapshot), &etcdv1alpha1.EtcdSnapshot{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("the snapshot should be gone once its claim is gone, got %v", err)
+	}
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("reconciling a deleted snapshot should write nothing, made %d writes", h.counter.writes)
+	}
+}
+
+// Deleting a PVC snapshot without the prune annotation releases the
+// finalizer and leaves the claim where it is.
+func TestSnapshotDeletionWithoutPruneLeavesClaim(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, members := h.readyCluster("east", 1)
+	name := objectName(t)
+	snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+	h.reconcileSnapshot(snapshot)
+	stored := h.storedSnapshot(snapshot)
+	if err := h.client.Delete(ctx, stored); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a released snapshot should not requeue, got %v", result.RequeueAfter)
+	}
+	err := h.client.Get(ctx, client.ObjectKeyFromObject(snapshot), &etcdv1alpha1.EtcdSnapshot{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("the snapshot should be gone once its finalizer is released, got %v", err)
+	}
+	claim := snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	if !claim.DeletionTimestamp.IsZero() {
+		t.Errorf("deleting without prune should leave the claim alone, got %+v", claim)
 	}
 }

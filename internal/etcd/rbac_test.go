@@ -73,6 +73,7 @@ func TestClusterRoleGrantsWhatTheOperatorNeeds(t *testing.T) {
 		{"", "pods", "get"},
 		{"", "pods", "delete"},
 		{"", "pods", "patch"},
+		{"", "persistentvolumeclaims", "get"},
 		{"", "persistentvolumeclaims", "create"},
 		{"", "persistentvolumeclaims", "patch"},
 		{"", "persistentvolumeclaims", "delete"},

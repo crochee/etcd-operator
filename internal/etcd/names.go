@@ -25,6 +25,10 @@ func Image(repository, version string) string { return repository + ":" + versio
 // <template>-<member>.
 func ClaimName(template, member string) string { return template + "-" + member }
 
+// SnapshotClaimName returns the name of the claim an EtcdSnapshot keeps its
+// data on: <snapshot>-data.
+func SnapshotClaimName(snapshot string) string { return snapshot + "-data" }
+
 // The suffixes of the names of the objects an EtcdCluster owns, each appended
 // to its name, and of the claim of a member.
 const (

@@ -41,6 +41,13 @@ const (
 	// snapshotJobUser is the non-root user of the operator image the snapshot
 	// Job runs.
 	snapshotJobUser = 65532
+	// snapshotDataVolume is the claim volume of a Job that writes to a PVC,
+	// mounted read-write at snapshotOutputDir; snapshotOutputFile is the
+	// snapshot inside it.
+	snapshotDataVolume = "snapshot-data"
+	snapshotOutputDir  = "/backup"
+	snapshotOutputFile = "snapshot.db"
+	snapshotOutputPath = snapshotOutputDir + "/" + snapshotOutputFile
 )
 
 // EtcdSnapshotReconciler reconciles an EtcdSnapshot: one Job per snapshot
@@ -75,8 +82,21 @@ func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return ctrl.Result{}, fmt.Errorf("reading EtcdSnapshot %s: %w", req.NamespacedName, err)
 	}
 	if !snap.DeletionTimestamp.IsZero() {
+		if !slices.Contains(snap.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
+			return ctrl.Result{}, nil
+		}
+		if snap.Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" {
+			gone, err := r.pruneSnapshotData(ctx, &snap)
+			if err != nil {
+				return ctrl.Result{}, fmt.Errorf("pruning the data of EtcdSnapshot %s: %w", snap.Name, err)
+			}
+			if !gone {
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
+		}
 		// Deleting an EtcdSnapshot by hand leaves the data where it is: only
-		// the finalizer of the snapshot goes, and S3 is never touched.
+		// the finalizer of the snapshot goes, and S3 or the claim is never
+		// touched.
 		if _, err := releaseFinalizer(ctx, r.Client, &snap, etcdv1alpha1.EtcdSnapshotFinalizer); err != nil {
 			return ctrl.Result{}, fmt.Errorf("removing the finalizer of EtcdSnapshot %s: %w", snap.Name, err)
 		}
@@ -138,8 +158,15 @@ func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.failSnapshot(ctx, &snap, etcdv1alpha1.ReasonSnapshotAgentImageMissing,
 			"the operator was started without the snapshot agent image")
 	}
-	if snap.Spec.Destination.S3 == nil {
-		return ctrl.Result{}, nil
+	if snap.Spec.Destination.PVC != nil {
+		claim, bound, err := r.convergeClaim(ctx, &snap)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if !bound {
+			return r.pendingSnapshot(ctx, &snap, "",
+				fmt.Sprintf("claim %s of EtcdSnapshot %s is not bound yet", claim.Name, snap.Name))
+		}
 	}
 	job, err := r.convergeJob(ctx, &snap, &cluster)
 	if err != nil {
@@ -283,6 +310,134 @@ func ownedJob(snap *etcdv1alpha1.EtcdSnapshot, job *batchv1.Job) (*batchv1.Job, 
 	return job, nil
 }
 
+// convergeClaim returns the claim that holds the snapshot, creating it when
+// it is not there yet, and reports whether it is Bound. An existing claim is
+// the snapshot's only when its controller owner and labels are the
+// snapshot's.
+func (r *EtcdSnapshotReconciler) convergeClaim(ctx context.Context,
+	snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeClaim, bool, error) {
+	desired, err := SnapshotClaim(snap, r.Scheme)
+	if err != nil {
+		return nil, false, err
+	}
+	stored := &corev1.PersistentVolumeClaim{}
+	err = r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored)
+	if apierrors.IsNotFound(err) {
+		createErr := r.Client.Create(ctx, desired)
+		switch {
+		case createErr == nil:
+			return desired, false, nil
+		case !apierrors.IsAlreadyExists(createErr):
+			return nil, false, fmt.Errorf("creating the claim of EtcdSnapshot %s: %w", snap.Name, createErr)
+		}
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
+			return nil, false, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
+		}
+	} else if err != nil {
+		return nil, false, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
+	}
+	if err := ownedClaim(snap, stored); err != nil {
+		return nil, false, err
+	}
+	return stored, stored.Status.Phase == corev1.ClaimBound, nil
+}
+
+// ownedClaim refuses a claim named after the snapshot that the snapshot does
+// not own.
+func ownedClaim(snap *etcdv1alpha1.EtcdSnapshot, claim *corev1.PersistentVolumeClaim) error {
+	controller := metav1.GetControllerOf(claim)
+	if controller == nil || controller.UID != snap.UID ||
+		claim.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
+		claim.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member {
+		return fmt.Errorf("claim %s/%s exists and is not owned by EtcdSnapshot %s", claim.Namespace, claim.Name, snap.Name)
+	}
+	return nil
+}
+
+// pruneSnapshotData deletes the data of a snapshot that is being deleted with
+// the prune annotation: its S3 object or its claim. It reports false while
+// cleanup is left, so the caller keeps the finalizer and comes back.
+func (r *EtcdSnapshotReconciler) pruneSnapshotData(ctx context.Context,
+	snap *etcdv1alpha1.EtcdSnapshot) (bool, error) {
+	switch {
+	case snap.Spec.Destination.PVC != nil:
+		return r.deleteSnapshotClaim(ctx, snap)
+	case snap.Spec.Destination.S3 != nil:
+		if err := r.deleteSnapshotObject(ctx, snap); err != nil {
+			return false, err
+		}
+		return true, nil
+	default:
+		return true, nil
+	}
+}
+
+// deleteSnapshotObject deletes the S3 object of snap.
+func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap *etcdv1alpha1.EtcdSnapshot) error {
+	s3 := snap.Spec.Destination.S3
+	region := s3.Region
+	if region == "" {
+		region = "us-east-1"
+	}
+	// The credentials and CA are read through the direct client: the cache
+	// of the manager does not watch Secrets.
+	credentials := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CredentialsSecret.Name}
+	if err := r.PKI.Get(ctx, key, credentials); err != nil {
+		return fmt.Errorf("reading the credentials Secret %s of EtcdSnapshot %s: %w", key, snap.Name, err)
+	}
+	accessKeyID := strings.TrimSpace(string(credentials.Data["accessKeyID"]))
+	secretAccessKey := strings.TrimSpace(string(credentials.Data["secretAccessKey"]))
+	if accessKeyID == "" || secretAccessKey == "" {
+		return fmt.Errorf("the credentials Secret %s of EtcdSnapshot %s holds no accessKeyID or secretAccessKey", key, snap.Name)
+	}
+	var caCert []byte
+	if s3.CACertSecret != nil {
+		caSecret := &corev1.Secret{}
+		caKey := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CACertSecret.Name}
+		if err := r.PKI.Get(ctx, caKey, caSecret); err != nil {
+			return fmt.Errorf("reading the S3 CA Secret %s of EtcdSnapshot %s: %w", caKey, snap.Name, err)
+		}
+		caCert = caSecret.Data["ca.crt"]
+	}
+	cfg := snapshotagent.S3Config{
+		Bucket:          s3.Bucket,
+		Key:             s3.Key,
+		Endpoint:        s3.Endpoint,
+		Region:          region,
+		AccessKeyID:     accessKeyID,
+		SecretAccessKey: secretAccessKey,
+		SessionToken:    strings.TrimSpace(string(credentials.Data["sessionToken"])),
+	}
+	if err := snapshotagent.Delete(ctx, cfg, caCert); err != nil {
+		return fmt.Errorf("deleting the S3 object %s/%s of EtcdSnapshot %s: %w", s3.Bucket, s3.Key, snap.Name, err)
+	}
+	return nil
+}
+
+// deleteSnapshotClaim deletes the claim that holds the snapshot, and reports
+// whether it is gone.
+func (r *EtcdSnapshotReconciler) deleteSnapshotClaim(ctx context.Context,
+	snap *etcdv1alpha1.EtcdSnapshot) (bool, error) {
+	claim := &corev1.PersistentVolumeClaim{}
+	err := r.Client.Get(ctx, client.ObjectKey{Namespace: snap.Namespace, Name: SnapshotClaimName(snap.Name)}, claim)
+	switch {
+	case apierrors.IsNotFound(err):
+		return true, nil
+	case err != nil:
+		return false, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
+	}
+	if err := ownedClaim(snap, claim); err != nil {
+		return false, err
+	}
+	if claim.DeletionTimestamp.IsZero() {
+		if err := r.Client.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("deleting the claim of EtcdSnapshot %s: %w", snap.Name, err)
+		}
+	}
+	return false, nil
+}
+
 // snapshotStatus maps the state of job to the status of the snapshot. When
 // the Job succeeded, the size and revision come from the termination message
 // of its Pod; until that Pod reports them the snapshot stays Running.
@@ -313,8 +468,12 @@ func (r *EtcdSnapshotReconciler) snapshotStatus(ctx context.Context, snap *etcdv
 		}
 		status.Phase = etcdv1alpha1.EtcdSnapshotPhaseSucceeded
 		status.Reason, status.Message = "", ""
-		if s3 := snap.Spec.Destination.S3; s3 != nil {
+		switch {
+		case snap.Spec.Destination.S3 != nil:
+			s3 := snap.Spec.Destination.S3
 			status.Location = "s3://" + s3.Bucket + "/" + s3.Key
+		case snap.Spec.Destination.PVC != nil:
+			status.Location = "pvc://" + SnapshotClaimName(snap.Name) + "/" + snapshotOutputFile
 		}
 		status.SizeBytes, status.Revision = result.SizeBytes, result.Revision
 		completed := metav1.NewTime(r.now())
@@ -406,53 +565,71 @@ func (r *EtcdSnapshotReconciler) jobPod(ctx context.Context, job *batchv1.Job) (
 
 // SnapshotJob returns the Job that takes snap: one non-root container
 // running the snapshot-save agent of image, mounting the admin Secret of the
-// cluster, its trust bundle and the S3 credentials of the destination. It
-// retries never: a failed snapshot is failed for good.
+// cluster, its trust bundle and the destination of the snapshot: the S3
+// credentials, or the claim that holds the file. It retries never: a failed
+// snapshot is failed for good.
 func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdCluster,
 	image string, scheme *runtime.Scheme) (*batchv1.Job, error) {
-	s3 := snap.Spec.Destination.S3
-	if s3 == nil {
-		return nil, fmt.Errorf("etcd snapshot %s has no S3 destination", snap.Name)
-	}
-	region := s3.Region
-	if region == "" {
-		region = "us-east-1"
-	}
 	args := []string{
 		"--endpoint=" + SnapshotEndpoint(cluster, snap.Spec.Member),
 		"--ca-cert=" + snapshotCACertDir + "/ca.crt",
 		"--client-cert=" + snapshotAdminDir + "/tls.crt",
 		"--client-key=" + snapshotAdminDir + "/tls.key",
-		"--bucket=" + s3.Bucket,
-		"--key=" + s3.Key,
-		"--region=" + region,
-		"--credentials-dir=" + snapshotCredentialsDir,
 	}
 	volumes := certificateVolumes(cluster)
-	volumes = append(volumes, corev1.Volume{
-		Name: snapshotCredentialsVolume,
-		VolumeSource: corev1.VolumeSource{
-			Secret: &corev1.SecretVolumeSource{SecretName: s3.CredentialsSecret.Name},
-		},
-	})
 	mounts := snapshotCertificateMounts()
-	mounts = append(mounts, corev1.VolumeMount{
-		Name: snapshotCredentialsVolume, MountPath: snapshotCredentialsDir, ReadOnly: true,
-	})
-	if s3.Endpoint != "" {
-		args = append(args, "--s3-endpoint="+s3.Endpoint)
-	}
-	if s3.CACertSecret != nil {
-		args = append(args, "--s3-ca-cert="+snapshotCADir+"/ca.crt")
+	switch {
+	case snap.Spec.Destination.S3 != nil:
+		s3 := snap.Spec.Destination.S3
+		region := s3.Region
+		if region == "" {
+			region = "us-east-1"
+		}
+		args = append(args,
+			"--bucket="+s3.Bucket,
+			"--key="+s3.Key,
+			"--region="+region,
+			"--credentials-dir="+snapshotCredentialsDir,
+		)
 		volumes = append(volumes, corev1.Volume{
-			Name: snapshotCAVolume,
+			Name: snapshotCredentialsVolume,
 			VolumeSource: corev1.VolumeSource{
-				Secret: &corev1.SecretVolumeSource{SecretName: s3.CACertSecret.Name},
+				Secret: &corev1.SecretVolumeSource{SecretName: s3.CredentialsSecret.Name},
 			},
 		})
 		mounts = append(mounts, corev1.VolumeMount{
-			Name: snapshotCAVolume, MountPath: snapshotCADir, ReadOnly: true,
+			Name: snapshotCredentialsVolume, MountPath: snapshotCredentialsDir, ReadOnly: true,
 		})
+		if s3.Endpoint != "" {
+			args = append(args, "--s3-endpoint="+s3.Endpoint)
+		}
+		if s3.CACertSecret != nil {
+			args = append(args, "--s3-ca-cert="+snapshotCADir+"/ca.crt")
+			volumes = append(volumes, corev1.Volume{
+				Name: snapshotCAVolume,
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{SecretName: s3.CACertSecret.Name},
+				},
+			})
+			mounts = append(mounts, corev1.VolumeMount{
+				Name: snapshotCAVolume, MountPath: snapshotCADir, ReadOnly: true,
+			})
+		}
+	case snap.Spec.Destination.PVC != nil:
+		args = append(args, "--output="+snapshotOutputPath)
+		volumes = append(volumes, corev1.Volume{
+			Name: snapshotDataVolume,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+					ClaimName: SnapshotClaimName(snap.Name),
+				},
+			},
+		})
+		mounts = append(mounts, corev1.VolumeMount{
+			Name: snapshotDataVolume, MountPath: snapshotOutputDir,
+		})
+	default:
+		return nil, fmt.Errorf("etcd snapshot %s has no destination", snap.Name)
 	}
 	labels := snapshotLabels(cluster.Name, snap.Spec.Member)
 	job := &batchv1.Job{
@@ -503,6 +680,36 @@ func snapshotLabels(cluster, member string) map[string]string {
 		etcdv1alpha1.EtcdClusterLabel: cluster,
 		etcdv1alpha1.EtcdMemberLabel:  member,
 	}
+}
+
+// SnapshotClaim returns the claim that holds the snapshot: <snapshot>-data,
+// of the size and storage class of the PVC destination, owned by the
+// EtcdSnapshot.
+func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot, scheme *runtime.Scheme) (*corev1.PersistentVolumeClaim, error) {
+	destination := snap.Spec.Destination.PVC
+	if destination == nil {
+		return nil, fmt.Errorf("etcd snapshot %s has no PVC destination", snap.Name)
+	}
+	claim := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      SnapshotClaimName(snap.Name),
+			Namespace: snap.Namespace,
+			Labels:    snapshotLabels(snap.Spec.Cluster, snap.Spec.Member),
+		},
+		Spec: corev1.PersistentVolumeClaimSpec{
+			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceStorage: destination.Size.DeepCopy()},
+			},
+		},
+	}
+	if destination.StorageClassName != nil {
+		claim.Spec.StorageClassName = ptr.To(*destination.StorageClassName)
+	}
+	if err := own(snap, claim, scheme); err != nil {
+		return nil, fmt.Errorf("the snapshot claim %s: %w", claim.Name, err)
+	}
+	return claim, nil
 }
 
 // snapshotCertificateMounts is where the snapshot agent finds the admin
