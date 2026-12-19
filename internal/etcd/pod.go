@@ -90,7 +90,8 @@ func EffectiveTemplate(cluster *etcdv1alpha1.EtcdCluster) (*corev1.PodTemplateSp
 
 // overlayTemplate puts on the template what the etcd protocol requires: the
 // labels of the cluster, the image and the command line of the etcd
-// container, the certificate volumes and mounts, and no service account
+// container with the arguments the user wrote in it merged over the
+// operator's, the certificate volumes and mounts, and no service account
 // token. The rest of the template (resources, probes, affinity, other
 // volumes and containers) is the user's.
 func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
@@ -112,7 +113,7 @@ func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemp
 	out.Spec.AutomountServiceAccountToken = ptr.To(false)
 	etcd.Image = Image(cluster.Spec.Repository, cluster.Spec.Version)
 	etcd.Command = []string{"/usr/local/bin/etcd"}
-	etcd.Args = etcdArgs()
+	etcd.Args = mergeArgs(etcdArgs(), etcd.Args)
 	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, certificateMounts())
 	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, certificateVolumes(cluster))
 	return out, nil
@@ -281,6 +282,70 @@ func etcdArgs() []string {
 		"--quota-backend-bytes", "2147483648",
 		"--listen-metrics-urls", "http://0.0.0.0:2381",
 	}
+}
+
+// argGroup is one flag of a command line and the value token that follows
+// it, when it has one: `--flag value` and `--flag=value` are one group each,
+// and a boolean flag written without a value is a group on its own. A token
+// starting no flag, one not starting with --, is a group with an empty name.
+type argGroup struct {
+	name   string
+	tokens []string
+}
+
+// groupArgs cuts a command line into its flag groups: a token starting with
+// -- starts a group, a following token that starts no flag is its value.
+func groupArgs(args []string) []argGroup {
+	groups := make([]argGroup, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		token := args[i]
+		if !strings.HasPrefix(token, "--") {
+			groups = append(groups, argGroup{tokens: []string{token}})
+			continue
+		}
+		name, _, hasValue := strings.Cut(token, "=")
+		group := argGroup{name: name, tokens: []string{token}}
+		if !hasValue && i+1 < len(args) && !strings.HasPrefix(args[i+1], "--") {
+			group.tokens = append(group.tokens, args[i+1])
+			i++
+		}
+		groups = append(groups, group)
+	}
+	return groups
+}
+
+// mergeArgs lays the user's etcd arguments over the operator's: the
+// operator's flags keep their order and place, a user flag of the same name
+// takes the operator's place with the user's value (the last of a repeated
+// name wins, as etcd parses them), and the user's other flags are appended
+// in the user's order. Merging is idempotent: merging an already merged list
+// leaves it as it is.
+func mergeArgs(operator, user []string) []string {
+	userGroups := groupArgs(user)
+	byName := make(map[string]argGroup, len(userGroups))
+	for _, group := range userGroups {
+		if group.name != "" {
+			byName[group.name] = group
+		}
+	}
+	ownGroups := groupArgs(operator)
+	operatorNames := make(map[string]bool, len(ownGroups))
+	merged := make([]string, 0, len(operator)+len(user))
+	for _, own := range ownGroups {
+		if own.name != "" {
+			operatorNames[own.name] = true
+		}
+		if replacement, ok := byName[own.name]; ok {
+			own = replacement
+		}
+		merged = append(merged, own.tokens...)
+	}
+	for _, group := range userGroups {
+		if !operatorNames[group.name] {
+			merged = append(merged, group.tokens...)
+		}
+	}
+	return merged
 }
 
 // leastPrivilegeSecurityContext is what every container of a member Pod
