@@ -366,6 +366,44 @@ func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
 	}
 }
 
+// When the membership cannot be listed (quorum lost), the known members are
+// still probed: a Status RPC needs no quorum, so the status says which of
+// them answer and QuorumAtRisk reflects it.
+func TestMembersErrorStillProbesKnownMembers(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	leader := ""
+	for _, member := range cluster.Status.Members {
+		if member.Leader {
+			leader = member.Name
+		}
+	}
+	if leader == "" {
+		t.Fatalf("no leader member in %+v", cluster.Status.Members)
+	}
+	down := map[string]bool{}
+	for _, member := range cluster.Status.Members {
+		if member.Name != leader {
+			down[member.Name] = true
+			h.setMemberReady(cluster, member.Name, false)
+		}
+	}
+	h.protocol.mu.Lock()
+	h.protocol.failures["Members"] = errUnreachable
+	h.protocol.mu.Unlock()
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	for _, member := range cluster.Status.Members {
+		want := !down[member.Name]
+		if member.Ready != want {
+			t.Errorf("member %s Ready = %v, want %v", member.Name, member.Ready, want)
+		}
+	}
+	if condition := h.conditionOf(cluster, etcdv1alpha1.ConditionQuorumAtRisk); condition == nil || condition.Status != metav1.ConditionTrue {
+		t.Errorf("QuorumAtRisk should be True with one of three members answering, got %+v", condition)
+	}
+}
+
 // A listed member whose claim is being deleted is data loss: the repair must
 // replace the member even though the Pod still mounts the claim (and the
 // PVC protection finalizer keeps it alive until that Pod is deleted).

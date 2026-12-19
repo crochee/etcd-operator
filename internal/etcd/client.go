@@ -76,7 +76,6 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 	}
 	clusterID := response.Header.GetClusterId()
 	members := make([]Member, len(response.Members))
-	var wg sync.WaitGroup
 	for i, listed := range response.Members {
 		members[i] = Member{
 			ID:        listed.ID,
@@ -85,14 +84,27 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 			ClientURL: firstURL(listed.ClientURLs),
 			Learner:   listed.IsLearner,
 		}
+	}
+	return c.probeStatuses(ctx, members), clusterID, nil
+}
+
+// MemberStatuses probes each member's Status: see Membership.
+func (c *etcdClient) MemberStatuses(ctx context.Context, members []Member) []Member {
+	return c.probeStatuses(ctx, slices.Clone(members))
+}
+
+// probeStatuses runs the Status RPC of every member with a client URL beside
+// the others, each with its own bounded context: a member that does not
+// answer (restarting, unreachable) marks itself not ready and cannot starve
+// the status of the members after it. A member that does not answer is
+// simply not ready: the status is an observation, not a failure of the list.
+func (c *etcdClient) probeStatuses(ctx context.Context, members []Member) []Member {
+	var wg sync.WaitGroup
+	for i := range members {
+		members[i].Ready, members[i].Leader = false, false
 		if members[i].ClientURL == "" {
 			continue
 		}
-		// Each member's Status gets its own bounded context and runs beside
-		// the others: a member that does not answer (restarting, unreachable)
-		// marks itself not ready and cannot starve the status of the members
-		// after it. A member that does not answer is simply not ready: the
-		// status is an observation, not a failure of the listing.
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
@@ -113,7 +125,7 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 		}(i)
 	}
 	wg.Wait()
-	return members, clusterID, nil
+	return members
 }
 
 // AddLearner adds a member as a learner at the peer URL.

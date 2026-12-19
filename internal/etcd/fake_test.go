@@ -81,6 +81,26 @@ func (f *fakeProtocol) Members(ctx context.Context) ([]Member, uint64, error) {
 	return slices.Clone(f.members), f.clusterID, nil
 }
 
+// MemberStatuses returns the fake's members for the names asked, with the
+// readiness the test set: the fake does not model an unreachable member on
+// its own.
+func (f *fakeProtocol) MemberStatuses(ctx context.Context, members []Member) []Member {
+	if err := ctx.Err(); err != nil {
+		return members
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := slices.Clone(members)
+	for i := range out {
+		for _, member := range f.members {
+			if member.Name == out[i].Name && member.Name != "" {
+				out[i].Ready, out[i].Leader = member.Ready, member.Leader
+			}
+		}
+	}
+	return out
+}
+
 // AddLearner adds the member to what the fake lists, as a learner that does
 // not answer yet and has no name: that is what etcd lists before it starts.
 func (f *fakeProtocol) AddLearner(ctx context.Context, peerURL string) (uint64, error) {

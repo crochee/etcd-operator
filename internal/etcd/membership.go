@@ -88,6 +88,12 @@ type Membership interface {
 	// what its Status RPC reports when its client URL is listed: a member
 	// that does not answer is not Ready.
 	Members(ctx context.Context) (members []Member, clusterID uint64, err error)
+	// MemberStatuses probes the Status RPC of the given members, each with
+	// its own bounded timeout, and returns them with Ready and Leader set;
+	// a member that does not answer is not Ready. It needs no quorum and no
+	// MemberList, so a cluster whose membership cannot be listed (quorum
+	// lost) still reports which of its known members answer.
+	MemberStatuses(ctx context.Context, members []Member) []Member
 	// AddLearner adds a member as a learner at the peer URL and returns the
 	// ID etcd gave it. The caller looks the peer URL up in Members first to
 	// avoid adding the same member twice.

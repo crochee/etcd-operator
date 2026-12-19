@@ -299,11 +299,20 @@ func (p *pass) refresh(ctx context.Context) {
 	defer cancel()
 	listed, clusterID, err := protocol.Members(protocolCtx)
 	if err != nil {
-		// No list to report: the members keep what the last pass observed —
-		// wiping them would read as every member going down at once while the
-		// cluster is only briefly unreachable. The pass still reports
+		// No list to report: the members keep the names and IDs the last
+		// pass observed, and each known member is probed on its own because
+		// a Status RPC needs no quorum — a cluster that lost its quorum
+		// still says which of its members answer. The pass reports
 		// Unavailable and changes nothing of the cluster.
 		p.liveErr = err
+		known := make([]Member, len(p.status.Members))
+		for i, member := range p.status.Members {
+			id, _ := strconv.ParseUint(member.MemberID, 10, 64) // a malformed ID only reads as not listed
+			known[i] = Member{ID: id, Name: member.Name, ClientURL: ClientURL(p.cluster, member.Name)}
+		}
+		for i, probed := range protocol.MemberStatuses(protocolCtx, known) {
+			p.status.Members[i].Ready, p.status.Members[i].Leader = probed.Ready, probed.Leader
+		}
 		return
 	}
 	p.live = true
