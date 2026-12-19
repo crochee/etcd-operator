@@ -3,6 +3,7 @@ package etcd
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -11,6 +12,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -401,6 +403,220 @@ func TestDeletingClusterCreatesAndPrunesNoSnapshots(t *testing.T) {
 				snapshot.Name, snapshot.DeletionTimestamp, snapshot.Annotations)
 		}
 	}
+}
+
+// A scheduled backup of a cluster too long for the 63-character name limit
+// falls back to a short deterministic name: sched-<8 hex of a hash>-<tick>.
+// The snapshot then has a valid Job under that name.
+func TestBackupScheduleLongClusterName(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster(strings.Repeat("b", 40), 1)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 2))
+
+	h.now = time.Now().UTC()
+	tick := h.now.Unix()
+	h.reconcile(cluster)
+	snapshots := snapshotsOf(t, h, cluster)
+	if len(snapshots) != 1 {
+		t.Fatalf("a due backup should create one scheduled snapshot, got %v", snapshotNames(snapshots))
+	}
+	snapshot := snapshots[0]
+	if len(snapshot.Name) > 63 {
+		t.Errorf("a scheduled snapshot name should be at most 63 characters, got %q (%d)", snapshot.Name, len(snapshot.Name))
+	}
+	pattern := regexp.MustCompile(fmt.Sprintf(`^sched-[0-9a-f]{8}-%d$`, tick))
+	if !pattern.MatchString(snapshot.Name) {
+		t.Errorf("a long scheduled snapshot name should be sched-<8 hex>-<tick>, got %q", snapshot.Name)
+	}
+
+	// The same tick is idempotent.
+	h.counter.writes = 0
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	if again := snapshotsOf(t, h, cluster); !slices.Equal(snapshotNames(again), snapshotNames(snapshots)) {
+		t.Errorf("a repeated pass should not recreate the snapshot: before %v, after %v",
+			snapshotNames(snapshots), snapshotNames(again))
+	}
+	if h.counter.writes != 0 {
+		t.Errorf("a repeated pass in the same tick should write nothing, got %d writes", h.counter.writes)
+	}
+
+	result := h.reconcileSnapshot(&snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a snapshot whose Job is running should requeue")
+	}
+	stored := h.storedSnapshot(&snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseRunning || stored.Status.JobName != snapshot.Name {
+		t.Errorf("the long-named scheduled snapshot should run its Job, got %+v", stored.Status)
+	}
+	job := jobOf(t, h, cluster.Namespace, snapshot.Name)
+	owner := metav1.GetControllerOf(job)
+	if owner == nil || owner.Kind != "EtcdSnapshot" || owner.Name != snapshot.Name {
+		t.Errorf("the Job should be owned by the scheduled snapshot, got %+v", owner)
+	}
+}
+
+// A failure creating one member's snapshot does not lose the tick for that
+// member: every due member is attempted, the others keep their snapshot, and
+// the next pass creates only the missing one.
+func TestBackupScheduleRetriesFailedMember(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, _ := h.readyCluster("east", 1)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 2))
+	h.now = time.Now().UTC()
+	tick := h.now.Unix()
+
+	failing := &failSnapshotCreateClient{Client: h.reconciler.Client, member: "east-0", fail: true}
+	h.reconciler.Client = failing
+	if _, err := h.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err == nil {
+		t.Fatal("a failed snapshot creation should return an error")
+	}
+	snapshots := snapshotsOf(t, h, cluster)
+	wantEast3 := fmt.Sprintf("%s-east-3-%d", cluster.Name, tick)
+	if len(snapshots) != 1 || snapshots[0].Name != wantEast3 || snapshots[0].Spec.Member != "east-3" {
+		t.Fatalf("the other due member should still get its snapshot, want %q got %v",
+			wantEast3, snapshotNames(snapshots))
+	}
+
+	failing.fail = false
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	snapshots = snapshotsOf(t, h, cluster)
+	wantEast0 := fmt.Sprintf("%s-east-0-%d", cluster.Name, tick)
+	wantNames := []string{wantEast0, wantEast3}
+	slices.Sort(wantNames)
+	if !slices.Equal(snapshotNames(snapshots), wantNames) {
+		t.Errorf("the next pass should create only the failed member's snapshot, want %v got %v",
+			wantNames, snapshotNames(snapshots))
+	}
+}
+
+// Due is per member: an old scheduled snapshot of one member is due while
+// another member's newer snapshot is not, and the pass comes back at the
+// earliest member's next due time.
+func TestBackupScheduleIsDuePerMember(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(context.Background(), manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 2))
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	east0Old := cluster.Name + "-east-0-old"
+	east3Old := cluster.Name + "-east-3-old"
+	createBackupSnapshot(t, h, cluster, east0Old, "east-0", true, false)
+	createBackupSnapshot(t, h, cluster, east3Old, "east-3", true, false)
+	h.reconciler.Client = &snapshotTimesClient{Client: h.reconciler.Client, times: map[string]time.Time{
+		east0Old: base,
+		east3Old: base.Add(30 * time.Minute),
+	}}
+
+	// At base+1h the east-0 snapshot is due; the east-3 one is not until
+	// base+1h30m.
+	h.now = base.Add(time.Hour + time.Second)
+	tick := h.now.Unix()
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	snapshots := snapshotsOf(t, h, cluster)
+	wantEast0New := fmt.Sprintf("%s-east-0-%d", cluster.Name, tick)
+	wantEast3New := fmt.Sprintf("%s-east-3-%d", cluster.Name, tick)
+	names := snapshotNames(snapshots)
+	if !slices.Contains(names, wantEast0New) {
+		t.Errorf("the due member east-0 should get a new snapshot %q, got %v", wantEast0New, names)
+	}
+	if slices.Contains(names, wantEast3New) {
+		t.Errorf("the member east-3 is not due yet and should get no snapshot, got %v", names)
+	}
+}
+
+// The pass comes back at the earliest member's next due time, not the one of
+// the newest snapshot of the cluster.
+func TestBackupScheduleRequeuesAtEarliestMemberDue(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(context.Background(), manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 2))
+	base := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	east0Old := cluster.Name + "-east-0-old"
+	east3Old := cluster.Name + "-east-3-old"
+	createBackupSnapshot(t, h, cluster, east0Old, "east-0", true, false)
+	createBackupSnapshot(t, h, cluster, east3Old, "east-3", true, false)
+	h.reconciler.Client = &snapshotTimesClient{Client: h.reconciler.Client, times: map[string]time.Time{
+		east0Old: base,
+		east3Old: base.Add(20 * time.Minute),
+	}}
+
+	// Ten seconds before east-0's next due time the pass asks for ten seconds,
+	// not the later due time of east-3.
+	h.now = base.Add(time.Hour - 10*time.Second)
+	result := h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	if got := len(snapshotsOf(t, h, cluster)); got != 2 {
+		t.Errorf("no snapshot should be due yet, got %d", got)
+	}
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("the pass should requeue at the earliest member's next due time, want %v got %v",
+			10*time.Second, result.RequeueAfter)
+	}
+}
+
+// failSnapshotCreateClient makes Create of an EtcdSnapshot of one member fail
+// while fail is true.
+type failSnapshotCreateClient struct {
+	client.Client
+	member string
+	fail   bool
+}
+
+func (c *failSnapshotCreateClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if c.fail {
+		if snapshot, ok := obj.(*etcdv1alpha1.EtcdSnapshot); ok && snapshot.Spec.Member == c.member {
+			return fmt.Errorf("injected failure creating EtcdSnapshot %s", snapshot.Name)
+		}
+	}
+	return c.Client.Create(ctx, obj, opts...)
+}
+
+// snapshotTimesClient overrides the creation timestamp of the named
+// EtcdSnapshots when they are listed, so a test can place two members'
+// snapshots apart in time.
+type snapshotTimesClient struct {
+	client.Client
+	times map[string]time.Time
+}
+
+func (c *snapshotTimesClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Client.List(ctx, list, opts...); err != nil {
+		return err
+	}
+	if snapshots, ok := list.(*etcdv1alpha1.EtcdSnapshotList); ok {
+		for i := range snapshots.Items {
+			if ts, ok := c.times[snapshots.Items[i].Name]; ok {
+				snapshots.Items[i].CreationTimestamp = metav1.NewTime(ts)
+			}
+		}
+	}
+	return nil
 }
 
 func snapshotNames(snapshots []etcdv1alpha1.EtcdSnapshot) []string {

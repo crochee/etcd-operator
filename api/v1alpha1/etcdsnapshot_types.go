@@ -63,11 +63,23 @@ const (
 	// ReasonSnapshotAgentImageMissing: the operator was started without the
 	// image the Job that takes the snapshot runs.
 	ReasonSnapshotAgentImageMissing = "AgentImageMissing"
+	// ReasonSnapshotForeignObject: a Job or claim named after the snapshot
+	// already exists and belongs to something else, so the snapshot cannot
+	// take its name without fighting another owner.
+	ReasonSnapshotForeignObject = "ForeignObject"
+	// ReasonSnapshotJobFailed: the Job that takes the snapshot failed; the
+	// message carries the Job's failure condition.
+	ReasonSnapshotJobFailed = "JobFailed"
+	// ReasonSnapshotInvalidResult: the Job that takes the snapshot succeeded
+	// but the termination message of its Pod is not a snapshot result.
+	ReasonSnapshotInvalidResult = "InvalidResult"
 )
 
 // EtcdSnapshotPVC is the claim a snapshot kept in the cluster is written to:
-// the operator creates one claim per snapshot, named <snapshot>-data, owned by
-// the EtcdSnapshot.
+// the operator creates one claim per snapshot, named <snapshot>-data, labelled
+// with the cluster, the member and the snapshot, and deliberately without an
+// owner reference so the snapshot data outlives the deletion of the
+// EtcdSnapshot.
 type EtcdSnapshotPVC struct {
 	// Size is how much room the claim has. A snapshot is taken from a member
 	// of a running cluster, so it is as large as the data directory of that

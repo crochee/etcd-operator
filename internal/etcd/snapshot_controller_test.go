@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/pem"
 	"fmt"
 	"net/http"
@@ -329,8 +330,9 @@ func TestSnapshotJobFailureIsTerminal(t *testing.T) {
 	}
 	stored := h.storedSnapshot(snapshot)
 	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseFailed ||
+		stored.Status.Reason != etcdv1alpha1.ReasonSnapshotJobFailed ||
 		stored.Status.CompletedAt == nil || stored.Status.StartedAt == nil || stored.Status.JobName != snapshot.Name {
-		t.Errorf("a failed Job should leave the snapshot Failed with its times, got %+v", stored.Status)
+		t.Errorf("a failed Job should leave the snapshot Failed with JobFailed and its times, got %+v", stored.Status)
 	}
 
 	h.counter.writes = 0
@@ -340,6 +342,208 @@ func TestSnapshotJobFailureIsTerminal(t *testing.T) {
 	}
 	if jobs := jobsIn(t, h, cluster.Namespace); len(jobs) != 1 {
 		t.Errorf("a failed snapshot should not retry its Job, got %d Jobs", len(jobs))
+	}
+}
+
+// A Job that succeeded with a termination message that is not a snapshot
+// result leaves the snapshot Failed for good with InvalidResult.
+func TestSnapshotInvalidResultIsTerminal(t *testing.T) {
+	h := newHarness(t)
+	server, _ := snapshotS3(t)
+	cluster, members := h.readyCluster("east", 1)
+	snapshot := createS3Snapshot(t, h, objectName(t), cluster, members[0].Name, server.URL,
+		"backups", "etcd/east-0.db")
+	h.reconcileSnapshot(snapshot)
+	job := jobOf(t, h, cluster.Namespace, snapshot.Name)
+	finishSnapshotJob(t, h, job, "not a snapshot result", false)
+
+	h.counter.writes = 0
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a terminal failure should not requeue, got %v", result.RequeueAfter)
+	}
+	stored := h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseFailed ||
+		stored.Status.Reason != etcdv1alpha1.ReasonSnapshotInvalidResult ||
+		stored.Status.CompletedAt == nil || stored.Status.JobName != snapshot.Name {
+		t.Errorf("an invalid termination message should fail the snapshot with InvalidResult, got %+v", stored.Status)
+	}
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("a terminal Failed snapshot should write nothing, made %d writes", h.counter.writes)
+	}
+}
+
+// A pre-existing Job or claim named after a snapshot that belongs to
+// something else fails the snapshot for good with ForeignObject: the
+// controller neither adopts it nor retries.
+func TestSnapshotForeignObjectFails(t *testing.T) {
+	t.Run("job", func(t *testing.T) {
+		h := newHarness(t)
+		server, _ := snapshotS3(t)
+		cluster, members := h.readyCluster("east", 1)
+		snapshot := createS3Snapshot(t, h, objectName(t), cluster, members[0].Name, server.URL,
+			"backups", "etcd/east-0.db")
+		foreign := &batchv1.Job{
+			ObjectMeta: metav1.ObjectMeta{Name: snapshot.Name, Namespace: cluster.Namespace},
+			Spec: batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+				RestartPolicy: corev1.RestartPolicyNever,
+				Containers:    []corev1.Container{{Name: "foreign", Image: "example.com/foreign:test"}},
+			}}},
+		}
+		if err := h.client.Create(context.Background(), foreign); err != nil {
+			t.Fatalf("creating the foreign Job: %v", err)
+		}
+
+		result := h.reconcileSnapshot(snapshot)
+		if result.RequeueAfter != 0 {
+			t.Errorf("a terminal failure should not requeue, got %v", result.RequeueAfter)
+		}
+		stored := h.storedSnapshot(snapshot)
+		if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseFailed ||
+			stored.Status.Reason != etcdv1alpha1.ReasonSnapshotForeignObject || stored.Status.CompletedAt == nil {
+			t.Errorf("a foreign Job should fail the snapshot with ForeignObject, got %+v", stored.Status)
+		}
+		storedForeign := jobOf(t, h, cluster.Namespace, snapshot.Name)
+		if owner := metav1.GetControllerOf(storedForeign); owner != nil {
+			t.Errorf("the foreign Job should keep no controller owner, got %+v", owner)
+		}
+		h.counter.writes = 0
+		h.reconcileSnapshot(snapshot)
+		if h.counter.writes != 0 {
+			t.Errorf("a terminal Failed snapshot should write nothing, made %d writes", h.counter.writes)
+		}
+	})
+
+	t.Run("claim", func(t *testing.T) {
+		h := newHarness(t)
+		cluster, members := h.readyCluster("east", 1)
+		name := objectName(t)
+		foreign := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-data", Namespace: cluster.Namespace},
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				},
+			},
+		}
+		if err := h.client.Create(context.Background(), foreign); err != nil {
+			t.Fatalf("creating the foreign claim: %v", err)
+		}
+		snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+
+		result := h.reconcileSnapshot(snapshot)
+		if result.RequeueAfter != 0 {
+			t.Errorf("a terminal failure should not requeue, got %v", result.RequeueAfter)
+		}
+		stored := h.storedSnapshot(snapshot)
+		if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseFailed ||
+			stored.Status.Reason != etcdv1alpha1.ReasonSnapshotForeignObject || stored.Status.CompletedAt == nil {
+			t.Errorf("a foreign claim should fail the snapshot with ForeignObject, got %+v", stored.Status)
+		}
+		if jobs := jobsIn(t, h, cluster.Namespace); len(jobs) != 0 {
+			t.Errorf("a snapshot whose claim is foreign should create no Job, got %d", len(jobs))
+		}
+		h.counter.writes = 0
+		h.reconcileSnapshot(snapshot)
+		if h.counter.writes != 0 {
+			t.Errorf("a terminal Failed snapshot should write nothing, made %d writes", h.counter.writes)
+		}
+	})
+
+	t.Run("claim owned by another controller", func(t *testing.T) {
+		h := newHarness(t)
+		cluster, members := h.readyCluster("east", 1)
+		name := objectName(t)
+		snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+		claim, err := SnapshotClaim(snapshot)
+		if err != nil {
+			t.Fatalf("rendering the claim of the snapshot: %v", err)
+		}
+		foreign := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      claim.Name,
+				Namespace: cluster.Namespace,
+				Labels:    claim.Labels,
+			},
+			Spec: claim.Spec,
+		}
+		if err := own(cluster, foreign, etcdScheme); err != nil {
+			t.Fatalf("owning the foreign claim by the cluster: %v", err)
+		}
+		if err := h.client.Create(context.Background(), foreign); err != nil {
+			t.Fatalf("creating the controlled foreign claim: %v", err)
+		}
+
+		result := h.reconcileSnapshot(snapshot)
+		if result.RequeueAfter != 0 {
+			t.Errorf("a terminal failure should not requeue, got %v", result.RequeueAfter)
+		}
+		stored := h.storedSnapshot(snapshot)
+		if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseFailed ||
+			stored.Status.Reason != etcdv1alpha1.ReasonSnapshotForeignObject {
+			t.Errorf("a claim controlled by another owner should fail with ForeignObject, got %+v", stored.Status)
+		}
+	})
+}
+
+// A manual snapshot whose name is longer than the Job name limit still gets a
+// Job, deterministically named after a prefix of the snapshot and a hash of
+// its name, and status.jobName records the Job's name.
+func TestSnapshotLongNameCreatesJob(t *testing.T) {
+	h := newHarness(t)
+	server, _ := snapshotS3(t)
+	cluster, members := h.readyCluster("east", 1)
+	name := strings.Repeat("m", 70)
+	snapshot := createS3Snapshot(t, h, name, cluster, members[0].Name, server.URL,
+		"backups", "etcd/east-0.db")
+
+	sum := sha256.Sum256([]byte(name))
+	wantJobName := strings.TrimRight(name[:54], "-") + "-" + fmt.Sprintf("%x", sum)[:8]
+	if len(wantJobName) > 63 {
+		t.Fatalf("the test's derived Job name %q exceeds 63 characters", wantJobName)
+	}
+
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a snapshot whose Job is running should requeue")
+	}
+	stored := h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseRunning || stored.Status.JobName != wantJobName ||
+		stored.Status.StartedAt == nil {
+		t.Errorf("a long-named snapshot should run Job %q, got %+v", wantJobName, stored.Status)
+	}
+	job := jobOf(t, h, cluster.Namespace, wantJobName)
+	owner := metav1.GetControllerOf(job)
+	if owner == nil || owner.Kind != "EtcdSnapshot" || owner.Name != name || owner.UID != stored.UID {
+		t.Errorf("the Job should be owned by the long-named EtcdSnapshot, got %+v", owner)
+	}
+	if job.Labels[etcdv1alpha1.EtcdMemberLabel] != snapshot.Spec.Member ||
+		job.Labels[snapshotNameLabel] == "" || len(job.Labels[snapshotNameLabel]) > 63 {
+		t.Errorf("the Job should carry a valid member and snapshot label, got %v", job.Labels)
+	}
+	if err := h.client.Get(context.Background(),
+		client.ObjectKey{Namespace: cluster.Namespace, Name: name}, &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Errorf("no Job should be created under the overlong snapshot name, got %v", err)
+	}
+
+	h.counter.writes = 0
+	h.reconcileSnapshot(snapshot)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled Running pass should write nothing, made %d writes", h.counter.writes)
+	}
+
+	finishSnapshotJob(t, h, job, `{"sizeBytes": 321, "revision": 7}`, false)
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a Succeeded snapshot should not requeue, got %v", result.RequeueAfter)
+	}
+	stored = h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseSucceeded || stored.Status.JobName != wantJobName ||
+		stored.Status.SizeBytes != 321 || stored.Status.Revision != 7 {
+		t.Errorf("the long-named snapshot should succeed with the derived Job name, got %+v", stored.Status)
 	}
 }
 

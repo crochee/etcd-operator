@@ -11,6 +11,7 @@ package etcd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -58,15 +59,21 @@ type EtcdSnapshotReconciler struct {
 	Options
 }
 
-// SetupWithManager registers the snapshot reconciler: each EtcdSnapshot, and
-// the Job and the claim it owns.
+// SetupWithManager registers the snapshot reconciler: each EtcdSnapshot and
+// the Job it owns. The claim of a snapshot has no owner reference on purpose
+// so its data outlives the snapshot, so it is not watched; pruning comes
+// back on its own requeue while the claim is still there.
 func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdSnapshot{}).
 		Owns(&batchv1.Job{}).
-		Owns(&corev1.PersistentVolumeClaim{}).
 		Complete(r)
 }
+
+// errSnapshotForeignObject marks a Job or claim named after an EtcdSnapshot
+// that belongs to something else: the snapshot cannot proceed and fails for
+// good instead of retrying the conflict.
+var errSnapshotForeignObject = errors.New("foreign object")
 
 // Reconcile converges the EtcdSnapshot named in req. It re-reads the object,
 // checks that its member is there and Ready and that no earlier snapshot of
@@ -160,11 +167,17 @@ func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if snap.Spec.Destination.PVC != nil {
 		if _, err := r.ensureClaim(ctx, &snap); err != nil {
+			if errors.Is(err, errSnapshotForeignObject) {
+				return r.failSnapshot(ctx, &snap, etcdv1alpha1.ReasonSnapshotForeignObject, err.Error())
+			}
 			return ctrl.Result{}, err
 		}
 	}
 	job, err := r.convergeJob(ctx, &snap, &cluster)
 	if err != nil {
+		if errors.Is(err, errSnapshotForeignObject) {
+			return r.failSnapshot(ctx, &snap, etcdv1alpha1.ReasonSnapshotForeignObject, err.Error())
+		}
 		return ctrl.Result{}, err
 	}
 	status, requeue, err := r.snapshotStatus(ctx, &snap, job)
@@ -299,16 +312,17 @@ func (r *EtcdSnapshotReconciler) convergeJob(ctx context.Context, snap *etcdv1al
 func snapshotJobLabels(snap *etcdv1alpha1.EtcdSnapshot) map[string]string {
 	return map[string]string{
 		etcdv1alpha1.EtcdMemberLabel: snap.Spec.Member,
-		snapshotNameLabel:            snap.Name,
+		snapshotNameLabel:            snapshotLabelValue(snap.Name),
 	}
 }
 
 func ownedJob(snap *etcdv1alpha1.EtcdSnapshot, job *batchv1.Job) (*batchv1.Job, error) {
 	controller := metav1.GetControllerOf(job)
 	if controller == nil || controller.UID != snap.UID ||
-		job.Labels[snapshotNameLabel] != snap.Name ||
+		job.Labels[snapshotNameLabel] != snapshotLabelValue(snap.Name) ||
 		job.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member {
-		return nil, fmt.Errorf("job %s/%s exists and is not owned by EtcdSnapshot %s", job.Namespace, job.Name, snap.Name)
+		return nil, fmt.Errorf("%w: job %s/%s exists and is not owned by EtcdSnapshot %s",
+			errSnapshotForeignObject, job.Namespace, job.Name, snap.Name)
 	}
 	return job, nil
 }
@@ -350,13 +364,14 @@ func (r *EtcdSnapshotReconciler) ensureClaim(ctx context.Context,
 // the snapshot's labels, or that another controller owns.
 func ownedClaim(snap *etcdv1alpha1.EtcdSnapshot, claim *corev1.PersistentVolumeClaim) error {
 	if controller := metav1.GetControllerOf(claim); controller != nil && controller.UID != snap.UID {
-		return fmt.Errorf("claim %s/%s exists and is controlled by %s %s, not by this EtcdSnapshot",
-			claim.Namespace, claim.Name, controller.Kind, controller.Name)
+		return fmt.Errorf("%w: claim %s/%s exists and is controlled by %s %s, not by this EtcdSnapshot",
+			errSnapshotForeignObject, claim.Namespace, claim.Name, controller.Kind, controller.Name)
 	}
 	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
 		claim.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member ||
-		claim.Labels[snapshotNameLabel] != snap.Name {
-		return fmt.Errorf("claim %s/%s exists and is not owned by EtcdSnapshot %s", claim.Namespace, claim.Name, snap.Name)
+		claim.Labels[snapshotNameLabel] != snapshotLabelValue(snap.Name) {
+		return fmt.Errorf("%w: claim %s/%s exists and is not owned by EtcdSnapshot %s",
+			errSnapshotForeignObject, claim.Namespace, claim.Name, snap.Name)
 	}
 	return nil
 }
@@ -467,7 +482,7 @@ func (r *EtcdSnapshotReconciler) snapshotStatus(ctx context.Context, snap *etcdv
 		var result snapshotagent.Result
 		if err := json.Unmarshal([]byte(message), &result); err != nil {
 			status.Phase = etcdv1alpha1.EtcdSnapshotPhaseFailed
-			status.Reason = ""
+			status.Reason = etcdv1alpha1.ReasonSnapshotInvalidResult
 			status.Message = fmt.Sprintf("the termination message of Job %s is not a snapshot result: %v", job.Name, err)
 			completed := metav1.NewTime(r.now())
 			status.CompletedAt = &completed
@@ -488,7 +503,7 @@ func (r *EtcdSnapshotReconciler) snapshotStatus(ctx context.Context, snap *etcdv
 		return status, 0, nil
 	case jobFinished(job, batchv1.JobFailed) || job.Status.Failed > 0:
 		status.Phase = etcdv1alpha1.EtcdSnapshotPhaseFailed
-		status.Reason = ""
+		status.Reason = etcdv1alpha1.ReasonSnapshotJobFailed
 		status.Message = fmt.Sprintf("the snapshot Job %s failed", job.Name)
 		if condition := jobCondition(job, batchv1.JobFailed); condition != nil && condition.Message != "" {
 			status.Message = fmt.Sprintf("the snapshot Job %s failed: %s", job.Name, condition.Message)
@@ -641,7 +656,7 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 	labels := snapshotJobLabels(snap)
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      snap.Name,
+			Name:      snapshotJobName(snap.Name),
 			Namespace: snap.Namespace,
 			Labels:    labels,
 		},
@@ -649,7 +664,7 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 			BackoffLimit: ptr.To(int32(0)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: snapshotJobLabels(snap),
+					Labels: labels,
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
@@ -703,7 +718,7 @@ func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeCla
 			Labels: map[string]string{
 				etcdv1alpha1.EtcdClusterLabel: snap.Spec.Cluster,
 				etcdv1alpha1.EtcdMemberLabel:  snap.Spec.Member,
-				snapshotNameLabel:             snap.Name,
+				snapshotNameLabel:             snapshotLabelValue(snap.Name),
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{

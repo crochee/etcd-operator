@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -14,10 +15,12 @@ import (
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
 
-// reconcileBackup converges the backup schedule of an unpaused cluster: when
-// a tick is due it creates one EtcdSnapshot of every member, then it enforces
-// the retention of each member's scheduled snapshots. It returns how long
-// until the next tick is due, or zero when no future tick is known.
+// reconcileBackup converges the backup schedule of an unpaused cluster: each
+// member is due when its newest scheduled snapshot is a full every old, or
+// at once when it has none, and every due member gets one EtcdSnapshot for
+// the tick of this pass; then each member's retention is enforced. It returns
+// how long until the earliest member's next tick is due, or zero when no
+// future tick is known.
 func (p *pass) reconcileBackup(ctx context.Context) (time.Duration, error) {
 	backup := p.cluster.Spec.Backup
 	if backup == nil {
@@ -28,59 +31,83 @@ func (p *pass) reconcileBackup(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 	every := backup.Every.Duration
-	latest := newestScheduledSnapshot(snapshots)
-	if latest == nil || !p.now.Before(latest.CreationTimestamp.Add(every)) {
-		if err := p.createTickSnapshots(ctx, &snapshots, backup.Destination); err != nil {
-			return 0, err
-		}
+	if err := p.createDueSnapshots(ctx, &snapshots, backup.Destination, every); err != nil {
+		return 0, err
 	}
 	if err := p.pruneSnapshots(ctx, snapshots, int(*backup.Retention)); err != nil {
 		return 0, err
 	}
-	latest = newestScheduledSnapshot(snapshots)
-	if latest == nil {
-		return 0, nil
-	}
-	wait := latest.CreationTimestamp.Add(every).Sub(p.now)
-	if wait <= 0 {
-		return 0, nil
-	}
-	return wait, nil
+	return p.nextBackupWait(snapshots, every), nil
 }
 
-// createTickSnapshots creates the snapshot of every member for the tick of
-// this pass, skipping the names that already exist.
-func (p *pass) createTickSnapshots(ctx context.Context, snapshots *[]etcdv1alpha1.EtcdSnapshot,
-	destination *etcdv1alpha1.EtcdSnapshotDestination) error {
+// createDueSnapshots creates the snapshot of every due member for the tick of
+// this pass, skipping the names that already exist. A failure for one member
+// does not stop the others; all failures are returned together.
+func (p *pass) createDueSnapshots(ctx context.Context, snapshots *[]etcdv1alpha1.EtcdSnapshot,
+	destination *etcdv1alpha1.EtcdSnapshotDestination, every time.Duration) error {
 	tick := p.now.Unix()
 	names := make(map[string]bool, len(*snapshots))
 	for i := range *snapshots {
 		names[(*snapshots)[i].Name] = true
 	}
+	var errs []error
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() {
 			continue
 		}
-		name := fmt.Sprintf("%s-%s-%d", p.cluster.Name, member.Name, tick)
+		latest := newestScheduledSnapshotOfMember(*snapshots, member.Name)
+		if latest != nil && p.now.Before(latest.CreationTimestamp.Add(every)) {
+			continue
+		}
+		name := scheduledSnapshotName(p.cluster.Name, member.Name, tick)
 		if names[name] {
 			continue
 		}
 		snapshot, err := p.snapshotFor(member.Name, name, destination)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
 		}
 		if err := p.r.Client.Create(ctx, snapshot); err != nil {
 			if apierrors.IsAlreadyExists(err) {
 				names[name] = true
 				continue
 			}
-			return fmt.Errorf("creating EtcdSnapshot %s/%s of EtcdCluster %s: %w",
-				snapshot.Namespace, snapshot.Name, p.cluster.Name, err)
+			errs = append(errs, fmt.Errorf("creating EtcdSnapshot %s/%s of EtcdCluster %s: %w",
+				snapshot.Namespace, snapshot.Name, p.cluster.Name, err))
+			continue
 		}
 		names[name] = true
 		*snapshots = append(*snapshots, *snapshot)
 	}
-	return nil
+	return errors.Join(errs...)
+}
+
+// nextBackupWait returns how long until the earliest member's next due time
+// is reached, or zero when no future tick is known.
+func (p *pass) nextBackupWait(snapshots []etcdv1alpha1.EtcdSnapshot, every time.Duration) time.Duration {
+	var earliest time.Time
+	for _, member := range p.members {
+		if !member.DeletionTimestamp.IsZero() {
+			continue
+		}
+		latest := newestScheduledSnapshotOfMember(snapshots, member.Name)
+		if latest == nil {
+			return 0
+		}
+		due := latest.CreationTimestamp.Add(every)
+		if earliest.IsZero() || due.Before(earliest) {
+			earliest = due
+		}
+	}
+	if earliest.IsZero() {
+		return 0
+	}
+	wait := earliest.Sub(p.now)
+	if wait <= 0 {
+		return 0
+	}
+	return wait
 }
 
 // snapshotFor renders the scheduled snapshot of member for the backup
@@ -109,13 +136,13 @@ func (p *pass) snapshotFor(member, name string,
 	return snapshot, nil
 }
 
-// newestScheduledSnapshot returns the newest scheduled snapshot of the
-// cluster by creation time, breaking ties by name, or nil when there is none.
-func newestScheduledSnapshot(snapshots []etcdv1alpha1.EtcdSnapshot) *etcdv1alpha1.EtcdSnapshot {
+// newestScheduledSnapshotOfMember returns the newest scheduled snapshot of
+// member by creation time, breaking ties by name, or nil when there is none.
+func newestScheduledSnapshotOfMember(snapshots []etcdv1alpha1.EtcdSnapshot, member string) *etcdv1alpha1.EtcdSnapshot {
 	var latest *etcdv1alpha1.EtcdSnapshot
 	for i := range snapshots {
 		snapshot := &snapshots[i]
-		if snapshot.Labels[etcdv1alpha1.EtcdSnapshotScheduledLabel] != "true" {
+		if snapshot.Spec.Member != member || snapshot.Labels[etcdv1alpha1.EtcdSnapshotScheduledLabel] != "true" {
 			continue
 		}
 		if latest == nil || latest.CreationTimestamp.Before(&snapshot.CreationTimestamp) ||

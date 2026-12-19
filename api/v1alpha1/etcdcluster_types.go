@@ -326,7 +326,9 @@ type EtcdClaimTemplate struct {
 }
 
 // EtcdS3Snapshot names one snapshot object in an S3-compatible bucket. It is
-// read once, by the seed member at bootstrap: no List permission is needed.
+// the bootstrap restore input of EtcdCluster.spec.snapshot.s3, read once by the
+// seed member at bootstrap, and the runtime destination of an EtcdSnapshot or
+// a backup schedule, written once per snapshot: no List permission is needed.
 type EtcdS3Snapshot struct {
 	// Bucket is the bucket holding the snapshot object.
 	// +kubebuilder:validation:MinLength=1
