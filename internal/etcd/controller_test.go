@@ -752,6 +752,62 @@ func TestArgChangeRollsMembersOneByOneLeadersLast(t *testing.T) {
 	}
 }
 
+// A template that tries to set a flag the operator owns is a permanent
+// failure: the cluster reports the stable reason naming the flag, and the
+// members, their Pods and their claims are left as they were.
+func TestProtectedArgInTemplateIsRefusedWithoutChangingMembersOrPods(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--experimental-initial-corrupt-check",
+		"--data-dir=/tmp/etcd",
+		"--feature-gates=Example=true",
+	}
+	cluster = h.reupdate(cluster)
+	before := h.versionsOf(cluster.Namespace)
+	pods := map[string][]string{}
+	for _, member := range h.members(cluster) {
+		pods[member.Name] = h.pod(&member).Spec.Containers[0].Args
+	}
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	ready := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != etcdv1alpha1.ReasonEtcdProtectedFlag {
+		t.Fatalf("Ready should be False with reason %s, got %+v", etcdv1alpha1.ReasonEtcdProtectedFlag, ready)
+	}
+	if !strings.Contains(ready.Message, "--data-dir") {
+		t.Errorf("the condition should name the offending flag --data-dir, got %q", ready.Message)
+	}
+	if cluster.Status.Phase != etcdv1alpha1.EtcdClusterPhaseFailed {
+		t.Errorf("the phase should be Failed for a permanent template error, got %q", cluster.Status.Phase)
+	}
+	after := h.versionsOf(cluster.Namespace)
+	for key, version := range before {
+		if key == "EtcdCluster/"+cluster.Name || strings.HasPrefix(key, "Secret/") ||
+			strings.HasPrefix(key, "Certificate/") || strings.HasPrefix(key, "Issuer/") ||
+			strings.HasPrefix(key, "Service/") || strings.HasPrefix(key, "ConfigMap/") ||
+			strings.HasPrefix(key, "PodDisruptionBudget/") || strings.HasPrefix(key, "Job/") ||
+			strings.HasPrefix(key, "EtcdSnapshot/") {
+			continue
+		}
+		if after[key] != version {
+			t.Errorf("%s changed resourceVersion from %s to %s under a refused template", key, version, after[key])
+		}
+	}
+	for name, want := range pods {
+		if got := h.pod(memberByName(t, h.members(cluster), name)).Spec.Containers[0].Args; !slices.Equal(got, want) {
+			t.Errorf("the Pod of %s should keep its args %v, got %v", name, want, got)
+		}
+	}
+	for _, member := range h.members(cluster) {
+		if member.Spec.PodTemplate.Spec.Containers[0].Args == nil {
+			t.Errorf("member %s should keep its template", member.Name)
+		}
+	}
+}
+
 func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 1)
@@ -788,6 +844,31 @@ func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	}
 	t.Error("the EtcdCluster should be gone after deletion")
+}
+
+// Flags outside the protected list still reach every member Pod.
+func TestUnprotectedArgInTemplateReachesMemberPods(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+	}
+	cluster = h.reupdate(cluster)
+	cluster, members := h.settle(cluster)
+	for _, member := range members {
+		pod := h.pod(&member)
+		if pod == nil {
+			t.Fatalf("member %s has no Pod", member.Name)
+		}
+		joined := strings.Join(pod.Spec.Containers[0].Args, " ")
+		for _, want := range []string{"--feature-gates=Example=true", "--experimental-initial-corrupt-check"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("the Pod of %s should carry %q, got %v", member.Name, want, pod.Spec.Containers[0].Args)
+			}
+		}
+	}
 }
 
 func TestPausedStopsMutationsButRefreshesStatus(t *testing.T) {
