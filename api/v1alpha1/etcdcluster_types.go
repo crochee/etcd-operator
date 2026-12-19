@@ -94,6 +94,31 @@ const EtcdAdminUser = "etcd-admin"
 // hostname of the member's Pod, at most 63 characters.
 const MaxEtcdClusterNameLength = 53
 
+// EtcdProtectedArgs are the etcd flags the operator must own: the member's
+// identity, its data directory, its listening and advertised addresses, its
+// initial cluster and its TLS settings. A Pod template whose etcd container
+// sets any of them is refused rather than silently overridden or dropped.
+// Every other flag passes through.
+var EtcdProtectedArgs = []string{
+	"--name",
+	"--data-dir",
+	"--listen-peer-urls",
+	"--listen-client-urls",
+	"--initial-advertise-peer-urls",
+	"--advertise-client-urls",
+	"--initial-cluster",
+	"--initial-cluster-token",
+	"--initial-cluster-state",
+	"--cert-file",
+	"--key-file",
+	"--trusted-ca-file",
+	"--peer-cert-file",
+	"--peer-key-file",
+	"--peer-trusted-ca-file",
+	"--client-cert-auth",
+	"--peer-client-cert-auth",
+}
+
 // EtcdClusterFinalizer holds the deletion of an EtcdCluster until none of its
 // EtcdMembers is left. While another finalizer holds the object, the operator
 // keeps the etcd cluster serving: a consumer that needs the cluster alive
@@ -238,6 +263,10 @@ const (
 	// for good, or the manifests cannot be built from the spec; the message
 	// names what and why.
 	ReasonEtcdProvisioningFailed = "ProvisioningFailed"
+	// ReasonEtcdProtectedFlag: the Pod template's etcd container sets a flag
+	// in EtcdProtectedArgs that the operator owns; the message names the
+	// flag. The members, Pods and claims are left as they are.
+	ReasonEtcdProtectedFlag = "ProtectedFlag"
 	// ReasonEtcdSnapshotRestoreFailed: the seed member failed to restore the
 	// configured snapshot; the message names the Pod and the failure.
 	ReasonEtcdSnapshotRestoreFailed = "SnapshotRestoreFailed"

@@ -175,6 +175,10 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	// one its Pod runs in its own spec.
 	template, err := EffectiveTemplate(&cluster)
 	if err != nil {
+		var protected *protectedArgError
+		if errors.As(err, &protected) {
+			return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
+		}
 		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
 	}
 	p := &pass{
