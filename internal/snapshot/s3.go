@@ -1,5 +1,7 @@
-// Package snapshot downloads an S3 object with a stdlib SigV4 GET and restores
-// it into an etcd data directory with etcdutl.
+// Package snapshot is the snapshot agent of the operator: it takes a snapshot
+// of an etcd member into an S3 object or a file, and restores an S3 object
+// into an etcd data directory with etcdutl. S3 is reached with stdlib SigV4
+// requests: no AWS SDK.
 package snapshot
 
 import (
@@ -20,8 +22,13 @@ import (
 )
 
 const (
-	// emptyPayloadSHA256 is the SHA-256 of an empty request body, signed by a GET.
+	// emptyPayloadSHA256 is the SHA-256 of an empty request body, signed by a
+	// GET and a DELETE.
 	emptyPayloadSHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+	// unsignedPayload is what a PUT signs its payload as: the body is streamed
+	// as it is read, never hashed, so the endpoint has to accept an unsigned
+	// payload (AWS S3 and MinIO do).
+	unsignedPayload = "UNSIGNED-PAYLOAD"
 	// maxErrorBody bounds how much of a non-200 response body an error carries.
 	maxErrorBody = 64 << 10
 	// responseHeaderTimeout bounds waiting for the response headers; the caller's
@@ -69,22 +76,69 @@ func ObjectURL(cfg S3Config) (string, error) {
 
 // Download streams the object into w with a SigV4 signed GET.
 func Download(ctx context.Context, cfg S3Config, caCert []byte, w io.Writer) error {
-	if ctx == nil {
-		return errors.New("s3: nil context")
-	}
 	if w == nil {
 		return errors.New("s3: nil writer")
 	}
-	rawURL, err := ObjectURL(cfg)
+	req, err := newRequest(ctx, http.MethodGet, cfg, emptyPayloadSHA256, nil)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
-	if err != nil {
-		return fmt.Errorf("s3: build request: %w", err)
-	}
-	signRequest(req, cfg, time.Now().UTC())
+	return send(req, caCert, statusOK, func(resp *http.Response) error {
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			closeErr := resp.Body.Close()
+			return errors.Join(fmt.Errorf("s3: stream %s: %w", req.URL.Redacted(), err), closeErr)
+		}
+		return closeBody(resp)
+	})
+}
 
+// Upload streams r into the object with a SigV4 signed PUT. The payload is
+// signed as UNSIGNED-PAYLOAD: r goes out as it is read, never held in memory
+// or on disk to be hashed first.
+func Upload(ctx context.Context, cfg S3Config, caCert []byte, r io.Reader) error {
+	if r == nil {
+		return errors.New("s3: nil reader")
+	}
+	req, err := newRequest(ctx, http.MethodPut, cfg, unsignedPayload, r)
+	if err != nil {
+		return err
+	}
+	return send(req, caCert, status2xx, closeBody)
+}
+
+// Delete removes the object with a SigV4 signed DELETE. S3 answers the delete
+// of an object that is not there with success, so deleting twice is no error.
+func Delete(ctx context.Context, cfg S3Config, caCert []byte) error {
+	req, err := newRequest(ctx, http.MethodDelete, cfg, emptyPayloadSHA256, nil)
+	if err != nil {
+		return err
+	}
+	return send(req, caCert, status2xx, closeBody)
+}
+
+// newRequest builds the signed request for the object, its body hashing to
+// payloadHash in the signature.
+func newRequest(ctx context.Context, method string, cfg S3Config, payloadHash string, body io.Reader) (*http.Request, error) {
+	if ctx == nil {
+		return nil, errors.New("s3: nil context")
+	}
+	rawURL, err := ObjectURL(cfg)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return nil, fmt.Errorf("s3: build request: %w", err)
+	}
+	signRequest(req, cfg, time.Now().UTC(), payloadHash)
+	return req, nil
+}
+
+// send sends the signed request and hands the response to handle when its
+// status is accepted; otherwise it returns the error of the status, carrying
+// a bounded part of the body the endpoint answered with. The connection is
+// released once handle returns.
+func send(req *http.Request, caCert []byte, accepted func(int) bool, handle func(*http.Response) error) error {
 	transport, err := newTransport(caCert)
 	if err != nil {
 		return err
@@ -100,32 +154,40 @@ func Download(ctx context.Context, cfg S3Config, caCert []byte, w io.Writer) err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("s3: GET %s: %w", req.URL.Redacted(), err)
+		return fmt.Errorf("s3: %s %s: %w", req.Method, req.URL.Redacted(), err)
 	}
-	if resp.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
-		closeErr := resp.Body.Close()
-		if readErr != nil {
-			return errors.Join(
-				fmt.Errorf("s3: GET %s: %s: read error body: %w", req.URL.Redacted(), resp.Status, readErr),
-				closeErr,
-			)
-		}
-		statusErr := fmt.Errorf("s3: GET %s: %s: %s", req.URL.Redacted(), resp.Status, strings.TrimSpace(string(body)))
-		return errors.Join(statusErr, closeErr)
+	if accepted(resp.StatusCode) {
+		return handle(resp)
 	}
-	if _, err := io.Copy(w, resp.Body); err != nil {
-		closeErr := resp.Body.Close()
-		return errors.Join(fmt.Errorf("s3: stream %s: %w", req.URL.Redacted(), err), closeErr)
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		return errors.Join(
+			fmt.Errorf("s3: %s %s: %s: read error body: %w", req.Method, req.URL.Redacted(), resp.Status, readErr),
+			closeErr,
+		)
 	}
+	statusErr := fmt.Errorf("s3: %s %s: %s: %s", req.Method, req.URL.Redacted(), resp.Status, strings.TrimSpace(string(body)))
+	return errors.Join(statusErr, closeErr)
+}
+
+// statusOK accepts the one status a GET answers with.
+func statusOK(status int) bool { return status == http.StatusOK }
+
+// status2xx accepts what an S3 endpoint answers a write with: 200 for a PUT,
+// 204 for a DELETE.
+func status2xx(status int) bool { return status >= 200 && status < 300 }
+
+func closeBody(resp *http.Response) error {
 	if err := resp.Body.Close(); err != nil {
 		return fmt.Errorf("s3: close response body: %w", err)
 	}
 	return nil
 }
 
-// signRequest adds the SigV4 headers, including Authorization, to an S3 GET.
-func signRequest(req *http.Request, cfg S3Config, now time.Time) {
+// signRequest adds the SigV4 headers, including Authorization, to an S3
+// request whose payload hashes to payloadHash.
+func signRequest(req *http.Request, cfg S3Config, now time.Time, payloadHash string) {
 	amzDate := now.UTC().Format("20060102T150405Z")
 	date := now.UTC().Format("20060102")
 	region := cfg.Region
@@ -134,12 +196,12 @@ func signRequest(req *http.Request, cfg S3Config, now time.Time) {
 	}
 
 	req.Header.Set("X-Amz-Date", amzDate)
-	req.Header.Set("X-Amz-Content-Sha256", emptyPayloadSHA256)
+	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 
 	names := []string{"host", "x-amz-content-sha256", "x-amz-date"}
 	values := map[string]string{
 		"host":                 req.URL.Host,
-		"x-amz-content-sha256": emptyPayloadSHA256,
+		"x-amz-content-sha256": payloadHash,
 		"x-amz-date":           amzDate,
 	}
 	if cfg.SessionToken != "" {
@@ -157,12 +219,12 @@ func signRequest(req *http.Request, cfg S3Config, now time.Time) {
 	}
 	signedHeaders := strings.Join(names, ";")
 	canonicalRequest := strings.Join([]string{
-		http.MethodGet,
+		req.Method,
 		req.URL.EscapedPath(),
 		"",
 		canonicalHeaders.String(),
 		signedHeaders,
-		emptyPayloadSHA256,
+		payloadHash,
 	}, "\n")
 
 	scope := date + "/" + region + "/s3/aws4_request"
