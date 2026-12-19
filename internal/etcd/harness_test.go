@@ -108,19 +108,16 @@ func (h *harness) reconcile(cluster *etcdv1alpha1.EtcdCluster) ctrl.Result {
 
 // members lists the EtcdMembers of the cluster the way the reconciler does:
 // the ones the operator created for it and the ones a user created by hand,
-// which name the cluster in spec.cluster or carry its label.
+// which carry its label.
 func (h *harness) members(cluster *etcdv1alpha1.EtcdCluster) []etcdv1alpha1.EtcdMember {
 	h.t.Helper()
 	var list etcdv1alpha1.EtcdMemberList
-	if err := h.client.List(context.Background(), &list, client.InNamespace(cluster.Namespace)); err != nil {
+	if err := h.client.List(context.Background(), &list, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
 		h.t.Fatalf("listing the EtcdMembers: %v", err)
 	}
 	items := make([]etcdv1alpha1.EtcdMember, 0, len(list.Items))
-	for _, member := range list.Items {
-		if member.Spec.Cluster == cluster.Name || member.Labels[etcdv1alpha1.EtcdClusterLabel] == cluster.Name {
-			items = append(items, member)
-		}
-	}
+	items = append(items, list.Items...)
 	slices.SortFunc(items, func(a, b etcdv1alpha1.EtcdMember) int { return strings.Compare(a.Name, b.Name) })
 	return items
 }

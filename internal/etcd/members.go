@@ -48,7 +48,7 @@ func (p *pass) createMember(ctx context.Context, ordinal int) (*etcdv1alpha1.Etc
 			Labels:     map[string]string{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name},
 			Finalizers: []string{etcdv1alpha1.EtcdMemberFinalizer},
 		},
-		Spec: etcdv1alpha1.EtcdMemberSpec{Cluster: p.cluster.Name, PodTemplate: p.template.DeepCopy()},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: p.template.DeepCopy()},
 	}
 	if err := own(p.cluster, member, p.r.Scheme); err != nil {
 		return nil, &permanentError{err: err}
@@ -81,7 +81,7 @@ func (p *pass) isSeedBootstrap(member *etcdv1alpha1.EtcdMember) bool {
 
 // isManualMember reports whether a user wrote the member by hand: it has no
 // controller owner, so no EtcdCluster owns it. The operator adopts a manual
-// member into the cluster its spec.cluster names — it starts its Pod from
+// member into the cluster its label names — it starts its Pod from
 // the template its spec carries, adds it as a learner and promotes it, and
 // repairs it — but never rewrites its template and never removes it to scale
 // down.

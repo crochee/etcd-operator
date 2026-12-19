@@ -334,7 +334,7 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	cluster.UID = types.UID("22222222-2222-2222-2222-222222222222")
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(cluster)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(cluster)},
 	}
 	others := []Member{
 		{ID: 1, Name: MemberName(cluster, 1), PeerURL: PeerURL(cluster, MemberName(cluster, 1)), Ready: true, Leader: true},
@@ -446,7 +446,7 @@ func TestMemberPodIsBuiltFromTheMemberSpecTemplate(t *testing.T) {
 	cluster.Spec.Version = "3.7.1"
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("55555555-5555-5555-5555-555555555555")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(old)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(old)},
 	}
 	pod, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
 	if err != nil {
@@ -469,7 +469,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 	cluster := testCluster()
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("44444444-4444-4444-4444-444444444444")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(cluster)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(cluster)},
 	}
 	restore := &SeedRestore{
 		AgentImage:   "ghcr.io/crochee/etcd-operator:test",

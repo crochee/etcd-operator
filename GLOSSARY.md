@@ -25,7 +25,7 @@ _Avoid_: root password, admin key
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
 
 **Manual member**:
-用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，`spec.cluster` 指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
+用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，带 `etcd.crochee.io/cluster` 标签指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
 _Avoid_: unmanaged member, foreign member（那是被别的 controller 拥有的、按 `ObjectConflict` 拒绝的对象）
 
 **Version gate**:

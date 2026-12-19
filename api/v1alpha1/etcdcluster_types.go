@@ -7,7 +7,9 @@ import (
 )
 
 // EtcdClusterLabel marks the objects the operator creates for an EtcdCluster,
-// and the EtcdMembers of it; its value is the name of the EtcdCluster.
+// and the EtcdMembers of it; its value is the name of the EtcdCluster. An
+// EtcdMember names its cluster by this label alone: the operator lists the
+// members of a cluster by it.
 const EtcdClusterLabel = "etcd.crochee.io/cluster"
 
 // EtcdMemberLabel marks the Pod and the claim of an EtcdMember; its value is
@@ -571,18 +573,10 @@ type EtcdClusterList struct {
 // EtcdMemberSpec defines the desired state of an EtcdMember. The operator
 // creates the EtcdMembers of an EtcdCluster and is their only writer: users
 // do not edit them. A user may create an EtcdMember by hand for an
-// EtcdCluster (spec.cluster names it, no owner reference to the cluster): it
-// joins the cluster like any member, keeps the template its own spec carries
-// and is not sized by spec.replicas.
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.cluster) || oldSelf.cluster == self.cluster",fieldPath=.cluster,message="cluster cannot be changed once the EtcdMember is created"
+// EtcdCluster (the label etcd.crochee.io/cluster names it, no owner
+// reference to the cluster): it joins the cluster like any member, keeps the
+// template its own spec carries and is not sized by spec.replicas.
 type EtcdMemberSpec struct {
-	// Cluster is the name of the EtcdCluster the member belongs to. It cannot
-	// change: a member is a member of one etcd cluster for good.
-	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=53
-	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
-	Cluster string `json:"cluster"`
-
 	// PodTemplate is the Pod template the member hands to its Pod: the
 	// template its Pod was started from. On a member the operator creates it
 	// is the operator's field, not a user input: it starts as the template of
@@ -651,7 +645,7 @@ type EtcdMemberStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +kubebuilder:resource:scope=Namespaced,shortName=em
-// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=".spec.cluster"
+// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=".metadata.labels.etcd\\.crochee\\.io/cluster"
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=".status.state"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.ready"
@@ -660,7 +654,8 @@ type EtcdMemberStatus struct {
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 
 // EtcdMember is one member of an EtcdCluster: it owns the Pod the member runs
-// in and the claim it keeps its data on. The operator creates the members of
+// in and the claim it keeps its data on, and it belongs to the cluster its
+// label etcd.crochee.io/cluster names. The operator creates the members of
 // an EtcdCluster, named <etcdcluster>-<ordinal>, and adds each to the etcd
 // cluster by the protocol; deleting one forces its replacement at the same
 // ordinal. A member a user creates by hand is added the same way, keeps the

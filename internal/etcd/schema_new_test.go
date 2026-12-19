@@ -148,7 +148,6 @@ func TestEtcdMemberStatusKeepsPhaseAndRecreateCount(t *testing.T) {
 	namespace := newNamespace(t, c)
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: "east"},
 	}
 	if err := c.Create(ctx, member); err != nil {
 		t.Fatalf("creating an EtcdMember: %v", err)
@@ -217,7 +216,7 @@ func TestClusterTemplateAndEndpoints(t *testing.T) {
 
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: "east", PodTemplate: template},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: template},
 	}
 	if err := c.Create(ctx, member); err != nil {
 		t.Fatalf("creating an EtcdMember: %v", err)

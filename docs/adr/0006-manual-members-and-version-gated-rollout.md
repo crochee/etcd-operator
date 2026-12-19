@@ -6,13 +6,13 @@ status: accepted
 
 ## 手工 EtcdMember
 
-用户可以为调试/实验手工创建一个 `EtcdMember`（`spec.cluster` 指向集群，可带
-`etcd.crochee.io/cluster` 标签，**没有**指向 `EtcdCluster` 的 controller ownerRef）：
+用户可以为调试/实验手工创建一个 `EtcdMember`（带 `etcd.crochee.io/cluster` 标签指向集群，
+**没有**指向 `EtcdCluster` 的 controller ownerRef；归属只看标签，见 ADR 0007）：
 
 - 判据：`EtcdCluster` 是 controller owner 的成员归 operator 管（controller-managed）；没有 controller
   ownerRef（因此不指向集群）的是**手工成员**（manual）。被别的 controller 拥有的成员仍是外来对象，
   按 `ObjectConflict` 拒绝，不接管。
-- 控制器按 `spec.cluster == 集群名` 或集群标签列出**所有**该集群的 `EtcdMember`，手工成员与
+- 控制器按集群标签列出**所有**该集群的 `EtcdMember`，手工成员与
   controller 成员一样进入集群成员集合：为它建 PVC，用它 `spec.podTemplate` 构造 Pod（若手工成员把
   模板留空，初始化一次为集群期望模板），作为 learner 加入并照常提升，失败时照常修复（recreate/replace）。
 - 手工成员的 `spec.podTemplate` **永不**被改写成集群期望模板、也不因集群模板变化而滚动：用户写什么就是

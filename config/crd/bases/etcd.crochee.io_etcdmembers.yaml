@@ -17,7 +17,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.cluster
+    - jsonPath: .metadata.labels.etcd\.crochee\.io/cluster
       name: Cluster
       type: string
     - jsonPath: .status.phase
@@ -43,7 +43,8 @@ spec:
       openAPIV3Schema:
         description: |-
           EtcdMember is one member of an EtcdCluster: it owns the Pod the member runs
-          in and the claim it keeps its data on. The operator creates the members of
+          in and the claim it keeps its data on, and it belongs to the cluster its
+          label etcd.crochee.io/cluster names. The operator creates the members of
           an EtcdCluster, named <etcdcluster>-<ordinal>, and adds each to the etcd
           cluster by the protocol; deleting one forces its replacement at the same
           ordinal. A member a user creates by hand is added the same way, keeps the
@@ -71,18 +72,10 @@ spec:
               EtcdMemberSpec defines the desired state of an EtcdMember. The operator
               creates the EtcdMembers of an EtcdCluster and is their only writer: users
               do not edit them. A user may create an EtcdMember by hand for an
-              EtcdCluster (spec.cluster names it, no owner reference to the cluster): it
-              joins the cluster like any member, keeps the template its own spec carries
-              and is not sized by spec.replicas.
+              EtcdCluster (the label etcd.crochee.io/cluster names it, no owner
+              reference to the cluster): it joins the cluster like any member, keeps the
+              template its own spec carries and is not sized by spec.replicas.
             properties:
-              cluster:
-                description: |-
-                  Cluster is the name of the EtcdCluster the member belongs to. It cannot
-                  change: a member is a member of one etcd cluster for good.
-                maxLength: 53
-                minLength: 1
-                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
-                type: string
               podTemplate:
                 description: |-
                   PodTemplate is the Pod template the member hands to its Pod: the
@@ -8935,13 +8928,7 @@ spec:
                     - containers
                     type: object
                 type: object
-            required:
-            - cluster
             type: object
-            x-kubernetes-validations:
-            - fieldPath: .cluster
-              message: cluster cannot be changed once the EtcdMember is created
-              rule: '!has(oldSelf.cluster) || oldSelf.cluster == self.cluster'
           status:
             description: |-
               EtcdMemberStatus defines the observed state of an EtcdMember.

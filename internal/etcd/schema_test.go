@@ -92,7 +92,7 @@ func TestEtcdMemberCRDShape(t *testing.T) {
 		t.Error("EtcdMember must enable the status subresource")
 	}
 	wantColumns := []apiextensionsv1.CustomResourceColumnDefinition{
-		{Name: "Cluster", Type: "string", JSONPath: ".spec.cluster"},
+		{Name: "Cluster", Type: "string", JSONPath: `.metadata.labels.etcd\.crochee\.io/cluster`},
 		{Name: "Phase", Type: "string", JSONPath: ".status.phase"},
 		{Name: "State", Type: "string", JSONPath: ".status.state"},
 		{Name: "Ready", Type: "string", JSONPath: ".status.ready"},
@@ -102,9 +102,6 @@ func TestEtcdMemberCRDShape(t *testing.T) {
 	}
 	if diff := cmp.Diff(wantColumns, version.AdditionalPrinterColumns); diff != "" {
 		t.Errorf("columns of `kubectl get etcdmembers`, diff (-want +got):\n%s", diff)
-	}
-	if diff := cmp.Diff([]string{"cluster"}, version.Schema.OpenAPIV3Schema.Properties["spec"].Required); diff != "" {
-		t.Errorf("spec.cluster must be required, diff (-want +got):\n%s", diff)
 	}
 }
 
@@ -364,23 +361,12 @@ func TestEtcdClusterColumnsAsKubectlPrintsThem(t *testing.T) {
 	t.Errorf("the table has no row for %s", cluster.Name)
 }
 
-func TestEtcdMemberRejectsInvalidSpec(t *testing.T) {
+// The ID of a member is a 64-bit number: it is written as its decimal
+// string, which the schema checks.
+func TestEtcdMemberRejectsAnInvalidMemberID(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
-	for _, tc := range []struct{ name, spec, field string }{
-		{"no cluster", `{}`, "spec.cluster"},
-		{"a cluster name with a capital", `{"cluster": "East"}`, "spec.cluster"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			err := c.Create(context.Background(), newUnstructured(t, "EtcdMember", namespace, objectName(t), tc.spec))
-			if !slices.Contains(invalidFields(t, err), tc.field) {
-				t.Errorf("the API server should blame %q for spec %s", tc.field, tc.spec)
-			}
-		})
-	}
-	// The ID of a member is a 64-bit number: it is written as its decimal
-	// string, which the schema checks.
-	member := newUnstructured(t, "EtcdMember", namespace, objectName(t), `{"cluster": "east"}`)
+	member := newUnstructured(t, "EtcdMember", namespace, objectName(t), `{}`)
 	if err := c.Create(context.Background(), member); err != nil {
 		t.Fatalf("creating an EtcdMember: %v", err)
 	}
@@ -390,14 +376,15 @@ func TestEtcdMemberRejectsInvalidSpec(t *testing.T) {
 	}
 }
 
-// An EtcdMember belongs to one EtcdCluster for good: spec.cluster cannot change.
-func TestEtcdMemberKeepsItsCluster(t *testing.T) {
+// An EtcdMember names its EtcdCluster by its label, and the columns of
+// `kubectl get etcdmembers` show it.
+func TestEtcdMemberNamesItsClusterByItsLabel(t *testing.T) {
 	c := newClient(t, nil)
 	ctx := context.Background()
 	namespace := newNamespace(t, c)
 	member := &etcdv1alpha1.EtcdMember{
-		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: "east"},
+		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: "east"}},
 	}
 	if err := c.Create(ctx, member); err != nil {
 		t.Fatalf("creating an EtcdMember: %v", err)
@@ -406,11 +393,6 @@ func TestEtcdMemberKeepsItsCluster(t *testing.T) {
 	if err := c.Get(ctx, types.NamespacedName{Namespace: namespace, Name: member.Name}, stored); err != nil {
 		t.Fatalf("reading the EtcdMember back: %v", err)
 	}
-	stored.Spec.Cluster = "west"
-	if err := c.Update(ctx, stored); !slices.Contains(invalidFields(t, err), "spec.cluster") {
-		t.Errorf("changing the EtcdCluster of an EtcdMember should be refused blaming \"spec.cluster\", got %v", err)
-	}
-	stored.Spec.Cluster = "east"
 	stored.Status = etcdv1alpha1.EtcdMemberStatus{Phase: etcdv1alpha1.EtcdMemberPhaseProvisioning, MemberID: "18281111111111111111", State: etcdv1alpha1.EtcdMemberLearner,
 		Conditions: []metav1.Condition{{Type: "Ready", Status: metav1.ConditionFalse, Reason: "MemberNotReady", LastTransitionTime: metav1.Now()}}}
 	if err := c.Status().Update(ctx, stored); err != nil {

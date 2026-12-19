@@ -234,12 +234,13 @@ func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
 // from, and the garbage collector takes its Pod and claim.
 func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key client.ObjectKey) error {
 	var list etcdv1alpha1.EtcdMemberList
-	if err := r.Client.List(ctx, &list, client.InNamespace(key.Namespace)); err != nil {
+	if err := r.Client.List(ctx, &list, client.InNamespace(key.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: key.Name}); err != nil {
 		return fmt.Errorf("listing the EtcdMembers of a missing EtcdCluster %s: %w", key.Name, err)
 	}
 	for i := range list.Items {
 		member := &list.Items[i]
-		if member.Spec.Cluster != key.Name || member.DeletionTimestamp.IsZero() {
+		if member.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if _, err := releaseFinalizer(ctx, r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
@@ -296,19 +297,16 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 
 // etcdMembers lists the EtcdMembers of the cluster, by ordinal ascending:
 // the ones the operator created for it and the ones a user created by hand
-// for it, which name the cluster in spec.cluster or carry its label.
+// for it, which carry its label.
 func (r *EtcdClusterReconciler) etcdMembers(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([]*etcdv1alpha1.EtcdMember, error) {
 	var list etcdv1alpha1.EtcdMemberList
-	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace)); err != nil {
+	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
 		return nil, fmt.Errorf("listing the EtcdMembers of EtcdCluster %s: %w", cluster.Name, err)
 	}
 	members := make([]*etcdv1alpha1.EtcdMember, 0, len(list.Items))
 	for i := range list.Items {
-		member := &list.Items[i]
-		if member.Spec.Cluster != cluster.Name && member.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name {
-			continue
-		}
-		members = append(members, member)
+		members = append(members, &list.Items[i])
 	}
 	slices.SortFunc(members, func(a, b *etcdv1alpha1.EtcdMember) int {
 		aOrd, aOK := ordinalOf(a.Name)
@@ -521,10 +519,10 @@ func (r *EtcdClusterReconciler) maxRecreates() int32 {
 }
 
 // SetupWithManager registers the reconciler with its watches: the
-// EtcdClusters, their EtcdMembers, the Pods and claims of the members
-// (mapped by the cluster label), and the Secrets labelled as client CAs.
-// Different clusters reconcile in parallel; one cluster reconciles one pass
-// at a time.
+// EtcdClusters, their EtcdMembers (mapped by the cluster label), the Pods
+// and claims of the members (mapped by the cluster label), and the Secrets
+// labelled as client CAs. Different clusters reconcile in parallel; one
+// cluster reconciles one pass at a time.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	labelled := builder.WithPredicates(predicate.NewPredicateFuncs(belongsToAnEtcdCluster))
 	concurrency := r.MaxConcurrentReconciles
@@ -533,7 +531,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdCluster{}).
-		Owns(&etcdv1alpha1.EtcdMember{}).
+		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember)).
 		Owns(&policyv1.PodDisruptionBudget{}).
 		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
@@ -553,4 +551,20 @@ func clusterOfLabel(_ context.Context, object client.Object) []ctrl.Request {
 		return nil
 	}
 	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: object.GetNamespace(), Name: object.GetLabels()[etcdv1alpha1.EtcdClusterLabel]}}}
+}
+
+// clusterOfMember maps an EtcdMember to the EtcdCluster its label names: the
+// members a pass reads. A member a user created by hand carries no
+// controller owner, so no owner reference maps it to its cluster: without
+// this the cluster would learn of it only at its next requeue.
+func clusterOfMember(_ context.Context, object client.Object) []ctrl.Request {
+	member, ok := object.(*etcdv1alpha1.EtcdMember)
+	if !ok {
+		return nil
+	}
+	name := member.Labels[etcdv1alpha1.EtcdClusterLabel]
+	if name == "" {
+		return nil
+	}
+	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: member.Namespace, Name: name}}}
 }

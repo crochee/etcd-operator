@@ -18,9 +18,7 @@ etcd clusters that behave the way etcd's protocol requires:
   `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
   `peerURL` and conditions, and, in `spec.podTemplate`, the current template
   of its Pod (what the member distributes to its Pod). The operator creates
-  `EtcdMember`s and is their only writer: users do not edit them. A user may
-  create an `EtcdMember` by hand (no controller ownerRef to the cluster) to
-  join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
+  `EtcdMember`s and is their only writer: users do not edit them. A user may create an `EtcdMember` by hand (no controller ownerRef to the cluster, carrying the `etcd.crochee.io/cluster` label) to join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
   rolled to the cluster's), is not counted against `spec.replicas` and is
   never removed to scale down (see ADR 0006). A deleted member is removed
   from etcd by its finalizer, then replaced at the same ordinal with a new

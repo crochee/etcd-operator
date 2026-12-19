@@ -1030,7 +1030,7 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 	manual := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
 			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
-		Spec: etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: ownTemplate},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: ownTemplate},
 	}
 	if err := h.client.Create(ctx, manual); err != nil {
 		t.Fatalf("creating the manual EtcdMember: %v", err)
@@ -1098,8 +1098,8 @@ func TestManualMemberWithoutATemplateTakesTheClusterTemplate(t *testing.T) {
 	cluster, _ := h.readyCluster("east", 1)
 	ctx := context.Background()
 	manual := &etcdv1alpha1.EtcdMember{
-		ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: cluster.Namespace},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name},
+		ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
 	}
 	if err := h.client.Create(ctx, manual); err != nil {
 		t.Fatalf("creating the manual EtcdMember: %v", err)
