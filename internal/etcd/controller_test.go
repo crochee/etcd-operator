@@ -13,6 +13,7 @@ import (
 	policyv1 "k8s.io/api/policy/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -50,8 +51,8 @@ func TestBootstrapAndScaleUpThroughLearners(t *testing.T) {
 		cluster.Status.AdminSecret != "east-admin" || cluster.Status.Version != "3.7.0" {
 		t.Errorf("user-facing status should carry the endpoints, admin secret and version, got %+v", cluster.Status)
 	}
-	if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), cluster.Spec.PodTemplate) {
-		t.Errorf("the spec should carry the Pod template the cluster renders, got %+v", cluster.Spec.PodTemplate)
+	if cluster.Spec.PodTemplate == nil || cluster.Spec.PodTemplate.Spec.Containers[0].Name != "etcd" {
+		t.Errorf("the spec should carry the Pod template the user gave, got %+v", cluster.Spec.PodTemplate)
 	}
 	// The template lives in the CR: no ConfigMap holds it.
 	if err := h.client.Get(context.Background(),
@@ -79,7 +80,7 @@ func TestBootstrapAndScaleUpThroughLearners(t *testing.T) {
 		if members[i].Status.Phase != etcdv1alpha1.EtcdMemberPhaseReady {
 			t.Errorf("member %s should be Ready, got phase %q", members[i].Name, members[i].Status.Phase)
 		}
-		if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), members[i].Spec.PodTemplate) {
+		if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), members[i].Spec.PodTemplate) {
 			t.Errorf("member %s should carry the template the cluster renders in its spec, got %+v", members[i].Name, members[i].Spec.PodTemplate)
 		}
 	}
@@ -91,7 +92,7 @@ func TestBootstrapAndScaleUpThroughLearners(t *testing.T) {
 func TestLeftoverPodTemplateConfigMapIsDeleted(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1, "storage": {"size": "1Gi"}}`)
+	cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1}`)
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-pod-template"}
 	leftover := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
 		Name: key.Name, Namespace: key.Namespace,
@@ -123,7 +124,7 @@ func TestLeftoverPodTemplateConfigMapIsDeleted(t *testing.T) {
 func TestClientServiceWithAClusterIPIsReplacedHeadless(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
-	cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1, "storage": {"size": "1Gi"}}`)
+	cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1}`)
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + "-client"}
 	old := &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace,
@@ -180,6 +181,17 @@ func (h *harness) podTemplateHashOf(cluster *etcdv1alpha1.EtcdCluster, template 
 	return TemplateHash(template, secrets, bundle.Data)
 }
 
+// effectivePodTemplateHashOf returns the hash a Pod built from template with
+// what the etcd protocol requires overlaid is annotated with.
+func (h *harness) effectivePodTemplateHashOf(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec) string {
+	h.t.Helper()
+	overlaid, err := overlayTemplate(cluster, template)
+	if err != nil {
+		h.t.Fatalf("overlaying the Pod template: %v", err)
+	}
+	return h.podTemplateHashOf(cluster, overlaid)
+}
+
 // A version change is visible at once in the cluster's spec template and
 // reaches the members one per pass: a member takes the new template in its
 // spec before its Pod is restarted from it, and its Pod hash is the hash of
@@ -191,9 +203,9 @@ func TestVersionChangeMovesTheTemplateThroughTheMembers(t *testing.T) {
 	cluster = h.reupdate(cluster)
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	desired := PodTemplate(cluster)
-	if cluster.Spec.PodTemplate == nil || cluster.Spec.PodTemplate.Spec.Containers[0].Image != Image("3.7.1") {
-		t.Fatalf("the EtcdCluster should carry the template of the new version in its spec at once, got %+v", cluster.Spec.PodTemplate)
+	desired := mustTemplate(t, cluster)
+	if got := desired.Spec.Containers[0].Image; got != Image(EtcdImageRepository, "3.7.1") {
+		t.Fatalf("the template a member is built from should carry the image of the new version at once, got %q", got)
 	}
 	moved := 0
 	for _, member := range h.members(cluster) {
@@ -201,12 +213,12 @@ func TestVersionChangeMovesTheTemplateThroughTheMembers(t *testing.T) {
 			t.Fatalf("member %s should carry a template in its spec, got %+v", member.Name, member.Spec.PodTemplate)
 		}
 		switch member.Spec.PodTemplate.Spec.Containers[0].Image {
-		case Image("3.7.1"):
+		case Image(EtcdImageRepository, "3.7.1"):
 			moved++
 			if pod := h.pod(&member); pod != nil && pod.DeletionTimestamp.IsZero() {
 				t.Errorf("the Pod of %s, whose spec took the new template, should be deleting for the restart", member.Name)
 			}
-		case Image("3.7.0"):
+		case Image(EtcdImageRepository, "3.7.0"):
 			pod := h.pod(&member)
 			if pod == nil || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != h.podTemplateHashOf(cluster, member.Spec.PodTemplate) {
 				t.Errorf("member %s should still run a Pod made from its old template, got %+v", member.Name, pod)
@@ -227,7 +239,7 @@ func TestVersionChangeMovesTheTemplateThroughTheMembers(t *testing.T) {
 		if pod == nil {
 			t.Fatalf("member %s has no Pod", member.Name)
 		}
-		if pod.Spec.Containers[0].Image != Image("3.7.1") {
+		if pod.Spec.Containers[0].Image != Image(EtcdImageRepository, "3.7.1") {
 			t.Errorf("member %s should run the new image, got %s", member.Name, pod.Spec.Containers[0].Image)
 		}
 		if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.podTemplateHashOf(cluster, member.Spec.PodTemplate); got != want {
@@ -252,7 +264,7 @@ func TestEmptyMemberTemplateIsAdoptedWithoutRestartingItsPod(t *testing.T) {
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	adopted := h.storedMember(&members[0])
-	if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), adopted.Spec.PodTemplate) {
+	if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), adopted.Spec.PodTemplate) {
 		t.Fatalf("the member should be handed the template the cluster renders, got %+v", adopted.Spec.PodTemplate)
 	}
 	for _, d := range h.counter.deletes {
@@ -285,7 +297,7 @@ func TestEmptyMemberTemplateWithAnOldPodIsPatchedAndRolled(t *testing.T) {
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	rolled := h.storedMember(&members[0])
-	if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), rolled.Spec.PodTemplate) {
+	if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), rolled.Spec.PodTemplate) {
 		t.Fatalf("the member should be handed the template the cluster renders, got %+v", rolled.Spec.PodTemplate)
 	}
 	if pod := h.pod(rolled); pod != nil && pod.DeletionTimestamp.IsZero() {
@@ -900,8 +912,8 @@ func TestIncompatibleVersionLeavesMembersUntouchedAndReportsUpgradeBlocked(t *te
 			if len(after) != 3 {
 				t.Fatalf("the cluster should keep its 3 members, got %v", memberNames(after))
 			}
-			if cluster.Spec.PodTemplate == nil || cluster.Spec.PodTemplate.Spec.Containers[0].Image != Image(tc.version) {
-				t.Errorf("the cluster should carry the template of the version it asks for, got %+v", cluster.Spec.PodTemplate)
+			if template := mustTemplate(t, cluster); template.Spec.Containers[0].Image != Image(EtcdImageRepository, tc.version) {
+				t.Errorf("the cluster's template should carry the image of the version it asks for, got %+v", template)
 			}
 			for i := range after {
 				member := &after[i]
@@ -953,7 +965,7 @@ func TestOneMinorUpgradeRollsMembersOneByOne(t *testing.T) {
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	moved := 0
 	for _, member := range h.members(cluster) {
-		if member.Spec.PodTemplate != nil && member.Spec.PodTemplate.Spec.Containers[0].Image == Image("3.8.0") {
+		if member.Spec.PodTemplate != nil && member.Spec.PodTemplate.Spec.Containers[0].Image == Image(EtcdImageRepository, "3.8.0") {
 			moved++
 		}
 	}
@@ -963,12 +975,12 @@ func TestOneMinorUpgradeRollsMembersOneByOne(t *testing.T) {
 	cluster, members := h.settle(cluster)
 	for i := range members {
 		member := &members[i]
-		if member.Spec.PodTemplate == nil || member.Spec.PodTemplate.Spec.Containers[0].Image != Image("3.8.0") {
+		if member.Spec.PodTemplate == nil || member.Spec.PodTemplate.Spec.Containers[0].Image != Image(EtcdImageRepository, "3.8.0") {
 			t.Errorf("member %s should run the one minor newer version, got %+v", member.Name, member.Spec.PodTemplate)
 			continue
 		}
 		pod := h.pod(member)
-		if pod == nil || pod.Spec.Containers[0].Image != Image("3.8.0") {
+		if pod == nil || pod.Spec.Containers[0].Image != Image(EtcdImageRepository, "3.8.0") {
 			t.Errorf("member %s should run a Pod of 3.8.0, got %v", member.Name, pod)
 			continue
 		}
@@ -1025,8 +1037,9 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 3)
 	ctx := context.Background()
-	ownTemplate := PodTemplate(cluster)
-	ownTemplate.Spec.Containers[0].Image = Image("3.7.1")
+	ownTemplate := mustTemplate(t, cluster)
+	ownTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("3")}}
 	manual := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
 			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
@@ -1044,9 +1057,9 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 		t.Errorf("the template of the manual member should be kept as its user set it, got %+v", joined.Spec.PodTemplate)
 	}
 	pod := h.pod(joined)
-	if pod == nil || pod.Spec.Containers[0].Image != Image("3.7.1") {
-		t.Errorf("the Pod of the manual member should run the image of its own template, got %v", pod)
-	} else if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.podTemplateHashOf(cluster, ownTemplate); got != want {
+	if pod == nil || pod.Spec.Containers[0].Resources.Limits.Cpu().String() != "3" {
+		t.Errorf("the Pod of the manual member should run with the resources of its own template, got %v", pod)
+	} else if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.effectivePodTemplateHashOf(cluster, ownTemplate); got != want {
 		t.Errorf("the Pod of the manual member should carry the hash of its own template, got %q want %q", got, want)
 	}
 	wantEndpoints := []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-1"), ClientURL(cluster, "east-2"), ClientURL(cluster, "east-3")}
@@ -1057,7 +1070,8 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 	// A user edit of the manual member's template restarts its Pod from it.
 	edited := joined.DeepCopy()
 	edited.Spec.PodTemplate = ownTemplate.DeepCopy()
-	edited.Spec.PodTemplate.Spec.Containers[0].Image = Image("3.7.2")
+	edited.Spec.PodTemplate.Spec.Containers[0].Resources = corev1.ResourceRequirements{
+		Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("4")}}
 	if err := h.client.Update(ctx, edited); err != nil {
 		t.Fatalf("editing the manual member: %v", err)
 	}
@@ -1067,9 +1081,9 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 		t.Errorf("the edited template of the manual member should be kept, got %+v", joined.Spec.PodTemplate)
 	}
 	pod = h.pod(joined)
-	if pod == nil || pod.Spec.Containers[0].Image != Image("3.7.2") {
+	if pod == nil || pod.Spec.Containers[0].Resources.Limits.Cpu().String() != "4" {
 		t.Errorf("the Pod of the manual member should be restarted from the edited template, got %v", pod)
-	} else if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.podTemplateHashOf(cluster, joined.Spec.PodTemplate); got != want {
+	} else if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.effectivePodTemplateHashOf(cluster, joined.Spec.PodTemplate); got != want {
 		t.Errorf("the Pod of the manual member should carry the hash of the edited template, got %q want %q", got, want)
 	}
 
@@ -1109,7 +1123,7 @@ func TestManualMemberWithoutATemplateTakesTheClusterTemplate(t *testing.T) {
 		t.Fatalf("the manual member should join the cluster, got %v", memberNames(members))
 	}
 	joined := h.storedMember(manual)
-	if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), joined.Spec.PodTemplate) {
+	if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), joined.Spec.PodTemplate) {
 		t.Errorf("a manual member without a template should take the template the cluster renders, got %+v", joined.Spec.PodTemplate)
 	}
 	wantEndpoints := []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-1")}

@@ -12,14 +12,18 @@ import (
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
 
-// EtcdImageRepository is the repository of the image every member runs,
-// tagged with the version of its EtcdCluster. The tag Kubernetes names for
-// etcd, 3.7.0-0, is the one kubeadm pulls, so a kind node holds it already.
+// EtcdImageRepository is the repository a member runs from unless the
+// EtcdCluster names another. The tag Kubernetes names for etcd, 3.7.0-0, is
+// the one kubeadm pulls, so a kind node holds it already.
 const EtcdImageRepository = "registry.k8s.io/etcd"
 
-// Image returns the image of the etcd version: the repository at the tag the
-// spec names.
-func Image(version string) string { return EtcdImageRepository + ":" + version }
+// Image returns the image of the etcd version in the repository: the tag is
+// the version the spec names.
+func Image(repository, version string) string { return repository + ":" + version }
+
+// ClaimName returns the name of the claim of a member from a claim template:
+// <template>-<member>.
+func ClaimName(template, member string) string { return template + "-" + member }
 
 // The suffixes of the names of the objects an EtcdCluster owns, each appended
 // to its name, and of the claim of a member.
@@ -33,7 +37,6 @@ const (
 	peerSuffix          = "-peer"
 	serverSuffix        = "-server"
 	adminSuffix         = "-admin"
-	dataSuffix          = "-data"
 )
 
 // The ports of an etcd member: peers on 2380, clients on 2379.

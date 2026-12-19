@@ -6,9 +6,22 @@ metadata:
   name: cluster-sample-etcd
   namespace: etcd-operator-system
 spec:
+  repository: registry.k8s.io/etcd
   version: 3.7.0-0
-  storage:
-    size: 1Gi
+  volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+  podTemplate:
+    spec:
+      containers:
+        - name: etcd
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
   ca:
     issuerRef:
       name: cluster-ca

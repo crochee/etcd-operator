@@ -64,7 +64,7 @@ func (h *harness) createCluster(name, spec string) *etcdv1alpha1.EtcdCluster {
 	h.t.Helper()
 	ctx := context.Background()
 	namespace := newNamespace(h.t, h.client)
-	if err := h.client.Create(ctx, newUnstructured(h.t, "EtcdCluster", namespace, name, spec)); err != nil {
+	if err := h.client.Create(ctx, newClusterUnstructured(h.t, namespace, name, spec)); err != nil {
 		h.t.Fatalf("creating EtcdCluster %s/%s: %v", namespace, name, err)
 	}
 	cluster := h.storedCluster(namespace, name)
@@ -147,7 +147,7 @@ func (h *harness) pod(member *etcdv1alpha1.EtcdMember) *corev1.Pod {
 func (h *harness) claim(member *etcdv1alpha1.EtcdMember) *corev1.PersistentVolumeClaim {
 	h.t.Helper()
 	claim := &corev1.PersistentVolumeClaim{}
-	err := h.client.Get(context.Background(), client.ObjectKey{Namespace: member.Namespace, Name: member.Name + dataSuffix}, claim)
+	err := h.client.Get(context.Background(), client.ObjectKey{Namespace: member.Namespace, Name: dataClaimName(member)}, claim)
 	if apierrors.IsNotFound(err) {
 		return nil
 	}
@@ -345,7 +345,7 @@ func (h *harness) settleMembers(cluster *etcdv1alpha1.EtcdCluster, want int) (*e
 // readyCluster creates an EtcdCluster and settles it.
 func (h *harness) readyCluster(name string, replicas int) (*etcdv1alpha1.EtcdCluster, []etcdv1alpha1.EtcdMember) {
 	h.t.Helper()
-	cluster := h.createCluster(name, fmt.Sprintf(`{"version": "3.7.0", "replicas": %d, "storage": {"size": "1Gi"}}`, replicas))
+	cluster := h.createCluster(name, fmt.Sprintf(`{"version": "3.7.0", "replicas": %d}`, replicas))
 	return h.settle(cluster)
 }
 

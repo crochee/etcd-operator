@@ -45,11 +45,7 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "e2e", Namespace: namespace},
-		Spec: etcdv1alpha1.EtcdClusterSpec{
-			Version:  "3.7.0-0",
-			Replicas: 3,
-			Storage:  etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")},
-		},
+		Spec:       e2eClusterSpec("3.7.0-0", 3),
 	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
@@ -181,11 +177,7 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "manual", Namespace: namespace},
-		Spec: etcdv1alpha1.EtcdClusterSpec{
-			Version:  "3.7.0-0",
-			Replicas: 1,
-			Storage:  etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")},
-		},
+		Spec:       e2eClusterSpec("3.7.0-0", 1),
 	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
@@ -230,6 +222,28 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	}
 	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "manual-9"}, &corev1.Pod{}); err != nil {
 		t.Errorf("the Pod of the hand-made member should exist: %v", err)
+	}
+}
+
+// e2eClusterSpec is the spec of the clusters of the e2e: the etcd image
+// repository and version, the data claim template and a Pod template with
+// the etcd container the operator overlays.
+func e2eClusterSpec(version string, replicas int32) etcdv1alpha1.EtcdClusterSpec {
+	return etcdv1alpha1.EtcdClusterSpec{
+		Repository: "registry.k8s.io/etcd", Version: version, Replicas: replicas,
+		VolumeClaimTemplates: []etcdv1alpha1.EtcdClaimTemplate{{
+			Name: "data",
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				},
+			},
+		}},
+		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      "etcd",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+		}}}},
 	}
 }
 

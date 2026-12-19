@@ -8,7 +8,6 @@ import (
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -24,9 +23,9 @@ func TestEtcdClusterSnapshotIsImmutableAndPausedToggles(t *testing.T) {
 	ctx := context.Background()
 	namespace := newNamespace(t, c)
 	snapshot := `{"s3": {"bucket": "backups", "key": "etcd/db-1", "credentialsSecret": {"name": "s3-creds"}}}`
-	withSnapshot := `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": ` + snapshot + `}`
+	withSnapshot := `{"version": "3.7.0", "snapshot": ` + snapshot + `}`
 
-	cluster := newUnstructured(t, "EtcdCluster", namespace, objectName(t), withSnapshot)
+	cluster := newClusterUnstructured(t, namespace, objectName(t), withSnapshot)
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster with a snapshot: %v", err)
 	}
@@ -41,11 +40,11 @@ func TestEtcdClusterSnapshotIsImmutableAndPausedToggles(t *testing.T) {
 	}
 
 	// Adding or changing a snapshot later is refused.
-	withoutSnapshot := newUnstructured(t, "EtcdCluster", namespace, cluster.GetName(), etcdClusterSpec)
+	withoutSnapshot := newClusterUnstructured(t, namespace, cluster.GetName(), etcdClusterSpec)
 	for name, spec := range map[string]any{
 		"removing the snapshot": withoutSnapshot.Object["spec"],
-		"changing the key": newUnstructured(t, "EtcdCluster", namespace, cluster.GetName(),
-			`{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {"s3": {"bucket": "backups", "key": "etcd/db-2", "credentialsSecret": {"name": "s3-creds"}}}}`).Object["spec"],
+		"changing the key": newClusterUnstructured(t, namespace, cluster.GetName(),
+			`{"version": "3.7.0", "snapshot": {"s3": {"bucket": "backups", "key": "etcd/db-2", "credentialsSecret": {"name": "s3-creds"}}}}`).Object["spec"],
 	} {
 		t.Run(name, func(t *testing.T) {
 			stored := unstructuredOf("EtcdCluster", namespace, cluster.GetName())
@@ -61,11 +60,11 @@ func TestEtcdClusterSnapshotIsImmutableAndPausedToggles(t *testing.T) {
 	}
 
 	// Adding a snapshot to an existing cluster is refused too.
-	plain := newUnstructured(t, "EtcdCluster", namespace, objectName(t)+"-p", etcdClusterSpec)
+	plain := newClusterUnstructured(t, namespace, objectName(t)+"-p", etcdClusterSpec)
 	if err := c.Create(ctx, plain); err != nil {
 		t.Fatalf("creating an EtcdCluster without a snapshot: %v", err)
 	}
-	plain.Object["spec"] = newUnstructured(t, "EtcdCluster", namespace, plain.GetName(), withSnapshot).Object["spec"]
+	plain.Object["spec"] = newClusterUnstructured(t, namespace, plain.GetName(), withSnapshot).Object["spec"]
 	if err := c.Update(ctx, plain); !slices.Contains(invalidFields(t, err), "spec.snapshot") {
 		t.Errorf("adding a snapshot after creation should be refused blaming spec.snapshot, got %v", err)
 	}
@@ -86,14 +85,14 @@ func TestEtcdClusterRejectsInvalidSnapshot(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
 	for _, tc := range []struct{ name, spec, field string }{
-		{"no s3", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {}}`, "spec.snapshot.s3"},
-		{"no bucket", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {"s3": {"key": "db", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.bucket"},
-		{"no key", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {"s3": {"bucket": "b", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.key"},
-		{"no credentials", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {"s3": {"bucket": "b", "key": "k"}}}`, "spec.snapshot.s3.credentialsSecret"},
-		{"a plain http endpoint", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "snapshot": {"s3": {"bucket": "b", "key": "k", "endpoint": "http://s3.example.com", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.endpoint"},
+		{"no s3", `{"version": "3.7.0", "snapshot": {}}`, "spec.snapshot.s3"},
+		{"no bucket", `{"version": "3.7.0", "snapshot": {"s3": {"key": "db", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.bucket"},
+		{"no key", `{"version": "3.7.0", "snapshot": {"s3": {"bucket": "b", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.key"},
+		{"no credentials", `{"version": "3.7.0", "snapshot": {"s3": {"bucket": "b", "key": "k"}}}`, "spec.snapshot.s3.credentialsSecret"},
+		{"a plain http endpoint", `{"version": "3.7.0", "snapshot": {"s3": {"bucket": "b", "key": "k", "endpoint": "http://s3.example.com", "credentialsSecret": {"name": "c"}}}}`, "spec.snapshot.s3.endpoint"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := c.Create(context.Background(), newUnstructured(t, "EtcdCluster", namespace, objectName(t), tc.spec))
+			err := c.Create(context.Background(), newClusterUnstructured(t, namespace, objectName(t), tc.spec))
 			if !slices.Contains(invalidFields(t, err), tc.field) {
 				t.Errorf("the API server should blame %q for spec %s, got %v", tc.field, tc.spec, err)
 			}
@@ -109,8 +108,7 @@ func TestEtcdClusterStatusKeepsClusterIDAndMaintenance(t *testing.T) {
 	namespace := newNamespace(t, c)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec: etcdv1alpha1.EtcdClusterSpec{Version: "3.7.0",
-			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")}},
+		Spec:       testClusterSpec(),
 	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster: %v", err)
@@ -183,10 +181,12 @@ func TestClusterTemplateAndEndpoints(t *testing.T) {
 			Name: "etcd", Image: "registry.k8s.io/etcd:3.7.0", Args: []string{"--name", "$(POD_NAME)"},
 		}}},
 	}
+	spec := testClusterSpec()
+	spec.Version = "3.7.0"
+	spec.PodTemplate = template
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec: etcdv1alpha1.EtcdClusterSpec{Version: "3.7.0",
-			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")}, PodTemplate: template},
+		Spec:       spec,
 	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster: %v", err)
@@ -236,8 +236,8 @@ func TestClusterTemplateAndEndpoints(t *testing.T) {
 func TestTheDedicatedSampleIsAccepted(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
-	cluster := newUnstructured(t, "EtcdCluster", namespace, objectName(t),
-		`{"version": "3.7.0-0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "cluster-ca"}}}`)
+	cluster := newClusterUnstructured(t, namespace, objectName(t),
+		`{"version": "3.7.0-0", "ca": {"issuerRef": {"name": "cluster-ca"}}}`)
 	if err := c.Create(context.Background(), cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster with an issuerRef: %v", err)
 	}

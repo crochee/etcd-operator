@@ -208,6 +208,47 @@ func newNamespace(t *testing.T, c client.Client) string {
 	return name
 }
 
+// withClusterDefaults fills in the spec fields every cluster of the tests
+// carries unless the spec names its own: the repository, the data claim
+// template and a Pod template with the etcd container.
+func withClusterDefaults(t *testing.T, spec string) string {
+	t.Helper()
+	var parsed map[string]any
+	if err := json.Unmarshal([]byte(spec), &parsed); err != nil {
+		t.Fatalf("test bug: spec %q is not JSON: %v", spec, err)
+	}
+	if _, ok := parsed["repository"]; !ok {
+		parsed["repository"] = EtcdImageRepository
+	}
+	if _, ok := parsed["volumeClaimTemplates"]; !ok {
+		parsed["volumeClaimTemplates"] = []any{map[string]any{
+			"name": "data",
+			"spec": map[string]any{
+				"accessModes": []any{"ReadWriteOnce"},
+				"resources":   map[string]any{"requests": map[string]any{"storage": "1Gi"}},
+			},
+		}}
+	}
+	if _, ok := parsed["podTemplate"]; !ok {
+		parsed["podTemplate"] = map[string]any{
+			"spec": map[string]any{"containers": []any{map[string]any{"name": "etcd"}}},
+		}
+	}
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		t.Fatalf("test bug: encoding the spec %q: %v", spec, err)
+	}
+	return string(out)
+}
+
+// newClusterUnstructured builds an EtcdCluster from spec with the fields
+// every test cluster carries unless the spec names them: repository, the data
+// claim template and a Pod template with the etcd container.
+func newClusterUnstructured(t *testing.T, namespace, name, spec string) *unstructured.Unstructured {
+	t.Helper()
+	return newUnstructured(t, "EtcdCluster", namespace, name, withClusterDefaults(t, spec))
+}
+
 // invalidFields returns the fields an admission error blames, failing the test
 // when the error is not an Invalid one.
 func invalidFields(t *testing.T, err error) []string {

@@ -21,7 +21,7 @@ _Avoid_: slot, index
 _Avoid_: root password, admin key
 
 **Pod template**:
-`EtcdCluster.spec.podTemplate` 是期望模板：controller 每轮按 spec 渲染（paused 也渲染），仅在与渲染结果不同时 patch，属于 controller 维护的字段，不是用户输入；`EtcdMember.spec.podTemplate` 是该成员当前 Pod 的模板——`MemberPod` 只用它加成员身份构造 Pod，从不用集群期望模板直接建 Pod，成员 spec 也是 controller 写的（手工成员例外，见 **Manual member**）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群期望模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐（Pod 的 hash 注解等于当前 hash 时只补 spec 不重启，否则补齐并滚动）。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是模板 JSON、证书 Secret 与信任包的哈希。
+`EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command/args、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），叠加是幂等的，成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
 
 **Manual member**:

@@ -244,6 +244,17 @@ func (p *pass) podHash() string {
 	return p.hash
 }
 
+// memberHash returns what a Pod built from the template in the spec of member
+// is annotated with: the template with what the protocol requires overlaid,
+// the Secrets and the trust bundle.
+func (p *pass) memberHash(member *etcdv1alpha1.EtcdMember) (string, error) {
+	template, err := overlayTemplate(p.cluster, member.Spec.PodTemplate)
+	if err != nil {
+		return "", err
+	}
+	return TemplateHash(template, p.secrets, p.trustBundle), nil
+}
+
 // loadTrustBundle reads the trust bundle ConfigMap the members mount.
 func (p *pass) loadTrustBundle(ctx context.Context) error {
 	bundle := &corev1.ConfigMap{}

@@ -11,7 +11,6 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
@@ -25,7 +24,7 @@ import (
 // CRDs as the API server enforces it: defaults, validation, immutability, the
 // status subresource and what kubectl prints.
 
-const etcdClusterSpec = `{"version": "3.7.0", "storage": {"size": "1Gi"}}`
+const etcdClusterSpec = `{"version": "3.7.0"}`
 
 func TestEtcdClusterCRDShape(t *testing.T) {
 	crd := servedCRD(t, "etcdclusters.etcd.crochee.io")
@@ -141,26 +140,25 @@ func TestEtcdClusterRejectsInvalidSpec(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
 	for _, tc := range []struct{ name, spec, field string }{
-		{"no version", `{"storage": {"size": "1Gi"}}`, "spec.version"},
-		{"a version with a v", `{"version": "v3.7.0", "storage": {"size": "1Gi"}}`, "spec.version"},
-		{"two version numbers", `{"version": "3.7", "storage": {"size": "1Gi"}}`, "spec.version"},
-		{"a floating tag", `{"version": "latest", "storage": {"size": "1Gi"}}`, "spec.version"},
-		{"four version numbers", `{"version": "3.7.0.1", "storage": {"size": "1Gi"}}`, "spec.version"},
-		{"even replicas", `{"version": "3.7.0", "replicas": 2, "storage": {"size": "1Gi"}}`, "spec.replicas"},
-		{"four replicas", `{"version": "3.7.0", "replicas": 4, "storage": {"size": "1Gi"}}`, "spec.replicas"},
-		{"zero replicas", `{"version": "3.7.0", "replicas": 0, "storage": {"size": "1Gi"}}`, "spec.replicas"},
-		{"nine replicas", `{"version": "3.7.0", "replicas": 9, "storage": {"size": "1Gi"}}`, "spec.replicas"},
-		{"a fraction of a member", `{"version": "3.7.0", "replicas": 1.5, "storage": {"size": "1Gi"}}`, "spec.replicas"},
-		{"no storage", `{"version": "3.7.0"}`, "spec.storage"},
-		{"storage without a size", `{"version": "3.7.0", "storage": {"storageClassName": "fast"}}`, "spec.storage.size"},
-		{"a size that is no quantity", `{"version": "3.7.0", "storage": {"size": "a lot"}}`, "spec.storage.size"},
-		{"an Issuer name with a capital", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "Cluster-CA"}}}`, "spec.ca.issuerRef.name"},
-		{"an Issuer name that is empty", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": ""}}}`, "spec.ca.issuerRef.name"},
-		{"a CA rotation that is not a duration", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"rotateBefore": "soon"}}`, "spec.ca.rotateBefore"},
-		{"a CA rotation that is not positive", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"rotateBefore": "0s"}}`, "spec"},
+		{"no version", `{}`, "spec.version"},
+		{"a version with a v", `{"version": "v3.7.0"}`, "spec.version"},
+		{"two version numbers", `{"version": "3.7"}`, "spec.version"},
+		{"a floating tag", `{"version": "latest"}`, "spec.version"},
+		{"four version numbers", `{"version": "3.7.0.1"}`, "spec.version"},
+		{"even replicas", `{"version": "3.7.0", "replicas": 2}`, "spec.replicas"},
+		{"four replicas", `{"version": "3.7.0", "replicas": 4}`, "spec.replicas"},
+		{"zero replicas", `{"version": "3.7.0", "replicas": 0}`, "spec.replicas"},
+		{"nine replicas", `{"version": "3.7.0", "replicas": 9}`, "spec.replicas"},
+		{"a fraction of a member", `{"version": "3.7.0", "replicas": 1.5}`, "spec.replicas"},
+		{"no claim template named data", `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "fast", "spec": {}}]}`, "spec.volumeClaimTemplates"},
+		{"a claim template with a capital", `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "Data", "spec": {}}]}`, "spec.volumeClaimTemplates[0].name"},
+		{"an Issuer name with a capital", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "Cluster-CA"}}}`, "spec.ca.issuerRef.name"},
+		{"an Issuer name that is empty", `{"version": "3.7.0", "ca": {"issuerRef": {"name": ""}}}`, "spec.ca.issuerRef.name"},
+		{"a CA rotation that is not a duration", `{"version": "3.7.0", "ca": {"rotateBefore": "soon"}}`, "spec.ca.rotateBefore"},
+		{"a CA rotation that is not positive", `{"version": "3.7.0", "ca": {"rotateBefore": "0s"}}`, "spec"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			err := c.Create(context.Background(), newUnstructured(t, "EtcdCluster", namespace, objectName(t), tc.spec))
+			err := c.Create(context.Background(), newClusterUnstructured(t, namespace, objectName(t), tc.spec))
 			if !slices.Contains(invalidFields(t, err), tc.field) {
 				t.Errorf("the API server should blame %q for spec %s", tc.field, tc.spec)
 			}
@@ -177,7 +175,7 @@ func TestEtcdClusterRejectsNamesTooLongForItsMembers(t *testing.T) {
 		length   int
 		accepted bool
 	}{{53, true}, {54, false}} {
-		cluster := newUnstructured(t, "EtcdCluster", namespace, strings.Repeat("e", tc.length), etcdClusterSpec)
+		cluster := newClusterUnstructured(t, namespace, strings.Repeat("e", tc.length), etcdClusterSpec)
 		err := c.Create(context.Background(), cluster)
 		if tc.accepted && err != nil {
 			t.Fatalf("a name of %d characters should be accepted, got %v", tc.length, err)
@@ -192,17 +190,17 @@ func TestEtcdClusterKeepsExplicitValues(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
 	for _, tc := range []struct{ name, spec string }{
-		{"one member", `{"version": "3.7.0", "replicas": 1, "storage": {"size": "1Gi"}}`},
-		{"five members", `{"version": "3.7.0", "replicas": 5, "storage": {"size": "1Gi"}}`},
-		{"seven members", `{"version": "3.7.0", "replicas": 7, "storage": {"size": "1Gi"}}`},
-		{"a tag the way kubeadm pulls it", `{"version": "3.7.0-0", "storage": {"size": "1Gi"}}`},
-		{"a storage class", `{"version": "3.7.0", "storage": {"size": "10Gi", "storageClassName": "fast"}}`},
-		{"a size in bytes", `{"version": "3.7.0", "storage": {"size": 1073741824}}`},
-		{"an Issuer of its own", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "cluster-ca"}}}`},
-		{"resources", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "resources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"cpu": "1", "memory": "2Gi"}}}`},
+		{"one member", `{"version": "3.7.0", "replicas": 1}`},
+		{"five members", `{"version": "3.7.0", "replicas": 5}`},
+		{"seven members", `{"version": "3.7.0", "replicas": 7}`},
+		{"a tag the way kubeadm pulls it", `{"version": "3.7.0-0"}`},
+		{"a repository of its own", `{"version": "3.7.0", "repository": "example.com/etcd"}`},
+		{"a claim template of a storage class", `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "data", "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "fast", "resources": {"requests": {"storage": "10Gi"}}}}]}`},
+		{"an Issuer of its own", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "cluster-ca"}}}`},
+		{"a pod template of its own", `{"version": "3.7.0", "podTemplate": {"spec": {"containers": [{"name": "etcd", "resources": {"limits": {"cpu": "2"}}}]}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := newUnstructured(t, "EtcdCluster", namespace, objectName(t), tc.spec)
+			cluster := newClusterUnstructured(t, namespace, objectName(t), tc.spec)
 			if err := c.Create(context.Background(), cluster); err != nil {
 				t.Fatalf("creating an EtcdCluster with spec %s: %v", tc.spec, err)
 			}
@@ -220,10 +218,10 @@ func TestEtcdClusterKeepsExplicitValues(t *testing.T) {
 	}
 }
 
-// The CA and the storage of an EtcdCluster are what its members were started
+// The CA and the claims of an EtcdCluster are what its members were started
 // with: neither can change once the EtcdCluster exists. Everything else is
 // free to change.
-func TestEtcdClusterKeepsItsCAAndStorage(t *testing.T) {
+func TestEtcdClusterKeepsItsCAAndClaimTemplates(t *testing.T) {
 	c := newClient(t, nil)
 	ctx := context.Background()
 	namespace := newNamespace(t, c)
@@ -231,20 +229,20 @@ func TestEtcdClusterKeepsItsCAAndStorage(t *testing.T) {
 		name, from, to, field string
 		refused               bool
 	}{
-		{"a smaller size", etcdClusterSpec, `{"version": "3.7.0", "storage": {"size": "2Gi"}}`, "spec.storage", true},
-		{"a storage class", etcdClusterSpec, `{"version": "3.7.0", "storage": {"size": "1Gi", "storageClassName": "fast"}}`, "spec.storage", true},
-		{"another Issuer", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "a"}}}`,
-			`{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "b"}}}`, "spec.ca", true},
-		{"no Issuer after one", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "a"}}}`, etcdClusterSpec, "spec.ca", true},
-		{"an Issuer after none", etcdClusterSpec, `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "a"}}}`, "spec.ca", true},
-		{"a rotation policy after none", etcdClusterSpec, `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"rotateBefore": "720h"}}`, "", false},
-		{"a rotation policy after one", `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "a"}}}`, `{"version": "3.7.0", "storage": {"size": "1Gi"}, "ca": {"issuerRef": {"name": "a"}, "rotateBefore": "720h"}}`, "", false},
-		{"another version", etcdClusterSpec, `{"version": "3.7.1", "storage": {"size": "1Gi"}}`, "", false},
-		{"more replicas", etcdClusterSpec, `{"version": "3.7.0", "replicas": 5, "storage": {"size": "1Gi"}}`, "", false},
-		{"resources", etcdClusterSpec, `{"version": "3.7.0", "storage": {"size": "1Gi"}, "resources": {"requests": {"cpu": "200m"}}}`, "", false},
+		{"a bigger size", etcdClusterSpec, `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "data", "spec": {"accessModes": ["ReadWriteOnce"], "resources": {"requests": {"storage": "2Gi"}}}}]}`, "spec.volumeClaimTemplates", true},
+		{"a storage class", etcdClusterSpec, `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "data", "spec": {"accessModes": ["ReadWriteOnce"], "storageClassName": "fast", "resources": {"requests": {"storage": "1Gi"}}}}]}`, "spec.volumeClaimTemplates", true},
+		{"another Issuer", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}}}`,
+			`{"version": "3.7.0", "ca": {"issuerRef": {"name": "b"}}}`, "spec.ca", true},
+		{"no Issuer after one", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}}}`, etcdClusterSpec, "spec.ca", true},
+		{"an Issuer after none", etcdClusterSpec, `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}}}`, "spec.ca", true},
+		{"a rotation policy after none", etcdClusterSpec, `{"version": "3.7.0", "ca": {"rotateBefore": "720h"}}`, "", false},
+		{"a rotation policy after one", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}}}`, `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}, "rotateBefore": "720h"}}`, "", false},
+		{"another version", etcdClusterSpec, `{"version": "3.7.1"}`, "", false},
+		{"more replicas", etcdClusterSpec, `{"version": "3.7.0", "replicas": 5}`, "", false},
+		{"a pod template", etcdClusterSpec, `{"version": "3.7.0", "podTemplate": {"spec": {"containers": [{"name": "etcd", "resources": {"limits": {"cpu": "2"}}}]}}}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := newUnstructured(t, "EtcdCluster", namespace, objectName(t), tc.from)
+			cluster := newClusterUnstructured(t, namespace, objectName(t), tc.from)
 			if err := c.Create(ctx, cluster); err != nil {
 				t.Fatalf("creating an EtcdCluster with spec %s: %v", tc.from, err)
 			}
@@ -253,7 +251,7 @@ func TestEtcdClusterKeepsItsCAAndStorage(t *testing.T) {
 			if err := c.Get(ctx, key, stored); err != nil {
 				t.Fatalf("reading the EtcdCluster back: %v", err)
 			}
-			stored.Object["spec"] = newUnstructured(t, "EtcdCluster", namespace, cluster.GetName(), tc.to).Object["spec"]
+			stored.Object["spec"] = newClusterUnstructured(t, namespace, cluster.GetName(), tc.to).Object["spec"]
 			err := c.Update(ctx, stored)
 			switch {
 			case tc.refused && !slices.Contains(invalidFields(t, err), tc.field):
@@ -272,7 +270,10 @@ func TestEtcdClusterStatusIsASubresource(t *testing.T) {
 	c := newClient(t, nil)
 	ctx := context.Background()
 	namespace := newNamespace(t, c)
-	cluster := newUnstructured(t, "EtcdCluster", namespace, objectName(t), etcdClusterSpec)
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
+		Spec:       testClusterSpec(),
+	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster: %v", err)
 	}
@@ -315,7 +316,7 @@ func TestEtcdClusterColumnsAsKubectlPrintsThem(t *testing.T) {
 	namespace := newNamespace(t, c)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
-		Spec:       etcdv1alpha1.EtcdClusterSpec{Version: "3.7.0", Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")}},
+		Spec:       testClusterSpec(),
 	}
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating an EtcdCluster: %v", err)

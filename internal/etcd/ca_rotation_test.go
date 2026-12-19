@@ -13,7 +13,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -373,9 +372,9 @@ func (h *harness) createRotationCluster() *etcdv1alpha1.EtcdCluster {
 	namespace := newNamespace(h.t, h.client)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: objectName(h.t), Namespace: namespace},
-		Spec: etcdv1alpha1.EtcdClusterSpec{Version: "3.7.0",
-			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")}},
+		Spec:       testClusterSpec(),
 	}
+	cluster.Spec.Version = "3.7.0"
 	if err := h.client.Create(context.Background(), cluster); err != nil {
 		h.t.Fatalf("creating EtcdCluster %s/%s: %v", namespace, cluster.Name, err)
 	}

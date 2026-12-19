@@ -2,7 +2,6 @@ package v1alpha1
 
 import (
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -289,17 +288,19 @@ type EtcdCASpec struct {
 	RotateBefore *metav1.Duration `json:"rotateBefore,omitempty"`
 }
 
-// EtcdClusterStorage is the claim every member keeps its data on.
-type EtcdClusterStorage struct {
-	// Size is how much data every member may keep, such as 1Gi.
-	Size resource.Quantity `json:"size"`
-
-	// StorageClassName is the StorageClass the claims are asked from. Left
-	// out, the default StorageClass of the cluster.
+// EtcdClaimTemplate is a claim every member keeps: one claim per template
+// per member, named <name>-<member>. The template named data is the claim
+// etcd keeps its data on: the operator mounts it at the data directory.
+type EtcdClaimTemplate struct {
+	// Name is the name of the template, the name its volume carries in the
+	// Pod, and the prefix of the claim of every member.
 	// +kubebuilder:validation:MinLength=1
-	// +kubebuilder:validation:MaxLength=253
-	// +optional
-	StorageClassName *string `json:"storageClassName,omitempty"`
+	// +kubebuilder:validation:MaxLength=47
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	Name string `json:"name"`
+
+	// Spec is the claim the members ask for.
+	Spec corev1.PersistentVolumeClaimSpec `json:"spec"`
 }
 
 // EtcdS3Snapshot names one snapshot object in an S3-compatible bucket. It is
@@ -355,9 +356,17 @@ type EtcdSnapshotSpec struct {
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.ca) && has(oldSelf.ca.issuerRef)) == (has(self.ca) && has(self.ca.issuerRef))",fieldPath=.ca,message="ca.issuerRef cannot be added or removed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.issuerRef) || (has(oldSelf.ca) && has(oldSelf.ca.issuerRef) && oldSelf.ca.issuerRef == self.ca.issuerRef)",fieldPath=.ca,message="ca.issuerRef cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.rotateBefore) || duration(self.ca.rotateBefore) > duration('0s')",message="ca.rotateBefore must be positive"
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.storage) || (has(self.storage) && oldSelf.storage == self.storage)",fieldPath=.storage,message="storage cannot be changed once the EtcdCluster is created"
+// +kubebuilder:validation:XValidation:rule="self.volumeClaimTemplates.exists(x, x.name == 'data')",fieldPath=.volumeClaimTemplates,message="volumeClaimTemplates must hold a template named data: the claim etcd keeps its data on"
+// +kubebuilder:validation:XValidation:rule="has(oldSelf.volumeClaimTemplates) && oldSelf.volumeClaimTemplates == self.volumeClaimTemplates",fieldPath=.volumeClaimTemplates,message="volumeClaimTemplates cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.snapshot) == has(self.snapshot) && (!has(self.snapshot) || oldSelf.snapshot == self.snapshot)",fieldPath=.snapshot,message="snapshot cannot be added, removed or changed once the EtcdCluster is created"
 type EtcdClusterSpec struct {
+	// Repository is the image repository of etcd every member runs, such as
+	// registry.k8s.io/etcd. The image of the etcd container is
+	// <repository>:<version>: it replaces whatever image the template names.
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	Repository string `json:"repository"`
+
 	// Version is the etcd version every member runs, as the tag of its image:
 	// 3.7.0, or 3.7.0-0 the way Kubernetes names its own. Changing it rolls
 	// the members one at a time.
@@ -377,14 +386,12 @@ type EtcdClusterSpec struct {
 	// +optional
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// Storage is the claim every member keeps its data on.
-	Storage EtcdClusterStorage `json:"storage"`
-
-	// Resources are what every member asks for. Left out, etcd's own
-	// requests and limits apply.
-	// +kubebuilder:default={}
-	// +optional
-	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+	// VolumeClaimTemplates are the claims every member keeps its data on: one
+	// claim per template per member, named <name>-<member>. The one named
+	// data is mounted in the etcd container at its data directory. It cannot
+	// change once the EtcdCluster is created.
+	// +kubebuilder:validation:MinItems=1
+	VolumeClaimTemplates []EtcdClaimTemplate `json:"volumeClaimTemplates"`
 
 	// CA says who signs the certificates of the EtcdCluster. Left out, the
 	// operator builds a CA of the EtcdCluster's own.
@@ -402,13 +409,14 @@ type EtcdClusterSpec struct {
 	// +optional
 	Snapshot *EtcdSnapshotSpec `json:"snapshot,omitempty"`
 
-	// PodTemplate is the Pod template the EtcdCluster needs now, rendered by
-	// the operator from the spec: version, resources, affinity, probes and the
-	// certificates the members mount. It is the operator's field, not a user
-	// input: a user changes version or resources and the operator keeps this
-	// current. Each EtcdMember hands the template in its own spec to its Pod.
-	// +optional
-	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate,omitempty"`
+	// PodTemplate is the Pod every member is built from, the user's input:
+	// it has to hold a container named etcd. The operator overlays what the
+	// etcd protocol requires: the image of the etcd container
+	// (<repository>:<version>), its command and flags, the certificate
+	// volumes and mounts and the claims of spec.volumeClaimTemplates; the
+	// rest (resources, probes, affinity, other volumes and containers) is the
+	// user's. Each EtcdMember hands the template in its own spec to its Pod.
+	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate"`
 }
 
 // EtcdClusterMember reports one member of the etcd cluster as the protocol

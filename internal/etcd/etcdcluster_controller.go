@@ -22,7 +22,6 @@ package etcd
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -36,7 +35,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -156,14 +154,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if _, err := ensureFinalizer(ctx, r.Client, &cluster, etcdv1alpha1.EtcdClusterFinalizer); err != nil {
 		return ctrl.Result{}, fmt.Errorf("adding the finalizer to EtcdCluster %s: %w", cluster.Name, err)
 	}
-	// The template every member is started from is rendered from the spec on
-	// every pass, paused or not. The cluster carries it in its spec as the
-	// desired template; each member carries the one its Pod runs in its own
-	// spec.
-	template := PodTemplate(&cluster)
-	if err := r.ensureClusterTemplate(ctx, &cluster, template); err != nil {
-		return ctrl.Result{}, err
-	}
 	status := etcdv1alpha1.EtcdClusterStatus{
 		ObservedGeneration: cluster.Generation,
 		Endpoint:           ClientServiceURL(&cluster),
@@ -176,6 +166,13 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Maintenance:        cluster.Status.Maintenance.DeepCopy(),
 		Members:            slices.Clone(cluster.Status.Members),
 	}
+	// The template every member is built from is the user's Pod template
+	// with what the etcd protocol requires overlaid; each member carries the
+	// one its Pod runs in its own spec.
+	template, err := EffectiveTemplate(&cluster)
+	if err != nil {
+		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
+	}
 	p := &pass{
 		r:        r,
 		cluster:  &cluster,
@@ -186,35 +183,6 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		now:      r.now(),
 	}
 	return p.run(ctx)
-}
-
-// ensureClusterTemplate keeps spec.podTemplate of the EtcdCluster the Pod
-// template the operator renders from the spec now. The field is the
-// operator's, not a user input, and it is written only when it differs: a
-// settled cluster sees no write.
-func (r *EtcdClusterReconciler) ensureClusterTemplate(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	template *corev1.PodTemplateSpec) error {
-	if apiequality.Semantic.DeepEqual(cluster.Spec.PodTemplate, template) {
-		return nil
-	}
-	value, err := json.Marshal(template)
-	if err != nil {
-		return fmt.Errorf("encoding the Pod template of EtcdCluster %s: %w", cluster.Name, err)
-	}
-	// A JSON merge patch would merge the maps of the two templates into one
-	// another, keeping what the rendered one dropped; a JSON patch replaces
-	// the whole field, under the resourceVersion the cluster was read at.
-	patch, err := json.Marshal([]map[string]any{
-		{"op": "test", "path": "/metadata/resourceVersion", "value": cluster.ResourceVersion},
-		{"op": "add", "path": "/spec/podTemplate", "value": json.RawMessage(value)},
-	})
-	if err != nil {
-		return fmt.Errorf("encoding the Pod template patch of EtcdCluster %s: %w", cluster.Name, err)
-	}
-	if err := r.Client.Patch(ctx, cluster, client.RawPatch(types.JSONPatchType, patch)); err != nil {
-		return fmt.Errorf("setting the Pod template of EtcdCluster %s: %w", cluster.Name, err)
-	}
-	return nil
 }
 
 // activeMemberNames returns the names of the members that are not on their

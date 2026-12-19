@@ -12,7 +12,7 @@ import (
 // version: a downgrade and a jump of two minors are refused.
 func TestUpgradeCompatibilityFollowsTheImageTag(t *testing.T) {
 	cluster := testCluster()
-	if got := templateVersion(PodTemplate(cluster), "9.9.9"); got != "3.7.0-0" {
+	if got := templateVersion(mustTemplate(t, cluster), "9.9.9"); got != "3.7.0-0" {
 		t.Errorf("the version should come from the tag of the etcd image, got %q", got)
 	}
 	if got := templateVersion(&corev1.PodTemplateSpec{}, "3.7.0"); got != "3.7.0" {

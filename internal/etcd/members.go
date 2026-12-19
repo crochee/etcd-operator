@@ -226,12 +226,13 @@ func (p *pass) deleteMemberData(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		}
 		gone = false
 	}
-	claim := &corev1.PersistentVolumeClaim{}
-	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name + dataSuffix}, claim); {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return false, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
-	default:
+	var claims corev1.PersistentVolumeClaimList
+	if err := p.r.Client.List(ctx, &claims, client.InNamespace(member.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdMemberLabel: member.Name}); err != nil {
+		return false, fmt.Errorf("listing the claims of EtcdMember %s: %w", member.Name, err)
+	}
+	for i := range claims.Items {
+		claim := &claims.Items[i]
 		if claim.DeletionTimestamp.IsZero() {
 			if err := p.r.Client.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
 				return false, fmt.Errorf("deleting the claim of EtcdMember %s: %w", member.Name, err)
@@ -240,6 +241,30 @@ func (p *pass) deleteMemberData(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		gone = false
 	}
 	return gone, nil
+}
+
+// dataClaimName returns the name of the claim of a member that etcd keeps
+// its data on: the template named data, claimed by the member.
+func dataClaimName(member *etcdv1alpha1.EtcdMember) string {
+	return ClaimName(dataVolume, member.Name)
+}
+
+// claimsPresent reports whether every claim of the member is there and none
+// is on its way out: one claim per claim template of the EtcdCluster.
+func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, error) {
+	for _, template := range p.cluster.Spec.VolumeClaimTemplates {
+		claim := &corev1.PersistentVolumeClaim{}
+		err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: ClaimName(template.Name, member.Name)}, claim)
+		switch {
+		case apierrors.IsNotFound(err):
+			return false, nil
+		case err != nil:
+			return false, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
+		case !claim.DeletionTimestamp.IsZero():
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ensureClaims creates the claim of every non-terminating member that is not
@@ -252,8 +277,6 @@ func (p *pass) ensureClaims(ctx context.Context) (bool, stage, error) {
 			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
 			continue
 		}
-		claim := &corev1.PersistentVolumeClaim{}
-		name := member.Name + dataSuffix
 		// A member etcd lists before (or still lists) whose claim is gone or
 		// being deleted lost its data. That is the repair step's to replace:
 		// waiting here for the claim to go would deadlock, because the Pod
@@ -262,36 +285,40 @@ func (p *pass) ensureClaims(ctx context.Context) (bool, stage, error) {
 		if !listed {
 			_, listed = memberOf(p.status.Members, member.Name)
 		}
-		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, claim); {
-		case err == nil:
-			if !claim.DeletionTimestamp.IsZero() {
-				if listed {
-					continue
+		for _, template := range p.cluster.Spec.VolumeClaimTemplates {
+			name := ClaimName(template.Name, member.Name)
+			claim := &corev1.PersistentVolumeClaim{}
+			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, claim); {
+			case err == nil:
+				if !claim.DeletionTimestamp.IsZero() {
+					if listed {
+						continue
+					}
+					return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the old claim %s to go before recreating it", name), nil
 				}
-				return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the old claim %s to go before recreating it", name), nil
+				continue
+			case !apierrors.IsNotFound(err):
+				return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
 			}
-			continue
-		case !apierrors.IsNotFound(err):
-			return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
-		}
-		if listed {
-			// The member is listed but its claim is gone: data loss.
-			continue
-		}
-		desired, err := MemberPVC(p.cluster, member, p.r.Scheme)
-		if err != nil {
-			return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
-		}
-		if _, err := converge(ctx, p.r.Client, &corev1.PersistentVolumeClaim{}, desired,
-			adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "PersistentVolumeClaim", overlaySpec(claimSpec))); err != nil {
-			var foreign *foreignError
-			var fatal *permanentError
-			if errors.As(err, &foreign) || errors.As(err, &fatal) {
-				return true, stage{err: err}, nil
+			if listed {
+				// The member is listed but its claim is gone: data loss.
+				continue
 			}
-			return true, stage{}, err
+			desired, err := MemberClaim(p.cluster, member, template, p.r.Scheme)
+			if err != nil {
+				return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
+			}
+			if _, err := converge(ctx, p.r.Client, &corev1.PersistentVolumeClaim{}, desired,
+				adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "PersistentVolumeClaim", overlaySpec(claimSpec))); err != nil {
+				var foreign *foreignError
+				var fatal *permanentError
+				if errors.As(err, &foreign) || errors.As(err, &fatal) {
+					return true, stage{err: err}, nil
+				}
+				return true, stage{}, err
+			}
+			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "created the claim %s of %s", name, member.Name), nil
 		}
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "created the claim %s of %s", name, member.Name), nil
 	}
 	return false, stage{}, nil
 }
@@ -364,17 +391,18 @@ func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
 		if template == nil {
 			continue
 		}
-		// The claim must be there before the Pod is: it is created in an
-		// earlier pass, so a missing claim here is waited out.
-		claim := &corev1.PersistentVolumeClaim{}
-		if err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name + dataSuffix}, claim); err != nil {
-			if apierrors.IsNotFound(err) {
-				return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "waiting for the claim of %s before starting its Pod", member.Name), nil
-			}
-			return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
+		hash, err := p.memberHash(member)
+		if err != nil {
+			return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
 		}
-		if !claim.DeletionTimestamp.IsZero() {
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "waiting for the old claim of %s to go before starting its Pod", member.Name), nil
+		// The claims must be there before the Pod is: they are created in an
+		// earlier pass, so a missing claim here is waited out.
+		present, err := p.claimsPresent(ctx, member)
+		if err != nil {
+			return true, stage{}, err
+		}
+		if !present {
+			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "waiting for the claims of %s before starting its Pod", member.Name), nil
 		}
 		membersForPod := p.listed
 		if len(membersForPod) == 0 {
@@ -383,7 +411,7 @@ func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
 		podSpec := PodSpec{
 			Bootstrap: bootstrap,
 			Members:   membersForPod,
-			Hash:      TemplateHash(template, p.secrets, p.trustBundle),
+			Hash:      hash,
 			Role:      role,
 		}
 		if bootstrap && p.cluster.Spec.Snapshot != nil && p.status.ClusterID == "" {
@@ -571,15 +599,12 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 			"no member answers the etcd protocol to add %s as a learner", candidate.Name), nil
 	}
-	claim := &corev1.PersistentVolumeClaim{}
-	if err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: candidate.Namespace, Name: candidate.Name + dataSuffix}, claim); err != nil {
-		if apierrors.IsNotFound(err) {
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the claim of %s before adding it as a learner", candidate.Name), nil
-		}
-		return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", candidate.Name, err)
+	present, err := p.claimsPresent(ctx, candidate)
+	if err != nil {
+		return true, stage{}, err
 	}
-	if !claim.DeletionTimestamp.IsZero() {
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the claim of %s before adding it as a learner", candidate.Name), nil
+	if !present {
+		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the claims of %s before adding it as a learner", candidate.Name), nil
 	}
 	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 	id, err := p.protocol.AddLearner(protocolCtx, PeerURL(p.cluster, candidate.Name))
@@ -905,10 +930,12 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		}
 		if isManualMember(member) {
 			// A manual member keeps the template its user gave it: its Pod is
-			// restarted when that template, the Secrets and the trust bundle no
-			// longer hash to what the Pod carries.
-			if member.Spec.PodTemplate == nil ||
-				pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != TemplateHash(member.Spec.PodTemplate, p.secrets, p.trustBundle) {
+			// restarted when that template with the protocol overlaid, the
+			// Secrets and the trust bundle no longer hash to what the Pod
+			// carries.
+			hash, err := p.memberHash(member)
+			if err != nil || member.Spec.PodTemplate == nil ||
+				pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
 				stale[entry.ID] = true
 			}
 			continue
@@ -1303,18 +1330,22 @@ func (p *pass) patchMemberStatus(ctx context.Context, member *etcdv1alpha1.EtcdM
 	return nil
 }
 
-// claimState reports whether the claim of member is there and whether it is
-// on its way out.
+// claimState reports whether the claims of member are there and whether any
+// is on its way out.
 func (p *pass) claimState(ctx context.Context, member *etcdv1alpha1.EtcdMember) (present, terminating bool, err error) {
-	claim := &corev1.PersistentVolumeClaim{}
-	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name + dataSuffix}, claim); {
-	case apierrors.IsNotFound(err):
-		return false, false, nil
-	case err != nil:
-		return false, false, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
-	default:
-		return true, !claim.DeletionTimestamp.IsZero(), nil
+	present = true
+	for _, template := range p.cluster.Spec.VolumeClaimTemplates {
+		claim := &corev1.PersistentVolumeClaim{}
+		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: ClaimName(template.Name, member.Name)}, claim); {
+		case apierrors.IsNotFound(err):
+			present = false
+		case err != nil:
+			return false, false, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
+		case !claim.DeletionTimestamp.IsZero():
+			terminating = true
+		}
 	}
+	return present, terminating, nil
 }
 
 // patchTerminatingStatus is defined above; the helpers below keep the status

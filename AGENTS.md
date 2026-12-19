@@ -6,14 +6,17 @@
 etcd clusters that behave the way etcd's protocol requires:
 
 - **`EtcdCluster`** (`api/v1alpha1`): a cluster of `spec.replicas` (odd, 1–7)
-  members: image version, storage size (immutable), resources, CA (self-signed
-  or a cert-manager Issuer), `paused`, and an optional S3 snapshot for
-  bootstrap restore. `spec.podTemplate` is the desired Pod template the
-  operator renders from the rest of the spec and keeps current; it is a
-  controller-owned field, not a user input. The operator creates one
-  **`EtcdMember`** per ordinal, named `<cluster>-<ordinal>`, owned by the
-  cluster; each member's Pod (same name) and PVC (`<member>-data`) are owned
-  by the `EtcdMember`.
+  members: etcd image `repository` and `version` (the image is
+  `<repository>:<version>`), `volumeClaimTemplates` (immutable; one claim per
+  template per member, named `<template>-<member>`; the template named `data`
+  is mounted at the etcd data directory), `podTemplate` (the user's Pod
+  template; it must hold a container named `etcd`, and the operator overlays
+  what the etcd protocol requires: image, command line, certificate volumes
+  and mounts, labels, no service account token), CA (self-signed or a
+  cert-manager Issuer), `paused`, and an optional S3 snapshot for bootstrap
+  restore. The operator creates one **`EtcdMember`** per ordinal, named
+  `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same name)
+  and PVCs (`<template>-<member>`) are owned by the `EtcdMember`.
 - **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
   `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
   `peerURL` and conditions, and, in `spec.podTemplate`, the current template
@@ -55,17 +58,18 @@ operator with `--etcd-operator=external`.
 ## Architecture & Data Flow
 
 1. A pass over an `EtcdCluster` reads the object and its `EtcdMember`s and
-   renders the Pod template every member is started from from the spec,
-   paused or not: when it differs from `cluster.spec.podTemplate`, that
-   controller-owned field is patched to it (a JSON patch replaces the whole
-   field). If the cluster is not paused and not being deleted, the pass
-   prepares the PKI and objects (cert-manager Issuers/Certificates, the
+   overlays what the etcd protocol requires on the user's
+   `cluster.spec.podTemplate` (image, command line, certificate volumes and
+   mounts, labels, no service account token); the overlay is refused when the
+   template has no container named `etcd`. The effective template is what a
+   member's `spec.podTemplate` carries and what `MemberPod` builds the Pod
+   from: the template plus the member's identity, its claims and its restore
+   init containers. If the cluster is not paused and not being deleted, the
+   pass prepares the PKI and objects (cert-manager Issuers/Certificates, the
    headless peer and client Services, the trust bundle ConfigMap, labelled
    client CAs, PDB) and then runs the live refresh against etcd with the
-   admin certificate and trust bundle. The template reaches a Pod through its
-   member: `EtcdMember.spec.podTemplate` is the current template of the
-   member's Pod, and `MemberPod` builds the Pod from it and from no other
-   template (see `docs/adr/0005-pod-template-in-the-cr-and-headless-client-service.md`).
+   admin certificate and trust bundle (see
+   `docs/adr/0008-user-pod-template-and-claim-templates.md`).
 2. Priority of actions, first match wins: `Paused` (status only) → cluster
    deletion (while another finalizer holds the cluster it keeps serving;
    once the operator's finalizer is the only one, clear member finalizers,

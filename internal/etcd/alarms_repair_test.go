@@ -154,7 +154,7 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 			t.Fatalf("attempt %d: the Pod should be recreated", attempt)
 		}
 		recreated := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
-		if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), recreated.Spec.PodTemplate) {
+		if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), recreated.Spec.PodTemplate) {
 			t.Errorf("attempt %d: the member should hand its recreated Pod the template the cluster renders, got %+v",
 				attempt, recreated.Spec.PodTemplate)
 		}
@@ -192,7 +192,7 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 	}
 }
 
-const snapshotSpec = `{"version": "3.7.0", "replicas": 1, "storage": {"size": "1Gi"},
+const snapshotSpec = `{"version": "3.7.0", "replicas": 1,
 	"snapshot": {"s3": {"bucket": "backups", "key": "etcd/snap.db", "credentialsSecret": {"name": "s3-creds"}}}}`
 
 func TestSnapshotRestoreIsRenderedOnTheSeedOnly(t *testing.T) {

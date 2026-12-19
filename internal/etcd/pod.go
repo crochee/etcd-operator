@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
@@ -81,59 +80,112 @@ type SeedRestore struct {
 	Token        string
 }
 
-// memberResources is what a member is asked for where the EtcdCluster leaves
-// resources out: what etcd gets in the control plane of a Cluster.
-func memberResources() corev1.ResourceRequirements {
-	return corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("100m"),
-			corev1.ResourceMemory: resource.MustParse("256Mi"),
-		},
-		Limits: corev1.ResourceList{
-			corev1.ResourceCPU:    resource.MustParse("1000m"),
-			corev1.ResourceMemory: resource.MustParse("1Gi"),
-		},
-	}
+// EffectiveTemplate returns the Pod template a member is built from: the
+// template of the EtcdCluster with what the etcd protocol requires overlaid.
+// The etcd container is the one named etcd; a template without it is
+// refused. The overlay is idempotent.
+func EffectiveTemplate(cluster *etcdv1alpha1.EtcdCluster) (*corev1.PodTemplateSpec, error) {
+	return overlayTemplate(cluster, cluster.Spec.PodTemplate)
 }
 
-// PodTemplate returns the Pod every member starts from, rendered from the
-// spec of its EtcdCluster: the etcd container at the version of the spec,
-// with its resources, and the certificates of the EtcdCluster mounted. A
-// member adds its identity to it (MemberPod). Every client has to show a
-// certificate the trust bundle knows from the first member on; whether the
-// cluster knows the users behind the certificates is what AuthEnable decides.
-func PodTemplate(cluster *etcdv1alpha1.EtcdCluster) *corev1.PodTemplateSpec {
-	resources := cluster.Spec.Resources
-	if len(resources.Limits) == 0 && len(resources.Requests) == 0 {
-		resources = memberResources()
+// overlayTemplate puts on the template what the etcd protocol requires: the
+// labels of the cluster, the image and the command line of the etcd
+// container, the certificate volumes and mounts, and no service account
+// token. The rest of the template (resources, probes, affinity, other
+// volumes and containers) is the user's.
+func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
+	if template == nil {
+		return nil, fmt.Errorf("the Pod template of EtcdCluster %s is missing", cluster.Name)
 	}
-	return &corev1.PodTemplateSpec{
-		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
-			etcdv1alpha1.EtcdClusterLabel: cluster.Name,
-			"app.kubernetes.io/name":      "etcd",
-			"app.kubernetes.io/instance":  cluster.Name,
-		}},
-		Spec: corev1.PodSpec{
-			// etcd talks to nobody of the Kubernetes API.
-			AutomountServiceAccountToken: ptr.To(false),
-			Containers:                   []corev1.Container{etcdContainer(cluster, resources)},
-			Volumes:                      certificateVolumes(cluster),
-			// Voters prefer different nodes: one node failure must not take
-			// the quorum with it. Preferred, not required, so a small
-			// cluster still schedules on fewer nodes.
-			Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
-				PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
-					Weight: 100,
-					PodAffinityTerm: corev1.PodAffinityTerm{
-						TopologyKey: corev1.LabelHostname,
-						LabelSelector: &metav1.LabelSelector{MatchLabels: map[string]string{
-							etcdv1alpha1.EtcdClusterLabel: cluster.Name,
-						}},
-					},
-				}},
-			}},
-		},
+	out := template.DeepCopy()
+	etcd, ok := etcdContainerIn(&out.Spec)
+	if !ok {
+		return nil, fmt.Errorf("the Pod template of EtcdCluster %s has no container named %s", cluster.Name, etcdContainerName)
 	}
+	if out.Labels == nil {
+		out.Labels = map[string]string{}
+	}
+	out.Labels[etcdv1alpha1.EtcdClusterLabel] = cluster.Name
+	out.Labels["app.kubernetes.io/name"] = "etcd"
+	out.Labels["app.kubernetes.io/instance"] = cluster.Name
+	// etcd talks to nobody of the Kubernetes API.
+	out.Spec.AutomountServiceAccountToken = ptr.To(false)
+	etcd.Image = Image(cluster.Spec.Repository, cluster.Spec.Version)
+	etcd.Command = []string{"/usr/local/bin/etcd"}
+	etcd.Args = etcdArgs()
+	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, certificateMounts())
+	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, certificateVolumes(cluster))
+	return out, nil
+}
+
+// ensureVolumes lays the required volumes over the template's: a required
+// volume replaces the one of the same name, the others stay.
+func ensureVolumes(volumes, required []corev1.Volume) []corev1.Volume {
+	for _, want := range required {
+		replaced := false
+		for i := range volumes {
+			if volumes[i].Name == want.Name {
+				volumes[i] = *want.DeepCopy()
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			volumes = append(volumes, *want.DeepCopy())
+		}
+	}
+	return volumes
+}
+
+// ensureVolumeMounts lays the required mounts over the container's: a
+// required mount replaces the one of the same name or at the same path, the
+// others stay.
+func ensureVolumeMounts(mounts, required []corev1.VolumeMount) []corev1.VolumeMount {
+	for _, want := range required {
+		if slices.ContainsFunc(mounts, func(mount corev1.VolumeMount) bool {
+			return mount.Name == want.Name || mount.MountPath == want.MountPath
+		}) {
+			mounts = slices.DeleteFunc(mounts, func(mount corev1.VolumeMount) bool {
+				return mount.Name == want.Name || mount.MountPath == want.MountPath
+			})
+		}
+		mounts = append(mounts, want)
+	}
+	return mounts
+}
+
+// ensureEnv lays the required environment variables over the container's: a
+// required variable replaces the one of the same name, the others stay.
+func ensureEnv(env, required []corev1.EnvVar) []corev1.EnvVar {
+	for _, want := range required {
+		replaced := false
+		for i := range env {
+			if env[i].Name == want.Name {
+				env[i] = want
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			env = append(env, want)
+		}
+	}
+	return env
+}
+
+// claimVolumes returns the volumes of the claims of a member: one volume per
+// claim template, named after it and claiming <template>-<member>.
+func claimVolumes(cluster *etcdv1alpha1.EtcdCluster, member string) []corev1.Volume {
+	volumes := make([]corev1.Volume, 0, len(cluster.Spec.VolumeClaimTemplates))
+	for _, template := range cluster.Spec.VolumeClaimTemplates {
+		volumes = append(volumes, corev1.Volume{
+			Name: template.Name,
+			VolumeSource: corev1.VolumeSource{
+				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: ClaimName(template.Name, member)},
+			},
+		})
+	}
+	return volumes
 }
 
 // certificateVolumes is what a member mounts besides its data: the Secrets
@@ -155,70 +207,61 @@ func certificateVolumes(cluster *etcdv1alpha1.EtcdCluster) []corev1.Volume {
 	})
 }
 
-// etcdContainer is the etcd member of the Pod: listening on every address for
-// peers and clients over TLS, admitting only the clients the trust bundle
-// knows, and joined to the cluster its environment names. It runs with the
-// least the image allows: the image has no entrypoint, so the binary is
-// named, and its user is root, but with no capability and nothing writable
-// but the data directory.
-func etcdContainer(cluster *etcdv1alpha1.EtcdCluster, resources corev1.ResourceRequirements) corev1.Container {
-	return corev1.Container{
-		Name:    "etcd",
-		Image:   Image(cluster.Spec.Version),
-		Command: []string{"/usr/local/bin/etcd"},
-		Args: []string{
-			"--name", "$(" + envPodName + ")",
-			"--data-dir", dataDir,
-			"--listen-peer-urls", fmt.Sprintf("https://0.0.0.0:%d", peerPort),
-			"--initial-advertise-peer-urls", "$(" + envPeerURL + ")",
-			// Every address, the loopback the probes use included: etcd cannot
-			// listen on 0.0.0.0 and 127.0.0.1 on one port, the second bind
-			// fails with address already in use.
-			"--listen-client-urls", fmt.Sprintf("https://0.0.0.0:%d", clientPort),
-			"--advertise-client-urls", "$(" + envClientURL + ")",
-			"--initial-cluster", "$(" + envInitialCluster + ")",
-			"--initial-cluster-token", "$(" + envInitialClusterToken + ")",
-			"--initial-cluster-state", "$(" + envInitialState + ")",
-			"--client-cert-auth",
-			"--trusted-ca-file", certificatesDir + "/ca/ca.crt",
-			"--cert-file", certificatesDir + "/server/tls.crt",
-			"--key-file", certificatesDir + "/server/tls.key",
-			"--peer-client-cert-auth",
-			"--peer-trusted-ca-file", certificatesDir + "/ca/ca.crt",
-			"--peer-cert-file", certificatesDir + "/peer/tls.crt",
-			"--peer-key-file", certificatesDir + "/peer/tls.key",
-			"--auto-compaction-mode", "periodic",
-			"--auto-compaction-retention", "1h",
-			"--quota-backend-bytes", "2147483648",
-			"--listen-metrics-urls", "http://0.0.0.0:2381",
-		},
-		Env: []corev1.EnvVar{{Name: "ETCDCTL_API", Value: "3"}},
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: "peer", MountPath: certificatesDir + "/peer", ReadOnly: true},
-			{Name: "server", MountPath: certificatesDir + "/server", ReadOnly: true},
-			{Name: "admin", MountPath: certificatesDir + "/admin", ReadOnly: true},
-			{Name: "ca", MountPath: certificatesDir + "/ca", ReadOnly: true},
-			{Name: dataVolume, MountPath: dataDir},
-		},
-		Resources: resources,
-		// Liveness asks the member for its status, which a member waiting for
-		// its peers answers too: the cluster is not formed yet, and restarting
-		// the member would not form it. Readiness asks for its health, which
-		// needs a leader: only a member of a formed cluster takes traffic.
-		// The probe is an etcdctl exec: on a loaded node it needs room. The
-		// command bounds itself, and the probe waits past that before it
-		// counts a timeout — a member whose probe is slow is no member to
-		// kill, the cluster loses its quorum with it and the apiserver its
-		// etcd for as long as the member takes to come back.
-		LivenessProbe: &corev1.Probe{
-			Exec:           &corev1.ExecAction{Command: etcdctl("--command-timeout=5s", "endpoint", "status")},
-			TimeoutSeconds: 10, PeriodSeconds: 15, FailureThreshold: 3,
-		},
-		ReadinessProbe: &corev1.Probe{
-			Exec:           &corev1.ExecAction{Command: etcdctl("--command-timeout=5s", "endpoint", "health")},
-			TimeoutSeconds: 10, PeriodSeconds: 10, FailureThreshold: 3,
-		},
-		SecurityContext: leastPrivilegeSecurityContext(),
+// etcdContainerName is the name of the etcd container of every member Pod.
+const etcdContainerName = "etcd"
+
+// etcdContainerIn returns the etcd container of a Pod spec, nil when it has
+// none.
+func etcdContainerIn(spec *corev1.PodSpec) (*corev1.Container, bool) {
+	for i := range spec.Containers {
+		if spec.Containers[i].Name == etcdContainerName {
+			return &spec.Containers[i], true
+		}
+	}
+	return nil, false
+}
+
+// certificateMounts is where the etcd container finds the certificates and
+// the trust bundle.
+func certificateMounts() []corev1.VolumeMount {
+	return []corev1.VolumeMount{
+		{Name: "peer", MountPath: certificatesDir + "/peer", ReadOnly: true},
+		{Name: "server", MountPath: certificatesDir + "/server", ReadOnly: true},
+		{Name: "admin", MountPath: certificatesDir + "/admin", ReadOnly: true},
+		{Name: "ca", MountPath: certificatesDir + "/ca", ReadOnly: true},
+	}
+}
+
+// etcdArgs is the command line of the etcd container: listening on every
+// address for peers and clients over TLS, admitting only the clients the
+// trust bundle knows, and joined to the cluster its environment names. The
+// image has no entrypoint, so the binary is named.
+func etcdArgs() []string {
+	return []string{
+		"--name", "$(" + envPodName + ")",
+		"--data-dir", dataDir,
+		"--listen-peer-urls", fmt.Sprintf("https://0.0.0.0:%d", peerPort),
+		"--initial-advertise-peer-urls", "$(" + envPeerURL + ")",
+		// Every address, the loopback the probes use included: etcd cannot
+		// listen on 0.0.0.0 and 127.0.0.1 on one port, the second bind
+		// fails with address already in use.
+		"--listen-client-urls", fmt.Sprintf("https://0.0.0.0:%d", clientPort),
+		"--advertise-client-urls", "$(" + envClientURL + ")",
+		"--initial-cluster", "$(" + envInitialCluster + ")",
+		"--initial-cluster-token", "$(" + envInitialClusterToken + ")",
+		"--initial-cluster-state", "$(" + envInitialState + ")",
+		"--client-cert-auth",
+		"--trusted-ca-file", certificatesDir + "/ca/ca.crt",
+		"--cert-file", certificatesDir + "/server/tls.crt",
+		"--key-file", certificatesDir + "/server/tls.key",
+		"--peer-client-cert-auth",
+		"--peer-trusted-ca-file", certificatesDir + "/ca/ca.crt",
+		"--peer-cert-file", certificatesDir + "/peer/tls.crt",
+		"--peer-key-file", certificatesDir + "/peer/tls.key",
+		"--auto-compaction-mode", "periodic",
+		"--auto-compaction-retention", "1h",
+		"--quota-backend-bytes", "2147483648",
+		"--listen-metrics-urls", "http://0.0.0.0:2381",
 	}
 }
 
@@ -296,9 +339,9 @@ func initialCluster(cluster *etcdv1alpha1.EtcdCluster, member string, members []
 // the cluster; members is what etcd lists as it starts. A seed restoring from
 // a snapshot gets the restore init containers ahead of its etcd container.
 func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
-	template := member.Spec.PodTemplate
-	if template == nil || len(template.Spec.Containers) == 0 {
-		return nil, fmt.Errorf("the Pod of member %s: the template has no container", member.Name)
+	template, err := overlayTemplate(cluster, member.Spec.PodTemplate)
+	if err != nil {
+		return nil, fmt.Errorf("the Pod of member %s: %w", member.Name, err)
 	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -318,14 +361,16 @@ func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 	pod.Labels[etcdv1alpha1.EtcdMemberRoleLabel] = spec.Role
 	pod.Spec.Hostname = member.Name
 	pod.Spec.Subdomain = peerServiceName(cluster)
-	etcd := &pod.Spec.Containers[0]
-	etcd.Env = append(etcd.Env, identityEnv(cluster, member.Name, spec.Bootstrap, spec.Members)...)
-	pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{
-		Name: dataVolume,
-		VolumeSource: corev1.VolumeSource{
-			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: member.Name + dataSuffix},
-		},
-	})
+	etcd, ok := etcdContainerIn(&pod.Spec)
+	if !ok {
+		return nil, fmt.Errorf("the Pod of member %s: the template has no container named %s", member.Name, etcdContainerName)
+	}
+	etcd.Env = ensureEnv(etcd.Env, identityEnv(cluster, member.Name, spec.Bootstrap, spec.Members))
+	// The claims of the member: one volume per claim template, named after
+	// it, the claim <template>-<member>; the one named data is mounted at the
+	// data directory the etcd flags name.
+	pod.Spec.Volumes = ensureVolumes(pod.Spec.Volumes, claimVolumes(cluster, member.Name))
+	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, []corev1.VolumeMount{{Name: dataVolume, MountPath: dataDir}})
 	if spec.Restore != nil {
 		pod.Spec.InitContainers = append(restoreInitContainers(cluster, member, spec.Restore), pod.Spec.InitContainers...)
 		pod.Spec.Volumes = append(pod.Spec.Volumes, restoreVolumes(spec.Restore)...)
@@ -383,7 +428,7 @@ func restoreInitContainers(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alph
 		},
 		{
 			Name:            "restore",
-			Image:           Image(cluster.Spec.Version),
+			Image:           Image(cluster.Spec.Repository, cluster.Spec.Version),
 			Command:         []string{toolsDir + "/etcd-operator", "snapshot-restore"},
 			Args:            args,
 			VolumeMounts:    restoreMounts,
@@ -414,26 +459,20 @@ func restoreVolumes(restore *SeedRestore) []corev1.Volume {
 	return volumes
 }
 
-// MemberPVC returns the claim a member keeps its data on: <member>-data, of
-// the size and the StorageClass the EtcdCluster names.
-func MemberPVC(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
-	scheme *runtime.Scheme) (*corev1.PersistentVolumeClaim, error) {
+// MemberClaim returns the claim of a member from one of the claim templates
+// of the EtcdCluster: <template>-<member>, with the spec of the template.
+func MemberClaim(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	template etcdv1alpha1.EtcdClaimTemplate, scheme *runtime.Scheme) (*corev1.PersistentVolumeClaim, error) {
 	claim := &corev1.PersistentVolumeClaim{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      member.Name + dataSuffix,
+			Name:      ClaimName(template.Name, member.Name),
 			Namespace: member.Namespace,
 			Labels: map[string]string{
 				etcdv1alpha1.EtcdClusterLabel: cluster.Name,
 				etcdv1alpha1.EtcdMemberLabel:  member.Name,
 			},
 		},
-		Spec: corev1.PersistentVolumeClaimSpec{
-			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
-			Resources: corev1.VolumeResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceStorage: cluster.Spec.Storage.Size.DeepCopy()},
-			},
-			StorageClassName: cluster.Spec.Storage.StorageClassName,
-		},
+		Spec: *template.Spec.DeepCopy(),
 	}
 	if err := own(member, claim, scheme); err != nil {
 		return nil, fmt.Errorf("the claim of member %s: %w", member.Name, err)

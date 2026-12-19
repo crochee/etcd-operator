@@ -26,15 +26,58 @@ import (
 var testScheme = etcdScheme
 
 // testCluster is an EtcdCluster as the API server stores one: with a UID,
-// three members, a CA of its own, 1Gi claims.
+// three members, a CA of its own, a 1Gi data claim and the user's Pod
+// template.
 func testCluster() *etcdv1alpha1.EtcdCluster {
 	return &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "events", Namespace: "etcd-system", UID: types.UID("11111111-1111-1111-1111-111111111111")},
-		Spec: etcdv1alpha1.EtcdClusterSpec{
-			Version: "3.7.0-0", Replicas: 3,
-			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")},
-		},
+		Spec:       testClusterSpec(),
 	}
+}
+
+// testClusterSpec is the spec of the test clusters: the etcd image repository
+// and version, three members, a 1Gi data claim and the user's Pod template.
+func testClusterSpec() etcdv1alpha1.EtcdClusterSpec {
+	return etcdv1alpha1.EtcdClusterSpec{
+		Repository: EtcdImageRepository, Version: "3.7.0-0", Replicas: 3,
+		VolumeClaimTemplates: []etcdv1alpha1.EtcdClaimTemplate{{
+			Name: "data",
+			Spec: corev1.PersistentVolumeClaimSpec{
+				AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				Resources: corev1.VolumeResourceRequirements{
+					Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")},
+				},
+			},
+		}},
+		PodTemplate: testPodTemplate(),
+	}
+}
+
+// testPodTemplate is the user's Pod template of the tests: one etcd container
+// with the resources, the probes and the security context a member runs with.
+func testPodTemplate() *corev1.PodTemplateSpec {
+	return &corev1.PodTemplateSpec{
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name:      "etcd",
+			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}},
+			LivenessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+				Command: etcdctl("--command-timeout=5s", "endpoint", "status")}},
+			ReadinessProbe: &corev1.Probe{Exec: &corev1.ExecAction{
+				Command: etcdctl("--command-timeout=5s", "endpoint", "health")}},
+			SecurityContext: leastPrivilegeSecurityContext(),
+		}}},
+	}
+}
+
+// mustTemplate returns the Pod template a member of the cluster is built
+// from: the user's template with what the etcd protocol requires overlaid.
+func mustTemplate(t *testing.T, cluster *etcdv1alpha1.EtcdCluster) *corev1.PodTemplateSpec {
+	t.Helper()
+	template, err := EffectiveTemplate(cluster)
+	if err != nil {
+		t.Fatalf("the effective Pod template of the cluster: %v", err)
+	}
+	return template
 }
 
 // mustBuild returns what build made of the cluster, failing the test on an error.
@@ -221,14 +264,23 @@ func TestRenderTheIssuerNamedIsTheOneThatSigns(t *testing.T) {
 	}
 }
 
-// The Pod template is what the spec says, and nothing about a member: the
-// version names the image, the resources are the member's, the flags turn
-// authentication on and trust the bundle, and the identity is left to env
-// the member fills in.
-func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
+// The template a member is built from is the user's, with what the etcd
+// protocol requires overlaid: the image and the flags of the etcd container,
+// the certificate volumes and mounts, the labels of the cluster and no
+// service account token. The user's resources, probes, affinity and other
+// volumes stay.
+func TestOverlayTemplateKeepsTheUserAndAddsTheProtocol(t *testing.T) {
 	cluster := testCluster()
-	cluster.Spec.Resources = corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}
-	template := PodTemplate(cluster)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Image = "example.com/etcd:9.9.9"
+	cluster.Spec.PodTemplate.Spec.Volumes = []corev1.Volume{
+		{Name: "peer", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+		{Name: "scratch", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
+	}
+	cluster.Spec.PodTemplate.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{
+		{Name: "peer", MountPath: "/etc/etcd/peer"},
+		{Name: "scratch", MountPath: "/scratch"},
+	}
+	template := mustTemplate(t, cluster)
 	if template.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" || template.Labels[etcdv1alpha1.EtcdMemberLabel] != "" ||
 		template.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != "" {
 		t.Errorf("the template should be labelled for its EtcdCluster and for no member, got %v", template.Labels)
@@ -241,10 +293,10 @@ func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
 	}
 	etcd := template.Spec.Containers[0]
 	if etcd.Image != "registry.k8s.io/etcd:3.7.0-0" {
-		t.Errorf("the member should run the image of its version, got %s", etcd.Image)
+		t.Errorf("the image should be the repository and version of the cluster, got %s", etcd.Image)
 	}
-	if diff := cmp.Diff(cluster.Spec.Resources, etcd.Resources); diff != "" {
-		t.Errorf("the member should get the resources of the spec, diff (-want +got):\n%s", diff)
+	if diff := cmp.Diff(testPodTemplate().Spec.Containers[0].Resources, etcd.Resources); diff != "" {
+		t.Errorf("the member should keep the resources of its user template, diff (-want +got):\n%s", diff)
 	}
 	assertLeastPrivilege(t, etcd.SecurityContext)
 	// Flags and their values are separate words; the line is compared whole.
@@ -261,10 +313,13 @@ func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
 	for _, mount := range etcd.VolumeMounts {
 		mounts = append(mounts, mount.Name+" at "+mount.MountPath)
 	}
-	for _, mount := range []string{"peer at /etc/etcd/peer", "server at /etc/etcd/server", "admin at /etc/etcd/admin", "ca at /etc/etcd/ca", "data at /var/lib/etcd"} {
+	for _, mount := range []string{"peer at /etc/etcd/peer", "server at /etc/etcd/server", "admin at /etc/etcd/admin", "ca at /etc/etcd/ca", "scratch at /scratch"} {
 		if !slices.Contains(mounts, mount) {
 			t.Errorf("the etcd container should mount %s, got %v", mount, mounts)
 		}
+	}
+	if got := len(mounts); got != 5 {
+		t.Errorf("a mount overlaid by the operator should not stay beside the overlaid one, got %v", mounts)
 	}
 	// The probes are the ones that tell a member waiting for its peers from
 	// one that serves: liveness asks for the status, readiness for health.
@@ -283,20 +338,26 @@ func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
 			volumes = append(volumes, "secret "+volume.Secret.SecretName)
 		case volume.ConfigMap != nil:
 			volumes = append(volumes, "configmap "+volume.ConfigMap.Name)
+		case volume.EmptyDir != nil:
+			volumes = append(volumes, "emptydir "+volume.Name)
 		default:
 			t.Errorf("test bug: a volume of another kind, %+v", volume)
 		}
 	}
 	slices.Sort(volumes)
-	if diff := cmp.Diff([]string{"configmap events-trusted-ca", "secret events-admin", "secret events-peer", "secret events-server"}, volumes); diff != "" {
+	if diff := cmp.Diff([]string{"configmap events-trusted-ca", "emptydir scratch", "secret events-admin", "secret events-peer", "secret events-server"}, volumes); diff != "" {
 		t.Errorf("the template's volumes, diff (-want +got):\n%s", diff)
 	}
 
-	// An empty spec.resources gets the default member resources.
-	defaulted := PodTemplate(testCluster())
-	wantResources := memberResources()
-	if diff := cmp.Diff(wantResources, defaulted.Spec.Containers[0].Resources); diff != "" {
-		t.Errorf("an empty spec.resources should get the member defaults, diff (-want +got):\n%s", diff)
+	// A template without an etcd container is refused, and so is a missing
+	// one: there is no container to put the protocol on.
+	cluster.Spec.PodTemplate.Spec.Containers[0].Name = "sidecar"
+	if _, err := EffectiveTemplate(cluster); err == nil || !strings.Contains(err.Error(), "no container named etcd") {
+		t.Errorf("a template without the etcd container should be refused, got %v", err)
+	}
+	cluster.Spec.PodTemplate = nil
+	if _, err := EffectiveTemplate(cluster); err == nil {
+		t.Error("a missing template should be refused")
 	}
 }
 
@@ -334,7 +395,7 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	cluster.UID = types.UID("22222222-2222-2222-2222-222222222222")
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(cluster)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
 	}
 	others := []Member{
 		{ID: 1, Name: MemberName(cluster, 1), PeerURL: PeerURL(cluster, MemberName(cluster, 1)), Ready: true, Leader: true},
@@ -383,7 +444,7 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 				data = &pod.Spec.Volumes[i]
 			}
 		}
-		if data == nil || data.PersistentVolumeClaim == nil || data.PersistentVolumeClaim.ClaimName != "events-0-data" {
+		if data == nil || data.PersistentVolumeClaim == nil || data.PersistentVolumeClaim.ClaimName != "data-events-0" {
 			t.Errorf("the data of the member should come from its claim, got %+v", data)
 		}
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.Kind != "EtcdMember" || owner.UID != member.UID {
@@ -406,14 +467,14 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 		t.Errorf("a joining member should join the cluster, got state %q", state)
 	}
 
-	claim, err := MemberPVC(cluster, member, testScheme)
+	claim, err := MemberClaim(cluster, member, cluster.Spec.VolumeClaimTemplates[0], testScheme)
 	if err != nil {
 		t.Fatalf("building the claim of the member: %v", err)
 	}
-	if claim.Name != "events-0-data" || claim.Namespace != "etcd-system" ||
+	if claim.Name != "data-events-0" || claim.Namespace != "etcd-system" ||
 		claim.Spec.Resources.Requests[corev1.ResourceStorage] != resource.MustParse("1Gi") ||
 		claim.Spec.StorageClassName != nil || !slices.Contains(claim.Spec.AccessModes, corev1.ReadWriteOnce) {
-		t.Errorf("the claim should be events-0-data of 1Gi from the default StorageClass, got %+v", claim)
+		t.Errorf("the claim should be data-events-0 of 1Gi from the default StorageClass, got %+v", claim)
 	}
 	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" || claim.Labels[etcdv1alpha1.EtcdMemberLabel] != "events-0" {
 		t.Errorf("the claim should carry the cluster and member labels, got %v", claim.Labels)
@@ -422,42 +483,47 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 		t.Errorf("the claim should be controlled by its EtcdMember, got %+v", owner)
 	}
 	custom := testCluster()
-	custom.Spec.Storage.StorageClassName = ptr.To("fast")
-	claim, err = MemberPVC(custom, member, testScheme)
+	custom.Spec.VolumeClaimTemplates[0].Spec.StorageClassName = ptr.To("fast")
+	claim, err = MemberClaim(custom, member, custom.Spec.VolumeClaimTemplates[0], testScheme)
 	if err != nil {
 		t.Fatalf("building the claim with a StorageClass: %v", err)
 	}
 	if claim.Spec.StorageClassName == nil || *claim.Spec.StorageClassName != "fast" {
-		t.Errorf("the claim should ask for the StorageClass of the spec, got %v", claim.Spec.StorageClassName)
+		t.Errorf("the claim should ask for the StorageClass of its template, got %v", claim.Spec.StorageClassName)
 	}
 	member.UID = ""
-	if _, err := MemberPVC(cluster, member, testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
+	if _, err := MemberClaim(cluster, member, cluster.Spec.VolumeClaimTemplates[0], testScheme); err == nil || !strings.Contains(err.Error(), "no UID") {
 		t.Errorf("a UID-less EtcdMember should be refused, got %v", err)
 	}
 }
 
-// A member hands its own spec template to its Pod and never the one the
-// cluster status carries: the Pod is what EtcdMember.spec.podTemplate says,
-// and a member without one has no Pod.
+// The Pod of a member is built from its own spec template, and runs the
+// etcd repository and version of the cluster whatever image the template
+// names; a member without a template has no Pod.
 func TestMemberPodIsBuiltFromTheMemberSpecTemplate(t *testing.T) {
-	old := testCluster()
-	old.Spec.Version = "3.7.0"
 	cluster := testCluster()
 	cluster.Spec.Version = "3.7.1"
+	own := testPodTemplate()
+	own.Spec.Containers[0].Image = "example.com/etcd:9.9.9"
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("55555555-5555-5555-5555-555555555555")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(old)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
 	}
 	pod, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
 	if err != nil {
 		t.Fatalf("building the Pod: %v", err)
 	}
-	if pod.Spec.Containers[0].Image != Image("3.7.0") {
-		t.Errorf("the Pod should run the image of the template in the spec of its member, got %s", pod.Spec.Containers[0].Image)
+	if pod.Spec.Containers[0].Image != Image(cluster.Spec.Repository, "3.7.1") {
+		t.Errorf("the Pod should run the image of the repository and version of the cluster, got %s", pod.Spec.Containers[0].Image)
 	}
 	member.Spec.PodTemplate = nil
 	if _, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme); err == nil {
 		t.Error("a member without a template should not get a Pod")
+	}
+	member.Spec.PodTemplate = testPodTemplate()
+	member.Spec.PodTemplate.Spec.Containers[0].Name = "sidecar"
+	if _, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme); err == nil {
+		t.Error("a member whose template has no etcd container should not get a Pod")
 	}
 }
 
@@ -469,7 +535,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 	cluster := testCluster()
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("44444444-4444-4444-4444-444444444444")},
-		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: PodTemplate(cluster)},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
 	}
 	restore := &SeedRestore{
 		AgentImage:   "ghcr.io/crochee/etcd-operator:test",
@@ -512,8 +578,8 @@ func TestPodRestoreInitContainers(t *testing.T) {
 	if restoreContainer.Name != "restore" {
 		t.Errorf("the second init container should be restore, got %q", restoreContainer.Name)
 	}
-	if restoreContainer.Image != Image(cluster.Spec.Version) {
-		t.Errorf("restore should run in the etcd image %q, got %q", Image(cluster.Spec.Version), restoreContainer.Image)
+	if restoreContainer.Image != Image(cluster.Spec.Repository, cluster.Spec.Version) {
+		t.Errorf("restore should run in the etcd image %q, got %q", Image(cluster.Spec.Repository, cluster.Spec.Version), restoreContainer.Image)
 	}
 	if diff := cmp.Diff([]string{"/tools/etcd-operator", "snapshot-restore"}, restoreContainer.Command); diff != "" {
 		t.Errorf("restore should run snapshot-restore from the shared tools dir, diff (-want +got):\n%s", diff)
@@ -595,7 +661,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 // the Secrets it mounts, by their bytes: a renewed certificate changes it,
 // re-rendering the same template does not.
 func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
-	template := PodTemplate(testCluster())
+	template := mustTemplate(t, testCluster())
 	bundle := map[string]string{"ca.crt": "the-ca"}
 	first := TemplateHash(template, certificateSecrets(), bundle)
 	if first != TemplateHash(template, certificateSecrets(), bundle) {
@@ -616,7 +682,7 @@ func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
 	}
 	edited := testCluster()
 	edited.Spec.Version = "3.7.1"
-	if TemplateHash(PodTemplate(edited), certificateSecrets(), bundle) == first {
+	if TemplateHash(mustTemplate(t, edited), certificateSecrets(), bundle) == first {
 		t.Error("an edited template should change the hash")
 	}
 	if TemplateHash(template, certificateSecrets(), map[string]string{"ca.crt": "the-ca\nand-another"}) == first {
