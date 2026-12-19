@@ -96,12 +96,6 @@ func ClientServiceURL(cluster *etcdv1alpha1.EtcdCluster) string {
 	return fmt.Sprintf("https://%s.%s.svc:%d", clientServiceName(cluster), cluster.Namespace, clientPort)
 }
 
-// SnapshotEndpoint returns where a snapshot Job reaches the member: its name
-// under the headless client Service, on the client port.
-func SnapshotEndpoint(cluster *etcdv1alpha1.EtcdCluster, member string) string {
-	return fmt.Sprintf("https://%s.%s.%s.svc:%d", member, clientServiceName(cluster), cluster.Namespace, clientPort)
-}
-
 // EndpointURLs returns where clients reach each of the members named, sorted
 // by member name.
 func EndpointURLs(cluster *etcdv1alpha1.EtcdCluster, members []string) []string {

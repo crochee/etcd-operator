@@ -218,7 +218,7 @@ func TestSnapshotS3Success(t *testing.T) {
 		t.Errorf("the Job should run /etcd-operator snapshot-save, got %v", container.Command)
 	}
 	for _, want := range []string{
-		"--endpoint=https://east-0.east-client." + cluster.Namespace + ".svc:2379",
+		"--endpoint=" + ClientURL(cluster, "east-0"),
 		"--ca-cert=/etc/etcd/ca/ca.crt",
 		"--client-cert=/etc/etcd/admin/tls.crt",
 		"--client-key=/etc/etcd/admin/tls.key",
@@ -231,6 +231,12 @@ func TestSnapshotS3Success(t *testing.T) {
 		if !hasArg(container.Args, want) {
 			t.Errorf("the Job args should carry %q, got %v", want, container.Args)
 		}
+	}
+	if _, ok := job.Spec.Template.Labels[etcdv1alpha1.EtcdClusterLabel]; ok {
+		t.Errorf("the Job Pod must carry no cluster label: the member Services select on it, got %v", job.Spec.Template.Labels)
+	}
+	if job.Spec.Template.Labels[etcdv1alpha1.EtcdMemberLabel] != snapshot.Spec.Member {
+		t.Errorf("the Job Pod should carry the member label, got %v", job.Spec.Template.Labels)
 	}
 	volumes := map[string]corev1.Volume{}
 	for _, volume := range podSpec.Volumes {
