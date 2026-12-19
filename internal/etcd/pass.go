@@ -75,7 +75,22 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		if p.cluster.Spec.Replicas == 0 {
 			return p.finish(ctx, p.scaledToZeroStage(), nil)
 		}
-		member, err := p.createMember(ctx, 0)
+		if p.block != nil {
+			return p.finish(ctx, progressing(etcdv1alpha1.ReasonVersionIncompatible,
+				"not scaling to %d members: %s", p.cluster.Spec.Replicas, p.block.message()), nil)
+		}
+		if retained, ok := retainedMemberName(p.cluster); ok {
+			member, err := p.createMember(ctx, retained)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberCreated, actionMember,
+				"created %s to resume on its retained data claim %s", member.Name, p.status.RetainedDataClaim)
+			return p.finish(ctx, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+				"%s is resuming on its retained data claim %s; no member answers yet",
+				member.Name, p.status.RetainedDataClaim), nil)
+		}
+		member, err := p.createMember(ctx, MemberName(p.cluster, 0))
 		if err != nil {
 			return ctrl.Result{}, err
 		}
