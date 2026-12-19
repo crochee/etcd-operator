@@ -34,6 +34,13 @@ const (
 // scaling to zero does not lose the data.
 const EtcdRetainedDataLabel = "etcd.crochee.io/retained-data"
 
+// EtcdClusterAcceptEmptyAnnotation is the user's explicit acceptance of an
+// empty cluster when the retained data claim is gone or no longer holds the
+// latched etcd cluster: set it to "true" and the operator discards the
+// unusable retained data, seeds a new empty cluster and latches its new
+// cluster ID.
+const EtcdClusterAcceptEmptyAnnotation = "etcd.crochee.io/accept-empty-cluster"
+
 // EtcdTrustedCAConfigMapSuffix is what follows the name of an EtcdCluster in
 // the name of the ConfigMap holding the CA bundle its members mount, under
 // ca.crt, and its own CA under EtcdOwnCAKey.
@@ -284,6 +291,14 @@ const (
 	// recreates nor replaces it. The message names the member; fixing the
 	// template moves it on.
 	ReasonEtcdMemberNeverReady = "MemberNeverReady"
+
+	// ReasonEtcdRetainedDataUnavailable: the data claim retained from the
+	// last member scaled to zero is gone or being deleted, or the member
+	// resuming it reports a different etcd cluster ID than the one latched
+	// in status.clusterID. The operator refuses to resume the cluster and
+	// leaves it as it is until the user accepts an empty cluster with
+	// EtcdClusterAcceptEmptyAnnotation.
+	ReasonEtcdRetainedDataUnavailable = "RetainedDataUnavailable"
 
 	// Reasons of QuorumAtRisk.
 	//

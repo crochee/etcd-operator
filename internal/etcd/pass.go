@@ -35,12 +35,13 @@ type pass struct {
 	// renders now, nil when they can.
 	block *upgradeBlock
 
-	protocol Protocol
-	listed   []Member
-	live     bool
-	liveErr  error
-	alarms   []Alarm
-	pods     map[string]*corev1.Pod
+	protocol      Protocol
+	listed        []Member
+	live          bool
+	liveErr       error
+	liveClusterID uint64
+	alarms        []Alarm
+	pods          map[string]*corev1.Pod
 }
 
 // run drives one unpaused pass over the cluster. The order of the steps is
@@ -50,6 +51,19 @@ type pass struct {
 func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if p.cluster.Spec.Paused {
 		return p.observeOnly(ctx)
+	}
+	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
+		message, err := p.retainedClaimUnavailable(ctx)
+		if err != nil {
+			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
+		}
+		if message != "" {
+			if acceptsEmptyCluster(p.cluster) {
+				return p.acceptEmptyCluster(ctx)
+			}
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+		}
 	}
 	if s, err := p.prepare(ctx); err != nil || s != nil {
 		if err != nil {
@@ -68,6 +82,15 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
 	p.refresh(ctx)
+	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
+		if message := p.retainedClusterIDMismatch(); message != "" {
+			if acceptsEmptyCluster(p.cluster) {
+				return p.acceptEmptyCluster(ctx)
+			}
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+		}
+	}
 
 	// No member yet: the first one is the seed and forms the cluster alone,
 	// unless the cluster is scaled to zero.
@@ -333,6 +356,7 @@ func (p *pass) refresh(ctx context.Context) {
 	}
 	p.live = true
 	p.listed = listed
+	p.liveClusterID = clusterID
 	if clusterID != 0 && p.status.ClusterID == "" {
 		p.status.ClusterID = strconv.FormatUint(clusterID, 10)
 	}
