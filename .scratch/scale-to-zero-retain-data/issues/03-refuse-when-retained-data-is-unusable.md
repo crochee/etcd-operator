@@ -4,11 +4,11 @@
 
 **Blocked by:** 02 从 0 扩容在保留数据上恢复原成员
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 保留的 claim 不存在或正在删除 → 不创建成员、不起 Pod，集群报稳定 reason 的条件
-- [ ] 成员起来后实时 cluster ID 与 `status.clusterID` 不一致 → 停止后续动作（不加成员、不动数据），报条件说明数据没保住
-- [ ] 拒绝路径不删除任何 claim、Pod 或成员
-- [ ] 打了确认注解后按 seed bootstrap 建空集群，`status.clusterID` 按新集群重新锁存
-- [ ] 没有保留 claim 记录（从未缩到 0）时行为不变
-- [ ] 第二次 reconcile 不产生任何写入
+- [x] 保留的 claim 不存在或正在删除 → 不创建成员、不起 Pod，集群报稳定 reason 的条件
+- [x] 成员起来后实时 cluster ID 与 `status.clusterID` 不一致 → 停止后续动作（不加成员、不动数据），报条件说明数据没保住
+- [x] 拒绝路径不删除任何 claim、Pod 或成员
+- [x] 打了确认注解后按 seed bootstrap 建空集群，`status.clusterID` 按新集群重新锁存
+- [x] 没有保留 claim 记录（从未缩到 0）时行为不变
+- [x] 第二次 reconcile 不产生任何写入

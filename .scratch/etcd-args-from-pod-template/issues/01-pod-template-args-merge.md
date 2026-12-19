@@ -4,12 +4,12 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 用户写在模板里的参数出现在每个成员 Pod 的 args 中，顺序为算子参数在前、用户参数在后
-- [ ] 与算子重名的 flag 以用户的值为准（`--flag value` 与 `--flag=value` 两种写法都成立）
-- [ ] 无值 flag（布尔开关）正确合并
-- [ ] 合并幂等：对已经合并过的参数列表再合并一次，输出不变
-- [ ] 手工创建的 `EtcdMember` 同样按集群模板合并
-- [ ] 改参数触发现有 roll：一次只动一个成员，followers 先、leader 后；版本闸门不变
-- [ ] 不新增任何 spec 字段
+- [x] 用户写在模板里的参数出现在每个成员 Pod 的 args 中，顺序为算子参数在前、用户参数在后
+- [x] 与算子重名的 flag 以用户的值为准（`--flag value` 与 `--flag=value` 两种写法都成立）
+- [x] 无值 flag（布尔开关）正确合并
+- [x] 合并幂等：对已经合并过的参数列表再合并一次，输出不变
+- [x] 手工创建的 `EtcdMember` 同样按集群模板合并
+- [x] 改参数触发现有 roll：一次只动一个成员，followers 先、leader 后；版本闸门不变
+- [x] 不新增任何 spec 字段

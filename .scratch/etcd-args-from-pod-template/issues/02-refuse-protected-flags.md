@@ -4,10 +4,10 @@
 
 **Blocked by:** 01 Pod 模板 args 与算子参数合并渲染
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 禁止清单命中时算子判为 permanent error，集群报稳定 reason 的条件，message 点名是哪个 flag
-- [ ] 命中时成员、Pod、claim 都不变，用户的参数不被静默丢弃
-- [ ] 禁止清单是 API 包里一份显式导出的常量，带文档注释
-- [ ] `--feature-gates`、`--experimental-*` 以及清单之外的 flag 一律放行
-- [ ] 清单覆盖：name、data-dir、listen-peer-urls、listen-client-urls、initial-advertise-peer-urls、advertise-client-urls、initial-cluster、initial-cluster-token、initial-cluster-state、cert-file、key-file、trusted-ca-file、peer-cert-file、peer-key-file、peer-trusted-ca-file、client-cert-auth、peer-client-cert-auth
+- [x] 禁止清单命中时算子判为 permanent error，集群报稳定 reason 的条件，message 点名是哪个 flag
+- [x] 命中时成员、Pod、claim 都不变，用户的参数不被静默丢弃
+- [x] 禁止清单是 API 包里一份显式导出的常量，带文档注释
+- [x] `--feature-gates`、`--experimental-*` 以及清单之外的 flag 一律放行
+- [x] 清单覆盖：name、data-dir、listen-peer-urls、listen-client-urls、initial-advertise-peer-urls、advertise-client-urls、initial-cluster、initial-cluster-token、initial-cluster-state、cert-file、key-file、trusted-ca-file、peer-cert-file、peer-key-file、peer-trusted-ca-file、client-cert-auth、peer-client-cert-auth

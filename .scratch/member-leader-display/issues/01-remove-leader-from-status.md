@@ -4,15 +4,15 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `EtcdMember.status` 与 `EtcdCluster.status.members[]` 不再有 `leader` 字段；`etcdmembers` 的 printer columns 不再有 `Leader`；`make manifests` 无 diff
-- [ ] 成员状态同步、终止中成员状态、集群成员列表、实时刷新失败时的回写都不再写 leader
-- [ ] 内部协议层的 `Member.Leader` 不变：脚本指定 leader 时，缩容/替换前仍发生 `MoveLeader`，roll 仍把 leader 放最后，defragment 仍 leader 最后
-- [ ] 由状态构造 `Member` 的地方不再填 `Leader`，quorum 算术与 `--initial-cluster` 渲染不变
-- [ ] `GLOSSARY.md` 与 `AGENTS.md` 里描述 `etcdmembers` 列的地方同步
-- [ ] 票据里记录待确认项：`kcm`（不在本仓库）是否读 `.status.leader`
-- [ ] `go test -race -shuffle=on ./...` 通过；`crapper .` 与 `dryer .` 通过
+- [x] `EtcdMember.status` 与 `EtcdCluster.status.members[]` 不再有 `leader` 字段；`etcdmembers` 的 printer columns 不再有 `Leader`；`make manifests` 无 diff
+- [x] 成员状态同步、终止中成员状态、集群成员列表、实时刷新失败时的回写都不再写 leader
+- [x] 内部协议层的 `Member.Leader` 不变：脚本指定 leader 时，缩容/替换前仍发生 `MoveLeader`，roll 仍把 leader 放最后，defragment 仍 leader 最后
+- [x] 由状态构造 `Member` 的地方不再填 `Leader`，quorum 算术与 `--initial-cluster` 渲染不变
+- [x] `GLOSSARY.md` 与 `AGENTS.md` 里描述 `etcdmembers` 列的地方同步
+- [x] 票据里记录待确认项：`kcm`（不在本仓库）是否读 `.status.leader`
+- [x] `go test -race -shuffle=on ./...` 通过；`crapper .` 与 `dryer .` 通过
 
 ## Comments
 
