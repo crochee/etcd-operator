@@ -1,0 +1,231 @@
+# Quick start
+
+From an empty cluster to a running three-member etcd cluster, a client talking
+to it with the admin certificate, a snapshot, and cleanup.
+
+**Everything the operator issues goes through cert-manager** (the self-signed
+CA and the member certificates alike), so cert-manager must be running in the
+cluster first. You also need a default StorageClass for the members' data
+claims. Snapshots need the operator image to carry `-snapshot-agent-image`
+(the manifests in `config/` already set it to the operator image).
+
+## 1. cert-manager
+
+```sh
+helm repo add jetstack https://charts.jetstack.io --force-update
+helm repo update jetstack
+helm install cert-manager jetstack/cert-manager \
+  --version v1.21.3 --namespace cert-manager --create-namespace \
+  --set crds.enabled=true
+```
+
+## 2. Install the operator
+
+On a local kind cluster, build the image, load it and apply the manifests:
+
+```sh
+kind create cluster --name etcd-operator-e2e
+make images
+make load-images
+kubectl apply -f deploy/kind/local-path-storage.yaml
+kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=180s
+make deploy
+```
+
+`deploy/kind/local-path-storage.yaml` is the default StorageClass a kind
+cluster does not ship with; `make load-images` has already loaded its
+provisioner image. `make deploy` applies the CRDs, the RBAC and the Deployment into
+`etcd-operator-system` (server-side apply; the CRDs embed the Pod template
+schema and exceed the client-side apply annotation limit).
+
+On a cluster of your own, push the image and pass the same registry and tag to
+`make deploy`:
+
+```sh
+make images IMG_REGISTRY=<registry> IMG_TAG=<tag>
+docker push <registry>:<tag>
+make deploy IMG_REGISTRY=<registry> IMG_TAG=<tag>
+```
+
+## 3. Create an etcd cluster
+
+```sh
+kubectl apply -f config/samples/etcd.crochee.io_v1alpha1_etcdcluster.yaml
+```
+
+The sample is a three-member cluster of etcd `3.7.0-0` in
+`etcd-operator-system`. A minimal cluster of your own:
+
+```yaml
+apiVersion: etcd.crochee.io/v1alpha1
+kind: EtcdCluster
+metadata:
+  name: demo
+  namespace: default
+spec:
+  repository: registry.k8s.io/etcd
+  version: 3.7.0-0
+  replicas: 3
+  volumeClaimTemplates:
+    - name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 1Gi
+  podTemplate:
+    spec:
+      containers:
+        - name: etcd
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+```
+
+`spec.repository` + `spec.version` name the etcd image; `spec.podTemplate` is
+yours to shape (the operator overlays only what the protocol needs: the image,
+command line, certificate and data mounts, and the cluster labels). The
+template must have a container named `etcd`. `volumeClaimTemplates` must
+contain one named `data`.
+
+## 4. Watch it form
+
+```sh
+kubectl -n default get etcdclusters,etcdmembers,pods -w
+kubectl -n default get etcdclusters
+```
+
+`kubectl get etcdclusters` shows `Ready`, `Phase`, `Version`, `Endpoint`,
+`Admin Secret` and `Age`. Members appear one at a time: each new
+`EtcdMember` joins as a learner and is promoted only when etcd accepts the
+promotion (a learner is never `Ready`). `kubectl get etcdmembers` is the
+technician view (`Cluster`, `Phase`, `State`, `Ready`, `Leader`, `Member ID`,
+`Age`).
+
+The cluster answers on `status.endpoint`, the headless client Service that
+resolves to the Ready members:
+
+```sh
+kubectl -n default get etcdcluster demo -o jsonpath='{.status.endpoint}{"\n"}'
+```
+
+## 5. Connect with the admin certificate
+
+The operator publishes the root client certificate in `<cluster>-admin`
+(keys `ca.crt`, `tls.crt`, `tls.key`) and names it in
+`status.adminSecret`. The operator does not create etcd users for you: create
+your own users and roles with this certificate.
+
+```sh
+kubectl -n default get secret demo-admin -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+kubectl -n default get secret demo-admin -o jsonpath='{.data.tls\.crt}' | base64 -d > client.crt
+kubectl -n default get secret demo-admin -o jsonpath='{.data.tls\.key}' | base64 -d > client.key
+
+kubectl -n default port-forward svc/demo-client 2379:2379 &
+etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=ca.crt --cert=client.crt --key=client.key \
+  endpoint status -w table
+```
+
+Inside the cluster the same certificate works against
+`https://demo-client.<ns>.svc:2379` (Ready members) or any per-member URL in
+`status.endpoints`. A consumer that needs extra client CAs drops a Secret
+labelled `etcd.crochee.io/client-ca=true` (key `ca.crt`) in the cluster's
+namespace.
+
+## 6. Change, pause, expand
+
+- **Scale**: set `spec.replicas` to another odd number (1–7). Scale-up adds
+  one learner at a time; scale-down removes the highest ordinal whose removal
+  keeps quorum, moving the leader first.
+- **Roll the version**: change `spec.version` (for example `3.7.1-0`). Members
+  roll one at a time, followers first, leader last. A downgrade or more than
+  one minor jump leaves members untouched and reports `UpgradeBlocked=True`.
+- **Pause**: `spec.paused: true` stops all mutations; the status still
+  refreshes.
+- **Manual member**: a user-created `EtcdMember` with the label
+  `etcd.crochee.io/cluster=<cluster>` and no ownerRef joins the cluster with
+  its own `spec.podTemplate`; it is not counted against `spec.replicas` and
+  is never removed to scale down.
+
+## 7. Take a snapshot
+
+An `EtcdSnapshot` is one member's snapshot. A manual one, written to a claim
+the operator creates for it:
+
+```yaml
+apiVersion: etcd.crochee.io/v1alpha1
+kind: EtcdSnapshot
+metadata:
+  name: demo-0-manual
+  namespace: default
+spec:
+  cluster: demo
+  member: demo-0
+  destination:
+    pvc:
+      size: 2Gi
+```
+
+```sh
+kubectl -n default get etcdsnapshots -w
+kubectl -n default get etcdsnapshot demo-0-manual -o yaml
+```
+
+One snapshot Job runs at a time per cluster; the Job runs the operator image's
+`snapshot-save` agent against the member's own client URL. `status` reports
+`phase` (`Pending`, `Running`, `Succeeded`, `Failed`), `location`
+(`pvc://demo-0-manual-data/snapshot.db` or `s3://<bucket>/<key>`),
+`sizeBytes` and `revision`.
+
+To write to S3 instead:
+
+```yaml
+  destination:
+    s3:
+      bucket: backups
+      key: etcd/demo-0.db
+      region: us-east-1
+      credentialsSecret:
+        name: s3-creds      # accessKeyID, secretAccessKey, optional sessionToken
+```
+
+**Deleting the `EtcdSnapshot` keeps the data** (`status.location` tells you
+where it is); delete the claim or the S3 object yourself when you no longer
+need it.
+
+### Scheduled backups
+
+```yaml
+spec:
+  backup:
+    every: 6h
+    retention: 5
+    destination:
+      pvc:
+        size: 2Gi
+```
+
+`every`, `retention` and `destination` are set together. Every interval the
+operator creates one scheduled `EtcdSnapshot` per member; per member it keeps
+the newest `retention` scheduled snapshots and deletes the older ones **with
+their data**. Snapshots created by hand are never pruned. A paused cluster
+takes no new snapshots and prunes none.
+
+Snapshot restore is separate: `spec.snapshot.s3` on a new `EtcdCluster`
+restores a snapshot once at bootstrap, before the cluster forms (see
+`docs/adr/0003-snapshot-restore-is-bootstrap-only.md`).
+
+## 8. Clean up
+
+```sh
+kubectl delete etcdcluster demo -n default
+kind delete cluster --name etcd-operator-e2e    # local kind only
+```
+
+Deleting the cluster makes the operator remove each member from etcd, then
+delete the member, its Pod, claims and certificates. Snapshot data (S3 objects
+and snapshot claims) is kept. If another finalizer holds the cluster (for
+example a consumer still using it), the operator keeps serving until that
+finalizer is gone.
+
+See `GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.

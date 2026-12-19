@@ -8,13 +8,20 @@ ordinal-preserving replacement, alarm remediation, PodDisruptionBudgets,
 It runs standalone (`cmd/etcd-operator`) or is embedded in `kcm-operator` as a
 library (`api/v1alpha1` + `controller`) in the same process.
 
+New to the operator? See [`docs/quickstart.md`](docs/quickstart.md).
+
 ## CRDs
 
-- **EtcdCluster** — the desired cluster (`version`, odd `replicas` 1–7,
-  immutable `storage`, `resources`, `ca`, `paused`, immutable `snapshot`).
+- **EtcdCluster** — the desired cluster (`repository`, `version`, odd
+  `replicas` 1–7, `volumeClaimTemplates`, user-owned `podTemplate`, `ca`,
+  `paused`, immutable bootstrap `snapshot`, optional `backup` schedule).
 - **EtcdMember** — persisted member state (`phase`, `recreateCount`,
-  `memberID`, `state`, `ready`, `leader`, conditions); named
-  `<cluster>-<ordinal>`; owns its Pod and PVC.
+  `memberID`, `state`, `ready`, `leader`, `peerURL`, conditions); named
+  `<cluster>-<ordinal>`; owns its Pod, claims, and its peer/server
+  Certificates and Secrets.
+- **EtcdSnapshot** — one member's snapshot to S3 or a fresh PVC, taken by a
+  Job running the operator image's `snapshot-save` agent (`phase`, `location`,
+  `sizeBytes`, `revision`).
 Consumers are not a CRD here. The operator publishes `<cluster>-admin` (the
 `etcd-admin` client certificate, root role), `status.endpoint` (the headless
 client Service, one name that resolves to every answering member) and
@@ -28,8 +35,10 @@ and Age; `kubectl get etcdmembers` is the technician view.
 
 ## Design rules
 
-- Single reconciler per cluster: at most one change in flight; different
-  clusters run in parallel.
+- Two controllers: `EtcdClusterReconciler` owns the cluster, its members and
+  etcd membership (one change in flight per cluster; different clusters run in
+  parallel); `EtcdMemberReconciler` owns each member's Pod, claims and
+  certificates.
 - Every pass refreshes live etcd state first; status observation fields are
   never decision inputs.
 - Promotion relies on etcd's own learner catch-up check.
@@ -40,7 +49,8 @@ and Age; `kubectl get etcdmembers` is the technician view.
   progress in `status.maintenance`.
 - `spec.paused` stops all mutations; the status still refreshes.
 - Snapshot restore happens once at bootstrap before `status.clusterID` is
-  latched (see `docs/adr/0003-snapshot-restore-is-bootstrap-only.md`).
+  latched (see `docs/adr/0003-snapshot-restore-is-bootstrap-only.md`);
+  `EtcdSnapshot` is unrelated to it.
 - Members prefer different nodes (preferred host anti-affinity), run under a
   PDB sized to the quorum of the larger of live voters and desired replicas,
   and roll without interruption: followers first, best-effort leader move,
@@ -53,11 +63,16 @@ and Age; `kubectl get etcdmembers` is the technician view.
   extra client CAs are trusted via Secrets labelled
   `etcd.crochee.io/client-ca=true`. Consumers hold a finalizer on an
   `EtcdCluster` to keep it serving while a consumer still uses it.
-- Pod template: `EtcdCluster.spec.podTemplate` is the rendered desired template
-  (controller-owned, not a user input); each `EtcdMember` carries the current
-  template of its Pod in `spec.podTemplate` and starts its Pod from that
-  template and no other (see
-  `docs/adr/0005-pod-template-in-the-cr-and-headless-client-service.md`).
+- Pod template: `EtcdCluster.spec.podTemplate` is the user's input; the
+  operator overlays only what the protocol requires (image, command line,
+  certificate and data mounts, labels). Each `EtcdMember` carries the
+  effective template of its Pod in `spec.podTemplate` and starts its Pod from
+  that template and no other (see `docs/adr/0008-user-pod-template-and-claim-templates.md`).
+- Snapshots: `EtcdSnapshot` snapshots one member through a Job running the
+  operator image's `snapshot-save` agent against that member's client URL;
+  one snapshot runs at a time per cluster; `EtcdCluster.spec.backup` schedules
+  one per member with per-member retention; deleting a snapshot by hand keeps
+  its data (see `docs/adr/0011-etcdsnapshot-per-member-snapshots.md`).
 - Version gate: rolling to the desired template is refused (no member spec or
   Pod changes, scale-up waits) when its etcd version is a downgrade or more
   than one minor above a member's; the cluster reports `UpgradeBlocked=True` and
