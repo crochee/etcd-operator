@@ -515,6 +515,50 @@ func TestMergeArgsLaysUserFlagsOverOperatorFlags(t *testing.T) {
 	}
 }
 
+// The flags the operator owns are refused in the Pod template instead of
+// being overridden or dropped, in both `--flag value` and `--flag=value`
+// forms, and the error names the offending flag.
+func TestOverlayTemplateRefusesProtectedEtcdArgs(t *testing.T) {
+	flags := []string{
+		"--name", "--data-dir", "--listen-peer-urls", "--listen-client-urls",
+		"--initial-advertise-peer-urls", "--advertise-client-urls", "--initial-cluster",
+		"--initial-cluster-token", "--initial-cluster-state", "--cert-file", "--key-file",
+		"--trusted-ca-file", "--peer-cert-file", "--peer-key-file", "--peer-trusted-ca-file",
+		"--client-cert-auth", "--peer-client-cert-auth",
+	}
+	for _, flag := range flags {
+		for _, args := range [][]string{{flag, "value"}, {flag + "=value"}, {flag}} {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				cluster := testCluster()
+				cluster.Spec.PodTemplate.Spec.Containers[0].Args = args
+				if _, err := EffectiveTemplate(cluster); err == nil {
+					t.Fatalf("the template setting %s should be refused", flag)
+				} else if !strings.Contains(err.Error(), flag) {
+					t.Errorf("the refusal should name %s, got %v", flag, err)
+				}
+			})
+		}
+	}
+}
+
+// Flags outside the protected list merge and pass through unchanged: no
+// per-version allowlist.
+func TestOverlayTemplateAllowsUnprotectedEtcdArgs(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+		"--quota-backend-bytes", "1024",
+	}
+	template := mustTemplate(t, cluster)
+	joined := strings.Join(template.Spec.Containers[0].Args, " ")
+	for _, want := range []string{"--feature-gates=Example=true", "--experimental-initial-corrupt-check", "--quota-backend-bytes 1024"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the etcd args should carry %q, got %v", want, template.Spec.Containers[0].Args)
+		}
+	}
+}
+
 // Merging the operator's arguments over an already merged list leaves it
 // alone for any shape of user arguments.
 func TestMergeArgsIsIdempotent(t *testing.T) {
