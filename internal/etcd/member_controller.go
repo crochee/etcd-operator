@@ -149,6 +149,11 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			case !apierrors.IsNotFound(err):
 				return ctrl.Result{}, fmt.Errorf("reading the claim %s of EtcdMember %s: %w", name, member.Name, err)
 			}
+			// The member resuming the retained data must use that claim: an
+			// empty data directory never starts under its old identity.
+			if claimTemplate.Name == dataVolume && resumingRetainedData(cluster, member) {
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
 			desired, err := MemberClaim(cluster, member, claimTemplate, r.Scheme)
 			if err != nil {
 				return ctrl.Result{}, &permanentError{err: err}
@@ -215,10 +220,10 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	}
 
 	// No Pod: start it from the template the member's spec carries. A member
-	// etcd does not list yet waits — only the seed of a forming cluster runs
-	// before etcd lists it.
+	// etcd does not list yet waits — only the seed of a forming cluster and
+	// the member resuming its retained data claim run before etcd lists it.
 	bootstrap := memberIsSeed(cluster, member)
-	if !bootstrap && member.Status.MemberID == "" {
+	if !bootstrap && !resumingRetainedData(cluster, member) && member.Status.MemberID == "" {
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
 	podSpec := PodSpec{
@@ -274,15 +279,15 @@ func (r *EtcdMemberReconciler) restartPod(ctx context.Context, member *etcdv1alp
 }
 
 // memberRole returns the role label of the Pod of a member: what etcd last
-// reported of it, the seed of the forming cluster as a voter and anyone else
-// not listed yet as a learner.
+// reported of it, the seed of the forming cluster and the member resuming its
+// retained data as a voter, and anyone else not listed yet as a learner.
 func memberRole(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) string {
 	switch {
 	case member.Status.State == etcdv1alpha1.EtcdMemberVoter:
 		return etcdv1alpha1.EtcdRoleVoter
 	case member.Status.State == etcdv1alpha1.EtcdMemberLearner:
 		return etcdv1alpha1.EtcdRoleLearner
-	case memberIsSeed(cluster, member):
+	case memberIsSeed(cluster, member), resumingRetainedData(cluster, member):
 		return etcdv1alpha1.EtcdRoleVoter
 	default:
 		return etcdv1alpha1.EtcdRoleLearner
