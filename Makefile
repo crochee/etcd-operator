@@ -71,7 +71,7 @@ load-images: ## load the operator and the cached images into the kind cluster
 retag = sed -e 's|ghcr.io/crochee/etcd-operator:[A-Za-z0-9._-]*|$(IMG_REGISTRY):$(IMG_TAG)|g'
 
 deploy: ## apply the CRDs, the RBAC and the Deployment
-	kubectl kustomize config/default | $(retag) | kubectl apply -f -
+	kubectl kustomize config/default | $(retag) | kubectl apply --server-side --force-conflicts -f -
 
 # The images `make e2e` loads so member Pods never wait on a registry.
 ETCD_E2E_IMAGES ?= registry.k8s.io/etcd:3.7.0-0 registry.k8s.io/etcd:3.7.1-0
@@ -91,8 +91,10 @@ e2e: ## the etcd operator e2e on kind: real etcd, cert-manager, storage, scale u
 	KUBECONFIG=$(E2E_KUBECONFIG) helm install cert-manager jetstack/cert-manager --version $(CERT_MANAGER_VERSION) --namespace cert-manager --create-namespace --set crds.enabled=true --set startupapicheck.enabled=false --wait
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply -f deploy/kind/local-path-storage.yaml
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=180s
-	KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply -f config/crd/bases
-	KUBECONFIG=$(E2E_KUBECONFIG) kubectl kustomize config/default | $(retag) | KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply -f -
+	# The CRDs carry the embedded PodTemplateSpec schema and are larger than the
+	# 256 KiB last-applied-configuration annotation limit: server-side apply.
+	KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply --server-side --force-conflicts -f config/crd/bases
+	KUBECONFIG=$(E2E_KUBECONFIG) kubectl kustomize config/default | $(retag) | KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply --server-side --force-conflicts -f -
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl -n etcd-operator-system rollout status deployment/etcd-operator --timeout=180s
 	KUBECONFIG=$(E2E_KUBECONFIG) KUBEBUILDER_ASSETS= $(GO) test -tags e2e ./test/e2e/ -v -count=1 -timeout 40m
 
