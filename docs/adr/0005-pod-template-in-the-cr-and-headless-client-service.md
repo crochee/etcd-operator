@@ -65,6 +65,10 @@ status: accepted
   `configmaps` 的 `delete` 权限。
 - 消费者（如 `kcm`）读 `EtcdCluster.status.endpoints` 的地方要从 string 改成 `[]string`，或改用
   `status.endpoint`（一个 headless Service 名，解析到 Ready 成员）。
+- `status.endpoints` 在同为 `v1alpha1` 的前提下从 string 改成 `[]string`，已存对象里旧的 string
+  值会让新版 controller 的 informer 反序列化失败（列表失败）。首次发布前的 alpha 版本可以这样改：
+  升级时先删掉/迁移旧对象（或在升级前用旧 controller 清空该字段）。一旦发布过带 string 值的版本，
+  这个改动就必须按升级规则处理——升 `v1beta1`/`v1` + conversion，或按版本迁移对象，不能原地改类型。
 - `EtcdCluster.spec.podTemplate` 与控制面创建的 `EtcdMember.spec.podTemplate` 都是 controller 写的
   spec 字段：用户手改会被下一次 reconcile 覆盖，API 注释与术语表注明这一点。用户手工创建的
   `EtcdMember` 的 `spec.podTemplate` 例外：它是用户的模板，operator 不改写（见 ADR 0006）。
