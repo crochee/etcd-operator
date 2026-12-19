@@ -98,8 +98,7 @@ kubectl -n default get etcd
 `Version`, `Endpoints` and `Admin Secret`. Members appear one at a time: each new
 `EtcdMember` joins as a learner and is promoted only when etcd accepts the
 promotion (a learner is never `Ready`). `kubectl get etcdmembers` is the
-technician view (`Cluster`, `Phase`, `State`, `Ready`, `Leader`, `Member ID`,
-`Age`).
+technician view (`Cluster`, `Phase`, `State`, `Ready`, `Member ID`, `Age`).
 
 Every member answers under the headless Service named after the cluster, and
 `status.endpoints` lists the client URL of each one:

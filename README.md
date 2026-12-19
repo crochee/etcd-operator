@@ -16,7 +16,7 @@ New to the operator? See [`docs/quickstart.md`](docs/quickstart.md).
   `replicas` 1–7, `volumeClaimTemplates`, user-owned `podTemplate`, `ca`,
   `paused`, immutable bootstrap `snapshot`, optional `backup` schedule).
 - **EtcdMember** — persisted member state (`phase`, `recreateCount`,
-  `memberID`, `state`, `ready`, `leader`, `peerURL`, conditions); named
+  `memberID`, `state`, `ready`, `peerURL`, conditions); named
   `<cluster>-<ordinal>`; owns its Pod, claims, and its peer/server
   Certificates and Secrets.
 - **EtcdSnapshot** — one member's snapshot to S3 or a fresh PVC, taken by a
