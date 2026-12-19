@@ -327,11 +327,53 @@ func TestScaleDownRemovesHighestOrdinalAndMovesLeader(t *testing.T) {
 	if len(members) != 1 || members[0].Name != "east-0" {
 		t.Fatalf("scale-down should leave east-0, got %v", memberNames(members))
 	}
-	if h.callCount("MoveLeader") == 0 {
-		t.Error("the leader should have been moved before removal")
+	calls := h.callOrder()
+	if move, remove := slices.Index(calls, "MoveLeader"), slices.Index(calls, "Remove"); move < 0 || remove < 0 || move > remove {
+		t.Errorf("the leader should have been moved before removal, got calls %v", calls)
 	}
 	if h.callCount("Remove") != 2 {
 		t.Errorf("two members should be removed, got %d Remove calls", h.callCount("Remove"))
+	}
+}
+
+// Leadership is transient, a fact of the protocol, not an attribute of a
+// member: whatever etcd answers, neither the status of an EtcdMember nor the
+// members of the EtcdCluster status carry it.
+func TestStatusCarriesNoLeadership(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	h.reconcile(cluster)
+	ctx := context.Background()
+
+	storedCluster := unstructuredOf("EtcdCluster", cluster.Namespace, cluster.Name)
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(cluster), storedCluster); err != nil {
+		t.Fatalf("reading the EtcdCluster: %v", err)
+	}
+	status, _ := storedCluster.Object["status"].(map[string]any)
+	if _, found := status["leader"]; found {
+		t.Error("the status of an EtcdCluster must not carry a leader field")
+	}
+	listed, _ := status["members"].([]any)
+	if len(listed) != 3 {
+		t.Fatalf("the status of an EtcdCluster should list 3 members, got %v", status["members"])
+	}
+	for _, member := range listed {
+		entry, _ := member.(map[string]any)
+		if _, found := entry["leader"]; found {
+			t.Errorf("the members of an EtcdCluster status must not carry a leader field, got %v", entry)
+		}
+	}
+
+	for _, member := range h.members(cluster) {
+		storedMember := unstructuredOf("EtcdMember", member.Namespace, member.Name)
+		if err := h.client.Get(ctx, client.ObjectKeyFromObject(&member), storedMember); err != nil {
+			t.Fatalf("reading EtcdMember %s: %v", member.Name, err)
+		}
+		memberStatus, _ := storedMember.Object["status"].(map[string]any)
+		if _, found := memberStatus["leader"]; found {
+			t.Errorf("the status of EtcdMember %s must not carry a leader field, got %v", member.Name, memberStatus)
+		}
 	}
 }
 
@@ -528,6 +570,20 @@ func (h *harness) setLeader(cluster *etcdv1alpha1.EtcdCluster, name string) {
 	}
 }
 
+// leaderName returns the name of the member the fake etcd lists as leader.
+func (h *harness) leaderName() string {
+	h.t.Helper()
+	h.protocol.mu.Lock()
+	defer h.protocol.mu.Unlock()
+	for _, listed := range h.protocol.members {
+		if listed.Leader {
+			return listed.Name
+		}
+	}
+	h.t.Fatal("the fake etcd lists no leader")
+	return ""
+}
+
 func TestDataLossReplacesMemberAtSameOrdinal(t *testing.T) {
 	h := newHarness(t)
 	cluster, members := h.readyCluster("east", 3)
@@ -560,6 +616,30 @@ func TestDataLossReplacesMemberAtSameOrdinal(t *testing.T) {
 	}
 	if !h.allReady(cluster) {
 		t.Errorf("the cluster should settle Ready again, got %+v", cluster.Status)
+	}
+}
+
+// A replacement moves leadership away from the member before removing it,
+// exactly as a scale-down does: the leader is not taken out from under the
+// cluster.
+func TestReplacementMovesLeaderBeforeRemovingIt(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	victim := memberByName(t, members, "east-1")
+	claim := h.claim(victim)
+	if claim == nil {
+		t.Fatalf("member east-1 has no claim")
+	}
+	if err := h.client.Delete(context.Background(), claim); err != nil {
+		t.Fatalf("deleting the claim: %v", err)
+	}
+	h.protocol.calls = nil
+	h.reconcile(cluster)
+	calls := h.callOrder()
+	if move, remove := slices.Index(calls, "MoveLeader"), slices.Index(calls, "Remove"); move < 0 || remove < 0 || move > remove {
+		t.Errorf("the leader should have been moved before the replacement removed it, got calls %v", calls)
 	}
 }
 
@@ -719,7 +799,7 @@ func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	if !slices.EqualFunc(before, cluster.Status.Members, func(a, b etcdv1alpha1.EtcdClusterMember) bool {
 		return a.Name == b.Name && a.MemberID == b.MemberID && a.State == b.State &&
-			a.Ready == b.Ready && a.Leader == b.Leader
+			a.Ready == b.Ready
 	}) {
 		t.Errorf("an unreachable etcd should keep the last observed members, before %+v got %+v", before, cluster.Status.Members)
 	}
@@ -735,15 +815,7 @@ func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
 func TestMembersErrorStillProbesKnownMembers(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 3)
-	leader := ""
-	for _, member := range cluster.Status.Members {
-		if member.Leader {
-			leader = member.Name
-		}
-	}
-	if leader == "" {
-		t.Fatalf("no leader member in %+v", cluster.Status.Members)
-	}
+	leader := h.leaderName()
 	down := map[string]bool{}
 	for _, member := range cluster.Status.Members {
 		if member.Name != leader {
