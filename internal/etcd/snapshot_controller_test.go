@@ -621,20 +621,11 @@ func snapshotClaimOf(t *testing.T, h *harness, namespace, name string) *corev1.P
 	return claim
 }
 
-// bindSnapshotClaim marks the claim named name Bound, as the volume binder
-// does.
-func bindSnapshotClaim(t *testing.T, h *harness, namespace, name string) {
-	t.Helper()
-	claim := snapshotClaimOf(t, h, namespace, name)
-	claim.Status.Phase = corev1.ClaimBound
-	if err := h.client.Status().Update(context.Background(), claim); err != nil {
-		t.Fatalf("binding claim %s: %v", name, err)
-	}
-}
-
-// A snapshot with a PVC destination first creates its own claim, waits for
-// it to be Bound, and only then creates a Job that writes the snapshot to
-// the claim.
+// A snapshot with a PVC destination creates its own claim and a Job that
+// writes the snapshot to it. The claim is not awaited Bound: with a
+// WaitForFirstConsumer storage class it binds only once the Job's Pod
+// schedules. The claim is not owned by the snapshot: deleting the snapshot
+// without prune keeps the data.
 func TestSnapshotPVCSuccess(t *testing.T) {
 	h := newHarness(t)
 	cluster, members := h.readyCluster("east", 1)
@@ -644,22 +635,18 @@ func TestSnapshotPVCSuccess(t *testing.T) {
 	h.counter.writes = 0
 	result := h.reconcileSnapshot(snapshot)
 	if result.RequeueAfter == 0 {
-		t.Error("a snapshot waiting for its claim should requeue")
+		t.Error("a snapshot whose Job is running should requeue")
 	}
 	stored := h.storedSnapshot(snapshot)
 	if !slices.Contains(stored.Finalizers, etcdv1alpha1.EtcdSnapshotFinalizer) {
 		t.Errorf("the snapshot should carry its finalizer, got %v", stored.Finalizers)
 	}
-	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhasePending {
-		t.Errorf("a snapshot whose claim is not bound should be Pending, got %+v", stored.Status)
-	}
-	if jobs := jobsIn(t, h, cluster.Namespace); len(jobs) != 0 {
-		t.Errorf("a snapshot whose claim is not bound should create no Job, got %d", len(jobs))
-	}
 	claim := snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
-	owner := metav1.GetControllerOf(claim)
-	if owner == nil || owner.Kind != "EtcdSnapshot" || owner.Name != name || owner.UID != stored.UID {
-		t.Errorf("the claim should be owned by the EtcdSnapshot, got %+v", owner)
+	if owner := metav1.GetControllerOf(claim); owner != nil {
+		t.Errorf("the claim should not be owned by the snapshot, got controller %+v", owner)
+	}
+	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name || claim.Labels[etcdv1alpha1.EtcdMemberLabel] != members[0].Name {
+		t.Errorf("the claim should name its cluster and member, got %v", claim.Labels)
 	}
 	wantSize := resource.MustParse("1Gi")
 	if got := claim.Spec.Resources.Requests[corev1.ResourceStorage]; got.Cmp(wantSize) != 0 {
@@ -669,19 +656,6 @@ func TestSnapshotPVCSuccess(t *testing.T) {
 		t.Errorf("the claim should use storage class fast, got %v", claim.Spec.StorageClassName)
 	}
 
-	// A settled Pending pass writes nothing.
-	h.counter.writes = 0
-	h.reconcileSnapshot(snapshot)
-	if h.counter.writes != 0 {
-		t.Errorf("a settled unbound-claim pass should write nothing, made %d writes", h.counter.writes)
-	}
-
-	bindSnapshotClaim(t, h, cluster.Namespace, name+"-data")
-	h.counter.writes = 0
-	result = h.reconcileSnapshot(snapshot)
-	if result.RequeueAfter == 0 {
-		t.Error("a snapshot whose Job is running should requeue")
-	}
 	stored = h.storedSnapshot(snapshot)
 	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseRunning || stored.Status.JobName != name ||
 		stored.Status.StartedAt == nil || stored.Status.Location != "" {

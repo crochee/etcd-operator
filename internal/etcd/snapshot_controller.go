@@ -159,13 +159,8 @@ func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			"the operator was started without the snapshot agent image")
 	}
 	if snap.Spec.Destination.PVC != nil {
-		claim, bound, err := r.convergeClaim(ctx, &snap)
-		if err != nil {
+		if _, err := r.ensureClaim(ctx, &snap); err != nil {
 			return ctrl.Result{}, err
-		}
-		if !bound {
-			return r.pendingSnapshot(ctx, &snap, "",
-				fmt.Sprintf("claim %s of EtcdSnapshot %s is not bound yet", claim.Name, snap.Name))
 		}
 	}
 	job, err := r.convergeJob(ctx, &snap, &cluster)
@@ -310,15 +305,16 @@ func ownedJob(snap *etcdv1alpha1.EtcdSnapshot, job *batchv1.Job) (*batchv1.Job, 
 	return job, nil
 }
 
-// convergeClaim returns the claim that holds the snapshot, creating it when
-// it is not there yet, and reports whether it is Bound. An existing claim is
-// the snapshot's only when its controller owner and labels are the
-// snapshot's.
-func (r *EtcdSnapshotReconciler) convergeClaim(ctx context.Context,
-	snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeClaim, bool, error) {
-	desired, err := SnapshotClaim(snap, r.Scheme)
+// ensureClaim returns the claim that holds the snapshot, creating it when it
+// is not there yet. It does not wait for the claim to be Bound: with a
+// WaitForFirstConsumer storage class the claim binds only when the Job's Pod
+// schedules, so the Job must exist first. An existing claim belongs to the
+// snapshot only when its labels are the snapshot's.
+func (r *EtcdSnapshotReconciler) ensureClaim(ctx context.Context,
+	snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeClaim, error) {
+	desired, err := SnapshotClaim(snap)
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	stored := &corev1.PersistentVolumeClaim{}
 	err = r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored)
@@ -326,29 +322,32 @@ func (r *EtcdSnapshotReconciler) convergeClaim(ctx context.Context,
 		createErr := r.Client.Create(ctx, desired)
 		switch {
 		case createErr == nil:
-			return desired, false, nil
+			return desired, nil
 		case !apierrors.IsAlreadyExists(createErr):
-			return nil, false, fmt.Errorf("creating the claim of EtcdSnapshot %s: %w", snap.Name, createErr)
+			return nil, fmt.Errorf("creating the claim of EtcdSnapshot %s: %w", snap.Name, createErr)
 		}
 		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
-			return nil, false, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
+			return nil, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
 		}
 	} else if err != nil {
-		return nil, false, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
+		return nil, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
 	}
 	if err := ownedClaim(snap, stored); err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	return stored, stored.Status.Phase == corev1.ClaimBound, nil
+	return stored, nil
 }
 
-// ownedClaim refuses a claim named after the snapshot that the snapshot does
-// not own.
+// ownedClaim refuses a claim named after the snapshot that does not carry
+// the snapshot's labels, or that another controller owns.
 func ownedClaim(snap *etcdv1alpha1.EtcdSnapshot, claim *corev1.PersistentVolumeClaim) error {
-	controller := metav1.GetControllerOf(claim)
-	if controller == nil || controller.UID != snap.UID ||
-		claim.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
-		claim.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member {
+	if controller := metav1.GetControllerOf(claim); controller != nil && controller.UID != snap.UID {
+		return fmt.Errorf("claim %s/%s exists and is controlled by %s %s, not by this EtcdSnapshot",
+			claim.Namespace, claim.Name, controller.Kind, controller.Name)
+	}
+	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
+		claim.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member ||
+		claim.Labels[snapshotNameLabel] != snap.Name {
 		return fmt.Errorf("claim %s/%s exists and is not owned by EtcdSnapshot %s", claim.Namespace, claim.Name, snap.Name)
 	}
 	return nil
@@ -682,10 +681,16 @@ func snapshotLabels(cluster, member string) map[string]string {
 	}
 }
 
+// snapshotNameLabel names the EtcdSnapshot of a rendered object (its Job is
+// owned by one, its claim is not: the claim's data outlives the deletion of
+// the snapshot).
+const snapshotNameLabel = "etcd.crochee.io/snapshot"
+
 // SnapshotClaim returns the claim that holds the snapshot: <snapshot>-data,
-// of the size and storage class of the PVC destination, owned by the
-// EtcdSnapshot.
-func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot, scheme *runtime.Scheme) (*corev1.PersistentVolumeClaim, error) {
+// of the size and storage class of the PVC destination. The EtcdSnapshot is
+// not its controller: deleting the snapshot without the prune annotation
+// keeps the data. The labels name the snapshot that created it.
+func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeClaim, error) {
 	destination := snap.Spec.Destination.PVC
 	if destination == nil {
 		return nil, fmt.Errorf("etcd snapshot %s has no PVC destination", snap.Name)
@@ -694,7 +699,11 @@ func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot, scheme *runtime.Scheme) (*co
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      SnapshotClaimName(snap.Name),
 			Namespace: snap.Namespace,
-			Labels:    snapshotLabels(snap.Spec.Cluster, snap.Spec.Member),
+			Labels: map[string]string{
+				etcdv1alpha1.EtcdClusterLabel: snap.Spec.Cluster,
+				etcdv1alpha1.EtcdMemberLabel:  snap.Spec.Member,
+				snapshotNameLabel:             snap.Name,
+			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{
 			AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
@@ -705,9 +714,6 @@ func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot, scheme *runtime.Scheme) (*co
 	}
 	if destination.StorageClassName != nil {
 		claim.Spec.StorageClassName = ptr.To(*destination.StorageClassName)
-	}
-	if err := own(snap, claim, scheme); err != nil {
-		return nil, fmt.Errorf("the snapshot claim %s: %w", claim.Name, err)
 	}
 	return claim, nil
 }
