@@ -21,8 +21,16 @@ _Avoid_: slot, index
 _Avoid_: root password, admin key
 
 **Pod template**:
-`EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command/args、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），叠加是幂等的，成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
+`EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），并把用户写在 `etcd` 容器 `args` 里的参数合并进 operator 的启动参数：operator 的参数保持顺序与位置作底，与 operator 重名的用户 flag 取代 operator 那一组（用户值生效，`--flag value` 与 `--flag=value` 都识别），用户独有的 flag 按用户顺序追加在后；合并在已叠加的模板上再叠加也不变（幂等），受保护 flag 见 **Protected etcd args**。成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
+
+**Protected etcd args**:
+`api/v1alpha1.EtcdProtectedArgs` 显式列出的 etcd flag：成员身份、数据目录、监听与广播地址、initial cluster 与 TLS 设置（`--name`、`--data-dir`、`--listen-peer-urls`、`--initial-cluster`、`--cert-file` 等 17 个）。用户 Pod 模板的 `etcd` 容器 `args` 命中清单（`--flag value`、`--flag=value` 或无值写法）时模板被永久拒绝：集群 `Ready=False`、reason `ProtectedFlag`、message 点名 flag；不改成员模板、不删 Pod、不动数据，不静默丢弃也不覆盖，没有逃生口（已叠加生效模板自带的 operator 受保护 flag 除外，保证幂等）。清单之外的 flag（`--feature-gates`、`--experimental-*`、`--quota-backend-bytes` 等）一律放行，不按 etcd 版本做白名单校验。
+_Avoid_: reserved flags, locked flags
+
+**Never-ready member**:
+在其 spec 当前 Pod 模板下从未应答过 etcd 协议的成员：成员注解 `etcd.crochee.io/ready-template-hash` 不指向当前模板叠加后的 hash，或没有注解、模板无法渲染。这类成员不进 recreate 阶梯，超过就绪超时、达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据 claim 保持不动；超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后它取新模板并重启 Pod（手工成员重启自己的模板），恢复 Ready 并使 `recreateCount` 清零；数据丢失、CORRUPT 告警等其他替换路径不受影响。
+_Avoid_: stuck member, bad member
 
 **Manual member**:
 用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，带 `etcd.crochee.io/cluster` 标签指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
@@ -61,11 +69,11 @@ _Avoid_: victim（泛称时）
 _Avoid_: upgrade rollout（单独使用）
 
 **RecreateCount**:
-成员 Pod 未 Ready 时被重建的次数，存在 `EtcdMember.status.recreateCount`，删除 Pod 前写入、成员 Ready 时清零；达到 3 次改为替换（`Phase: Replacing`）。
+成员 Pod 未 Ready 时被重建的次数，存在 `EtcdMember.status.recreateCount`，删除 Pod 前写入、成员 Ready 时清零；达到 3 次改为替换（`Phase: Replacing`）。当前模板下从未 Ready 的成员不进此阶梯（见 **Never-ready member**）。
 _Avoid_: restart count, retry count
 
 **Replacement**:
-把成员从 etcd 移除、等旧 Pod 与 PVC 消失后，在同一 ordinal 上以新身份（新 member ID）作为 learner 加入。数据丢失（PVC 消失）、CORRUPT 告警或连续三次重建失败会触发。
+把成员从 etcd 移除、等旧 Pod 与 PVC 消失后，在同一 ordinal 上以新身份（新 member ID）作为 learner 加入。数据丢失（PVC 消失）、CORRUPT 告警或连续三次重建失败会触发；当前模板下从未 Ready 的成员不会触发替换（见 **Never-ready member**）。
 _Avoid_: recreate（原地重建 Pod 时）, rejoin
 
 **Data loss**:

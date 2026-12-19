@@ -83,9 +83,14 @@ spec:
 
 `spec.repository` + `spec.version` name the etcd image; `spec.podTemplate` is
 yours to shape (the operator overlays only what the protocol needs: the image,
-command line, certificate and data mounts, and the cluster labels). The
-template must have a container named `etcd`. `volumeClaimTemplates` must
-contain one named `data`.
+the etcd command, certificate and data mounts, and the cluster labels). The
+template must have a container named `etcd`. Extra etcd flags go in that
+container's `args`, for example `--feature-gates=...` or
+`--quota-backend-bytes=...`: the operator's flags are the base, a flag named
+like one of the operator's takes the value you write, and your other flags
+follow. `EtcdProtectedArgs` (member identity, data directory, listen/advertise
+addresses, initial cluster, TLS) are refused with `ProtectedFlag` rather than
+overridden. `volumeClaimTemplates` must contain one named `data`.
 
 ## 4. Watch it form
 
@@ -142,6 +147,12 @@ client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
 - **Roll the version**: change `spec.version` (for example `3.7.1-0`). Members
   roll one at a time, followers first, leader last. A downgrade or more than
   one minor jump leaves members untouched and reports `UpgradeBlocked=True`.
+- **etcd args**: put extra flags in the `etcd` container's `args` of
+  `spec.podTemplate`; they merge over the operator's flags and roll the
+  members one at a time. A misspelled flag keeps a member from starting; a
+  member never Ready on its current template is not recreated or replaced
+  (the cluster reports `MemberNeverReady` and its data claim stays), and
+  fixing the flag brings it back to Ready.
 - **Pause**: `spec.paused: true` stops all mutations; the status still
   refreshes.
 - **Manual member**: a user-created `EtcdMember` with the label

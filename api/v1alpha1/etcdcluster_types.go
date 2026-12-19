@@ -525,8 +525,10 @@ type EtcdClusterSpec struct {
 	// PodTemplate is the Pod every member is built from, the user's input:
 	// it has to hold a container named etcd. The operator overlays what the
 	// etcd protocol requires: the image of the etcd container
-	// (<repository>:<version>), its command and flags, the certificate
-	// volumes and mounts and the claims of spec.volumeClaimTemplates; the
+	// (<repository>:<version>), its command, the certificate volumes and
+	// mounts and the claims of spec.volumeClaimTemplates; the flags in the
+	// etcd container's args are merged over the operator's (same-named user
+	// flags win, other user flags follow, EtcdProtectedArgs are refused). The
 	// rest (resources, probes, affinity, other volumes and containers) is the
 	// user's. Each EtcdMember hands the template in its own spec to its Pod.
 	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate"`
