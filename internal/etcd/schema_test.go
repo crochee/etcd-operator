@@ -12,6 +12,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,10 +68,10 @@ func TestEtcdClusterCRDShape(t *testing.T) {
 	if strings.Contains(string(raw), "preserve-unknown-fields") {
 		t.Error("the schema must not preserve unknown fields")
 	}
-	// The odd-number rule judges a spec that leaves replicas out too, since
+	// The zero-or-odd rule judges a spec that leaves replicas out too, since
 	// the API server checks the default against it before storing.
-	if !strings.Contains(string(raw), "self.replicas % 2 == 1") {
-		t.Error("replicas must be checked to be odd")
+	if !strings.Contains(string(raw), "self.replicas == 0 || self.replicas % 2 == 1") {
+		t.Error("replicas must be checked to be 0 or odd")
 	}
 }
 
@@ -108,7 +109,9 @@ func TestEtcdMemberCRDShape(t *testing.T) {
 }
 
 // The EtcdCluster of config/samples is one the CRD accepts, with every
-// default applied.
+// default applied. It is created from its YAML rather than from the typed
+// value, so the fields it leaves out, replicas among them, are the ones the
+// API server fills in.
 func TestTheEtcdClusterSampleIsAccepted(t *testing.T) {
 	c := newClient(t, nil)
 	ctx := context.Background()
@@ -125,7 +128,12 @@ func TestTheEtcdClusterSampleIsAccepted(t *testing.T) {
 		t.Fatalf("the sample should name its namespace and itself:\n%s", data)
 	}
 	sample.Namespace = namespace
-	if err := c.Create(ctx, &sample); err != nil {
+	object := &unstructured.Unstructured{Object: map[string]any{}}
+	if err := yaml.Unmarshal(data, &object.Object); err != nil {
+		t.Fatalf("parsing the sample as an unstructured object: %v", err)
+	}
+	object.SetNamespace(namespace)
+	if err := c.Create(ctx, object); err != nil {
 		t.Fatalf("creating the sample EtcdCluster: %v", err)
 	}
 	stored := &etcdv1alpha1.EtcdCluster{}
@@ -150,7 +158,7 @@ func TestEtcdClusterRejectsInvalidSpec(t *testing.T) {
 		{"four version numbers", `{"version": "3.7.0.1"}`, "spec.version"},
 		{"even replicas", `{"version": "3.7.0", "replicas": 2}`, "spec.replicas"},
 		{"four replicas", `{"version": "3.7.0", "replicas": 4}`, "spec.replicas"},
-		{"zero replicas", `{"version": "3.7.0", "replicas": 0}`, "spec.replicas"},
+		{"six replicas", `{"version": "3.7.0", "replicas": 6}`, "spec.replicas"},
 		{"nine replicas", `{"version": "3.7.0", "replicas": 9}`, "spec.replicas"},
 		{"a fraction of a member", `{"version": "3.7.0", "replicas": 1.5}`, "spec.replicas"},
 		{"no claim template named data", `{"version": "3.7.0", "volumeClaimTemplates": [{"name": "fast", "spec": {}}]}`, "spec.volumeClaimTemplates"},
@@ -193,6 +201,7 @@ func TestEtcdClusterKeepsExplicitValues(t *testing.T) {
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
 	for _, tc := range []struct{ name, spec string }{
+		{"zero members", `{"version": "3.7.0", "replicas": 0}`},
 		{"one member", `{"version": "3.7.0", "replicas": 1}`},
 		{"five members", `{"version": "3.7.0", "replicas": 5}`},
 		{"seven members", `{"version": "3.7.0", "replicas": 7}`},
@@ -242,6 +251,8 @@ func TestEtcdClusterKeepsItsCAAndClaimTemplates(t *testing.T) {
 		{"a rotation policy after one", `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}}}`, `{"version": "3.7.0", "ca": {"issuerRef": {"name": "a"}, "rotateBefore": "720h"}}`, "", false},
 		{"another version", etcdClusterSpec, `{"version": "3.7.1"}`, "", false},
 		{"more replicas", etcdClusterSpec, `{"version": "3.7.0", "replicas": 5}`, "", false},
+		{"no members", etcdClusterSpec, `{"version": "3.7.0", "replicas": 0}`, "", false},
+		{"an even number of members", etcdClusterSpec, `{"version": "3.7.0", "replicas": 2}`, "spec.replicas", true},
 		{"a pod template", etcdClusterSpec, `{"version": "3.7.0", "podTemplate": {"spec": {"containers": [{"name": "etcd", "resources": {"limits": {"cpu": "2"}}}]}}}`, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
