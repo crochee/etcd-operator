@@ -184,23 +184,7 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 // API server, without writing anything: what a paused pass refreshes from.
 // The second result is false while any of them is missing or incomplete.
 func (r *EtcdClusterReconciler) readSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) (map[string]*corev1.Secret, bool, error) {
-	secrets := make(map[string]*corev1.Secret, 3)
-	for _, role := range []string{peerSuffix, serverSuffix, adminSuffix} {
-		secret := &corev1.Secret{}
-		name := cluster.Name + role
-		err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
-		switch {
-		case apierrors.IsNotFound(err):
-			return nil, false, nil
-		case err != nil:
-			return nil, false, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
-		}
-		if len(secret.Data["ca.crt"]) == 0 || len(secret.Data["tls.crt"]) == 0 || len(secret.Data["tls.key"]) == 0 {
-			return nil, false, nil
-		}
-		secrets[name] = secret
-	}
-	return secrets, true, nil
+	return readCertificateSecrets(ctx, r.PKI, cluster)
 }
 
 // clientCAs returns the client CA PEMs declared by Secrets in the namespace

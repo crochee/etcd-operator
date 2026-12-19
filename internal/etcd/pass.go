@@ -9,7 +9,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -81,17 +80,18 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		}
 		p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberCreated, actionMember,
 			"created %s, the seed: it forms the cluster", member.Name)
-		return p.finish(ctx, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
-			"%s is forming the cluster; no member answers yet", member.Name), nil)
-	}
-	if done, s, err := p.ensureClaims(ctx); done {
-		return p.finish(ctx, s, err)
+		s := progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+			"%s is forming the cluster; no member answers yet", member.Name)
+		if p.cluster.Spec.Snapshot != nil && p.status.ClusterID == "" {
+			s = p.snapshotStage(member.Name)
+		}
+		return p.finish(ctx, s, nil)
 	}
 	if done, s, err := p.ensureMemberTemplates(ctx); done {
 		return p.finish(ctx, s, err)
 	}
-	if done, s, err := p.ensurePods(ctx); done {
-		return p.finish(ctx, s, err)
+	if err := p.loadPods(ctx); err != nil {
+		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
 	// Terminating members are taken out of etcd only once the Pods of the
 	// other members exist: a refusal to remove (quorum would break, or etcd
@@ -257,23 +257,18 @@ func (p *pass) memberHash(member *etcdv1alpha1.EtcdMember) (string, error) {
 
 // loadTrustBundle reads the trust bundle ConfigMap the members mount.
 func (p *pass) loadTrustBundle(ctx context.Context) error {
-	bundle := &corev1.ConfigMap{}
-	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: trustedCAName(p.cluster)}, bundle); {
-	case apierrors.IsNotFound(err):
-		return nil
-	case err != nil:
-		return fmt.Errorf("reading the trust bundle of EtcdCluster %s: %w", p.cluster.Name, err)
-	default:
-		p.trustBundle = bundle.Data
-		return nil
+	bundle, err := readTrustBundle(ctx, p.r.Client, p.cluster)
+	if err != nil {
+		return err
 	}
+	p.trustBundle = bundle
+	return nil
 }
 
 // refresh queries live etcd: the member list with each member's status, the
 // cluster ID, and the alarms. A cluster with no member yet, or without its
 // certificates, has nothing to query.
 func (p *pass) refresh(ctx context.Context) {
-	p.pods = map[string]*corev1.Pod{}
 	if p.secrets == nil {
 		return
 	}
@@ -324,6 +319,21 @@ func (p *pass) refresh(ctx context.Context) {
 	p.status.Version = observedVersion(p.cluster, listed)
 	p.status.Members = statusMembers(p.cluster, p.members, listed)
 	p.alarms = p.collectAlarms(ctx, listed)
+}
+
+// loadPods reads the Pods of the members of the cluster into p.pods: what
+// the member controller started, and what a restart left behind.
+func (p *pass) loadPods(ctx context.Context) error {
+	p.pods = map[string]*corev1.Pod{}
+	var pods corev1.PodList
+	if err := p.r.Client.List(ctx, &pods, client.InNamespace(p.cluster.Namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name}); err != nil {
+		return fmt.Errorf("listing the Pods of EtcdCluster %s: %w", p.cluster.Name, err)
+	}
+	for i := range pods.Items {
+		p.pods[pods.Items[i].Name] = &pods.Items[i]
+	}
+	return nil
 }
 
 // collectAlarms lists the active alarms of the cluster: the cluster-wide

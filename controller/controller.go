@@ -85,5 +85,9 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("registering the EtcdCluster controller: %w", err)
 	}
+	members := &etcd.EtcdMemberReconciler{Options: reconciler.Options}
+	if err := members.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("registering the EtcdMember controller: %w", err)
+	}
 	return nil
 }

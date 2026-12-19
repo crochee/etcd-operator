@@ -46,6 +46,28 @@ const EtcdClientCALabel = "etcd.crochee.io/client-ca"
 // EtcdClientCAKey is the key of a labelled client CA Secret holding the PEM.
 const EtcdClientCAKey = "ca.crt"
 
+// EtcdMemberRemovedAnnotation marks an EtcdMember the EtcdCluster controller
+// has taken out of the etcd configuration, or whose EtcdCluster is going
+// away: the member controller deletes its Pod and claims and releases its
+// finalizer.
+const EtcdMemberRemovedAnnotation = "etcd.crochee.io/removed-from-etcd"
+
+// EtcdMemberRestartHashAnnotation is the Pod template hash the EtcdCluster
+// controller lets a member be restarted to reach: the member controller
+// restarts the Pod of the member when it is not at the hash yet, and waits
+// while the annotation names another hash. It is how a roll or a renewed
+// certificate moves one member at a time.
+const EtcdMemberRestartHashAnnotation = "etcd.crochee.io/restart-hash"
+
+// EtcdMemberRestartAnnotation is the token of a recreate of the member's Pod:
+// the EtcdCluster controller advances it, and the member controller deletes a
+// Pod that does not carry the same token.
+const EtcdMemberRestartAnnotation = "etcd.crochee.io/restart-token"
+
+// EtcdPodRestartTokenAnnotation is on the Pod of a member: the value of the
+// restart annotation of its EtcdMember when the Pod was started.
+const EtcdPodRestartTokenAnnotation = "etcd.crochee.io/restart-token"
+
 // EtcdPodTemplateHashAnnotation is on every member Pod: it identifies what the
 // Pod was made of when it started, the Pod template the operator rendered
 // from the spec of its EtcdCluster together with the certificate data of

@@ -215,8 +215,9 @@ func TestVersionChangeMovesTheTemplateThroughTheMembers(t *testing.T) {
 		switch member.Spec.PodTemplate.Spec.Containers[0].Image {
 		case Image(EtcdImageRepository, "3.7.1"):
 			moved++
-			if pod := h.pod(&member); pod != nil && pod.DeletionTimestamp.IsZero() {
-				t.Errorf("the Pod of %s, whose spec took the new template, should be deleting for the restart", member.Name)
+			pod := h.pod(&member)
+			if pod == nil || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != h.podTemplateHashOf(cluster, member.Spec.PodTemplate) {
+				t.Errorf("the Pod of %s, whose spec took the new template, should be restarted on it, got %+v", member.Name, pod)
 			}
 		case Image(EtcdImageRepository, "3.7.0"):
 			pod := h.pod(&member)
@@ -300,8 +301,12 @@ func TestEmptyMemberTemplateWithAnOldPodIsPatchedAndRolled(t *testing.T) {
 	if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), rolled.Spec.PodTemplate) {
 		t.Fatalf("the member should be handed the template the cluster renders, got %+v", rolled.Spec.PodTemplate)
 	}
-	if pod := h.pod(rolled); pod != nil && pod.DeletionTimestamp.IsZero() {
-		t.Error("the Pod made from an earlier template should be deleted for the restart")
+	pod = h.pod(rolled)
+	if pod == nil {
+		t.Fatal("the Pod of the member should have been recreated")
+	}
+	if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != h.podTemplateHashOf(cluster, rolled.Spec.PodTemplate) {
+		t.Error("the Pod made from an earlier template should be restarted on the template the cluster renders")
 	}
 }
 
@@ -656,12 +661,9 @@ func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 	cluster.Finalizers = []string{etcdv1alpha1.EtcdClusterFinalizer}
 	cluster = h.reupdate(cluster)
 	for range 30 {
-		_, err := h.reconciler.Reconcile(context.Background(), requestFor(cluster))
-		if err != nil {
-			t.Fatalf("reconciling deletion: %v", err)
-		}
+		h.reconcile(cluster)
 		h.gc(cluster.Namespace)
-		err = h.client.Get(context.Background(), client.ObjectKeyFromObject(cluster), &etcdv1alpha1.EtcdCluster{})
+		err := h.client.Get(context.Background(), client.ObjectKeyFromObject(cluster), &etcdv1alpha1.EtcdCluster{})
 		if apierrors.IsNotFound(err) {
 			return
 		}
@@ -869,12 +871,9 @@ func TestDeleteSecretsOnClusterDeletion(t *testing.T) {
 		t.Fatalf("deleting the EtcdCluster: %v", err)
 	}
 	for range 30 {
-		_, err := h.reconciler.Reconcile(context.Background(), requestFor(cluster))
-		if err != nil {
-			t.Fatalf("reconciling deletion: %v", err)
-		}
+		h.reconcile(cluster)
 		h.gc(cluster.Namespace)
-		err = h.client.Get(context.Background(), client.ObjectKeyFromObject(cluster), &etcdv1alpha1.EtcdCluster{})
+		err := h.client.Get(context.Background(), client.ObjectKeyFromObject(cluster), &etcdv1alpha1.EtcdCluster{})
 		if apierrors.IsNotFound(err) {
 			break
 		}

@@ -27,14 +27,15 @@ import (
 // the part of kubelet and etcd too: pods start, members answer, leaders are
 // elected and deleted pods finish terminating.
 type harness struct {
-	t          *testing.T
-	client     client.Client
-	counter    *writeCounter
-	recorder   *events.FakeRecorder
-	protocol   *fakeProtocol
-	reconciler *EtcdClusterReconciler
-	now        time.Time
-	nextID     uint64
+	t                *testing.T
+	client           client.Client
+	counter          *writeCounter
+	recorder         *events.FakeRecorder
+	protocol         *fakeProtocol
+	reconciler       *EtcdClusterReconciler
+	memberReconciler *EtcdMemberReconciler
+	now              time.Time
+	nextID           uint64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -43,14 +44,16 @@ func newHarness(t *testing.T) *harness {
 	c := newClient(t, counter)
 	h := &harness{t: t, client: c, counter: counter, recorder: recorder, protocol: protocol,
 		now: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC), nextID: 2000}
-	h.reconciler = &EtcdClusterReconciler{Options: Options{
+	options := Options{
 		Client: c, PKI: c, Scheme: etcdScheme, Recorder: recorder, Dial: protocol.dial,
 		Now:                     func() time.Time { return h.now },
 		MemberReadyTimeout:      5 * time.Minute,
 		MaxRecreates:            3,
 		SnapshotAgentImage:      "example.com/etcd-operator:test",
 		MaxConcurrentReconciles: 1,
-	}}
+	}
+	h.reconciler = &EtcdClusterReconciler{Options: options}
+	h.memberReconciler = &EtcdMemberReconciler{Options: options}
 	return h
 }
 
@@ -99,9 +102,26 @@ func (h *harness) storedCluster(namespace, name string) *etcdv1alpha1.EtcdCluste
 
 func (h *harness) reconcile(cluster *etcdv1alpha1.EtcdCluster) ctrl.Result {
 	h.t.Helper()
-	result, err := h.reconciler.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+	ctx := context.Background()
+	result, err := h.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
 	if err != nil {
 		h.t.Fatalf("reconciling EtcdCluster %s/%s: %v", cluster.Namespace, cluster.Name, err)
+	}
+	// The member controller reconciles every member of the cluster, until
+	// neither it nor the cluster controller writes anything more.
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(cluster), &etcdv1alpha1.EtcdCluster{}); apierrors.IsNotFound(err) {
+		return result
+	}
+	for range 10 {
+		before := h.counter.writes
+		for _, member := range h.members(h.storedCluster(cluster.Namespace, cluster.Name)) {
+			if _, err := h.memberReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(&member)}); err != nil {
+				h.t.Fatalf("reconciling EtcdMember %s: %v", member.Name, err)
+			}
+		}
+		if h.counter.writes == before {
+			break
+		}
 	}
 	return result
 }

@@ -221,9 +221,10 @@ func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key cl
 // reconcileDeletion handles an EtcdCluster that is going. While another
 // finalizer holds the object the cluster keeps serving: a consumer that needs
 // the etcd holds a finalizer on it and releases it when done. Once the
-// operator's finalizer is the only one left, the members are deleted with
-// foreground propagation without etcd calls — the etcd cluster is going away
-// — their finalizers are released, the Secrets of the cluster are deleted and
+// operator's finalizer is the only one left, the members are marked removed
+// and deleted with foreground propagation without etcd calls — the etcd
+// cluster is going away — the member controller deletes their Pods and claims
+// and releases their finalizers, the Secrets of the cluster are deleted and
 // the finalizer leaves once no member is left.
 func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	members []*etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
@@ -234,14 +235,13 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 		return ctrl.Result{}, nil
 	}
 	for _, member := range members {
-		if !member.DeletionTimestamp.IsZero() {
-			if _, err := releaseFinalizer(ctx, r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
-				return ctrl.Result{}, fmt.Errorf("removing the finalizer of EtcdMember %s: %w", member.Name, err)
-			}
-			continue
-		}
-		if err := deleteForeground(ctx, r.Client, member); err != nil {
+		if err := markMemberRemoved(ctx, r.Client, member); err != nil {
 			return ctrl.Result{}, err
+		}
+		if member.DeletionTimestamp.IsZero() {
+			if err := deleteForeground(ctx, r.Client, member); err != nil {
+				return ctrl.Result{}, err
+			}
 		}
 	}
 	if len(members) > 0 {

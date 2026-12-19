@@ -1,5 +1,6 @@
 ---
 status: accepted
+note: 被 ADR 0009 替换：单 Reconciler 拆成 EtcdClusterReconciler 与 EtcdMemberReconciler
 ---
 
 # 单 Reconciler，成员用稳定 ordinal 命名

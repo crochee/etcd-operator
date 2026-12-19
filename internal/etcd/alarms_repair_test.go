@@ -143,13 +143,17 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 		if stored.Status.Phase != etcdv1alpha1.EtcdMemberPhaseRecreating {
 			t.Errorf("attempt %d: phase should be Recreating, got %q", attempt, stored.Status.Phase)
 		}
-		if h.pod(stored) != nil {
-			t.Errorf("attempt %d: the Pod should have been deleted for the recreate", attempt)
+		pod := h.pod(stored)
+		if pod == nil {
+			t.Fatalf("attempt %d: the Pod should be there", attempt)
+		}
+		if pod.Annotations[etcdv1alpha1.EtcdPodRestartTokenAnnotation] != stored.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation] {
+			t.Errorf("attempt %d: the Pod should have been recreated for the restart token", attempt)
 		}
 		// Let the Pod come back, still without etcd answering.
 		h.reconcile(cluster)
 		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-		pod := h.pod(memberByName(t, h.members(cluster), "east-2"))
+		pod = h.pod(memberByName(t, h.members(cluster), "east-2"))
 		if pod == nil {
 			t.Fatalf("attempt %d: the Pod should be recreated", attempt)
 		}

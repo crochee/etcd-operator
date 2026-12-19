@@ -115,6 +115,12 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			}
 			continue
 		}
+		if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
+			// The member controller deletes the Pod and the claims of the
+			// member and releases its finalizer: wait for the object to go.
+			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+				"waiting for %s to clean up its Pod and claims", member.Name), nil
+		}
 		if !slices.Contains(member.Finalizers, etcdv1alpha1.EtcdMemberFinalizer) {
 			continue
 		}
@@ -137,8 +143,6 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			}
 			p.r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
 				"removed %s, member %d, from the configuration of EtcdCluster %s", member.Name, entry.ID, p.cluster.Name)
-			// The etcd list no longer holds the member: the same pass goes on
-			// to clean up its Pod and claim.
 			p.listed = slices.DeleteFunc(p.listed, func(listed Member) bool { return listed.ID == entry.ID })
 			p.status.Members = statusMembers(p.cluster, p.members, p.listed)
 			entry = nil
@@ -152,26 +156,14 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 				if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
 					return true, stage{}, err
 				}
-				// Do not stop the pass: the missing Pods of the other members
-				// are what brings quorum back, and ensurePods recreates them.
 				continue
 			}
 		}
-		gone, err := p.deleteMemberData(ctx, member)
-		if err != nil {
+		if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
 			return true, stage{}, err
 		}
-		if !gone {
-			message := fmt.Sprintf("waiting for the Pod and claim of %s to go before its replacement is created", member.Name)
-			if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdMemberNotReady, message); err != nil {
-				return true, stage{}, err
-			}
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "%s", message), nil
-		}
-		if _, err := releaseFinalizer(ctx, p.r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
-			return true, stage{}, fmt.Errorf("removing the finalizer of EtcdMember %s: %w", member.Name, err)
-		}
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "%s is removed from etcd and its data is cleaned up", member.Name), nil
+		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+			"%s is removed from etcd; its Pod and claims are cleaned up", member.Name), nil
 	}
 	return false, stage{}, nil
 }
@@ -209,38 +201,55 @@ func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.
 	return nil
 }
 
-// deleteMemberData deletes the Pod and the claim of a member whose identity
-// is gone, and reports whether both are gone.
-func (p *pass) deleteMemberData(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, error) {
-	gone := true
-	pod := &corev1.Pod{}
-	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return false, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, err)
-	default:
-		if pod.DeletionTimestamp.IsZero() {
-			if err := p.r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("deleting the Pod of EtcdMember %s: %w", member.Name, err)
-			}
-		}
-		gone = false
+// markMemberRemoved marks an EtcdMember as taken out of the etcd
+// configuration, or whose cluster is going: the member controller deletes its
+// Pod and claims and releases its finalizer.
+func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha1.EtcdMember) error {
+	if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
+		return nil
 	}
-	var claims corev1.PersistentVolumeClaimList
-	if err := p.r.Client.List(ctx, &claims, client.InNamespace(member.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdMemberLabel: member.Name}); err != nil {
-		return false, fmt.Errorf("listing the claims of EtcdMember %s: %w", member.Name, err)
+	base := member.DeepCopy()
+	if member.Annotations == nil {
+		member.Annotations = map[string]string{}
 	}
-	for i := range claims.Items {
-		claim := &claims.Items[i]
-		if claim.DeletionTimestamp.IsZero() {
-			if err := p.r.Client.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
-				return false, fmt.Errorf("deleting the claim of EtcdMember %s: %w", member.Name, err)
-			}
-		}
-		gone = false
+	member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] = "true"
+	if err := c.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("marking EtcdMember %s removed from etcd: %w", member.Name, err)
 	}
-	return gone, nil
+	return nil
+}
+
+// bumpRestart advances the recreate token of the member: the member
+// controller deletes the Pod that carries the older token, and starts a new
+// one from the template and certificates of the pass.
+func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
+	base := member.DeepCopy()
+	if member.Annotations == nil {
+		member.Annotations = map[string]string{}
+	}
+	member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation] = token
+	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("asking for the Pod of EtcdMember %s to be recreated: %w", member.Name, err)
+	}
+	return nil
+}
+
+// authorizeRestart lets the member controller restart the Pod of the member
+// to reach hash: the cluster controller calls it for one member at a time,
+// after the quorum precheck.
+func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, hash string) error {
+	if member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] == hash {
+		return nil
+	}
+	base := member.DeepCopy()
+	if member.Annotations == nil {
+		member.Annotations = map[string]string{}
+	}
+	member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] = hash
+	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("letting EtcdMember %s restart to the new template hash: %w", member.Name, err)
+	}
+	return nil
 }
 
 // dataClaimName returns the name of the claim of a member that etcd keeps
@@ -252,203 +261,7 @@ func dataClaimName(member *etcdv1alpha1.EtcdMember) string {
 // claimsPresent reports whether every claim of the member is there and none
 // is on its way out: one claim per claim template of the EtcdCluster.
 func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, error) {
-	for _, template := range p.cluster.Spec.VolumeClaimTemplates {
-		claim := &corev1.PersistentVolumeClaim{}
-		err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: ClaimName(template.Name, member.Name)}, claim)
-		switch {
-		case apierrors.IsNotFound(err):
-			return false, nil
-		case err != nil:
-			return false, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
-		case !claim.DeletionTimestamp.IsZero():
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// ensureClaims creates the claim of every non-terminating member that is not
-// in etcd yet. A member etcd lists whose claim is gone lost its data: its
-// replacement is the repair step's to do, never a fresh claim under the old
-// identity.
-func (p *pass) ensureClaims(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil ||
-			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
-			continue
-		}
-		// A member etcd lists before (or still lists) whose claim is gone or
-		// being deleted lost its data. That is the repair step's to replace:
-		// waiting here for the claim to go would deadlock, because the Pod
-		// that holds the claim is deleted by the repair itself.
-		listed := p.entry(member) != nil
-		if !listed {
-			_, listed = memberOf(p.status.Members, member.Name)
-		}
-		for _, template := range p.cluster.Spec.VolumeClaimTemplates {
-			name := ClaimName(template.Name, member.Name)
-			claim := &corev1.PersistentVolumeClaim{}
-			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, claim); {
-			case err == nil:
-				if !claim.DeletionTimestamp.IsZero() {
-					if listed {
-						continue
-					}
-					return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "waiting for the old claim %s to go before recreating it", name), nil
-				}
-				continue
-			case !apierrors.IsNotFound(err):
-				return true, stage{}, fmt.Errorf("reading the claim of EtcdMember %s: %w", member.Name, err)
-			}
-			if listed {
-				// The member is listed but its claim is gone: data loss.
-				continue
-			}
-			desired, err := MemberClaim(p.cluster, member, template, p.r.Scheme)
-			if err != nil {
-				return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
-			}
-			if _, err := converge(ctx, p.r.Client, &corev1.PersistentVolumeClaim{}, desired,
-				adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "PersistentVolumeClaim", overlaySpec(claimSpec))); err != nil {
-				var foreign *foreignError
-				var fatal *permanentError
-				if errors.As(err, &foreign) || errors.As(err, &fatal) {
-					return true, stage{err: err}, nil
-				}
-				return true, stage{}, err
-			}
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "created the claim %s of %s", name, member.Name), nil
-		}
-	}
-	return false, stage{}, nil
-}
-
-// ensurePods creates the Pod of every member that should run: a member etcd
-// lists, or the seed forming the cluster. A Pod that exists is kept; its
-// role label is brought to what etcd says, and a Pod that is not the
-// member's is refused.
-func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil ||
-			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
-			continue
-		}
-		entry := p.entry(member)
-		bootstrap := entry == nil && p.isSeedBootstrap(member)
-		listed := entry != nil
-		if !listed && !bootstrap {
-			// A member etcd listed before (its name is in the status) gets
-			// its Pod back even while etcd does not answer: a rolled or
-			// crashed member of a one-member cluster is the only way etcd
-			// answers again. A member never listed yet waits for etcd.
-			if _, known := memberOf(p.status.Members, member.Name); !known {
-				continue
-			}
-		}
-		role := etcdv1alpha1.EtcdRoleLearner
-		switch {
-		case bootstrap:
-			role = etcdv1alpha1.EtcdRoleVoter
-		case entry != nil:
-			if !entry.Learner {
-				role = etcdv1alpha1.EtcdRoleVoter
-			}
-		default:
-			if known, ok := memberOf(p.status.Members, member.Name); ok && known.State == etcdv1alpha1.EtcdMemberVoter {
-				role = etcdv1alpha1.EtcdRoleVoter
-			}
-		}
-		pod := &corev1.Pod{}
-		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
-		case err == nil:
-			p.pods[member.Name] = pod
-			owner := metav1.GetControllerOf(pod)
-			if pod.Labels[etcdv1alpha1.EtcdMemberLabel] != member.Name || (owner != nil && owner.UID != member.UID) {
-				return true, stage{}, &foreignError{kind: "Pod", object: member.Name, owner: owner}
-			}
-			if !pod.DeletionTimestamp.IsZero() {
-				return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "waiting for the old Pod %s to go before recreating it", member.Name), nil
-			}
-			if pod.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != role {
-				base := pod.DeepCopy()
-				if pod.Labels == nil {
-					pod.Labels = map[string]string{}
-				}
-				pod.Labels[etcdv1alpha1.EtcdMemberRoleLabel] = role
-				if err := p.r.Client.Patch(ctx, pod, client.MergeFrom(base)); err != nil {
-					return true, stage{}, fmt.Errorf("labelling the Pod of %s as %s: %w", member.Name, role, err)
-				}
-				return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "labelled %s as a %s for the PodDisruptionBudget", member.Name, role), nil
-			}
-			continue
-		case !apierrors.IsNotFound(err):
-			return true, stage{}, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, err)
-		}
-		// A member starts its Pod from the template its own spec carries, and
-		// from no other: a member without one gets it from the template step
-		// or the roll before its Pod is made.
-		template := member.Spec.PodTemplate
-		if template == nil {
-			continue
-		}
-		hash, err := p.memberHash(member)
-		if err != nil {
-			return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
-		}
-		// The claims must be there before the Pod is: they are created in an
-		// earlier pass, so a missing claim here is waited out.
-		present, err := p.claimsPresent(ctx, member)
-		if err != nil {
-			return true, stage{}, err
-		}
-		if !present {
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "waiting for the claims of %s before starting its Pod", member.Name), nil
-		}
-		membersForPod := p.listed
-		if len(membersForPod) == 0 {
-			membersForPod = membersFromStatus(p.cluster, p.status.Members)
-		}
-		podSpec := PodSpec{
-			Bootstrap: bootstrap,
-			Members:   membersForPod,
-			Hash:      hash,
-			Role:      role,
-		}
-		if bootstrap && p.cluster.Spec.Snapshot != nil && p.status.ClusterID == "" {
-			snapshot := p.cluster.Spec.Snapshot.S3
-			if p.r.SnapshotAgentImage == "" {
-				return true, failed(etcdv1alpha1.ReasonEtcdSnapshotRestoreFailed,
-					"the EtcdCluster asks for a snapshot restore, and no snapshot agent image is configured"), nil
-			}
-			restore := &SeedRestore{
-				AgentImage: p.r.SnapshotAgentImage,
-				SecretName: snapshot.CredentialsSecret.Name,
-				Bucket:     snapshot.Bucket,
-				Key:        snapshot.Key,
-				Endpoint:   snapshot.Endpoint,
-				Region:     snapshot.Region,
-				Token:      MemberToken(p.cluster),
-			}
-			if snapshot.CACertSecret != nil {
-				restore.CASecretName = snapshot.CACertSecret.Name
-			}
-			podSpec.Restore = restore
-		}
-		created, err := MemberPod(p.cluster, member, podSpec, p.r.Scheme)
-		if err != nil {
-			return true, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err), nil
-		}
-		if err := p.r.Client.Create(ctx, created); err != nil && !apierrors.IsAlreadyExists(err) {
-			return true, stage{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)
-		}
-		p.pods[member.Name] = created
-		p.r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventPodCreated, actionMember, "started the Pod of %s", member.Name)
-		if podSpec.Restore != nil {
-			return true, progressing(etcdv1alpha1.ReasonEtcdSnapshotRestorePending, "%s is restoring the snapshot before the cluster forms", member.Name), nil
-		}
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "started the Pod of %s", member.Name), nil
-	}
-	return false, stage{}, nil
+	return memberClaimsPresent(ctx, p.r.Client, p.cluster, member)
 }
 
 func membersFromStatus(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1.EtcdClusterMember) []Member {
@@ -695,12 +508,10 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return true, stage{}, err
 		}
-		if err := p.r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
-			return true, stage{}, fmt.Errorf("deleting the Pod of %s to recreate it: %w", member.Name, err)
+		if err := p.bumpRestart(ctx, member, fmt.Sprintf("recreate-%d", desired.RecreateCount)); err != nil {
+			return true, stage{}, err
 		}
 		delete(p.pods, member.Name)
-		p.r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventMemberRecreated, actionMember,
-			"recreated the Pod of %s: etcd did not answer (recreate %d of %d)", member.Name, desired.RecreateCount, p.r.maxRecreates())
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 			"%s did not answer the etcd protocol; its Pod is recreated (%d of %d)", member.Name, desired.RecreateCount, p.r.maxRecreates()), nil
 	}
@@ -738,6 +549,9 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 		if err != nil {
 			return true, stage{}, fmt.Errorf("removing %s from etcd: %w", member.Name, err)
 		}
+	}
+	if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+		return true, stage{}, err
 	}
 	if err := deleteForeground(ctx, p.r.Client, member); err != nil {
 		return true, stage{}, err
@@ -833,6 +647,9 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 	cancel()
 	if err != nil {
 		return true, stage{}, fmt.Errorf("removing %s from etcd to scale down: %w", member.Name, err)
+	}
+	if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+		return true, stage{}, err
 	}
 	if err := deleteForeground(ctx, p.r.Client, member); err != nil {
 		return true, stage{}, err
@@ -976,14 +793,19 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 	}
-	if err := p.r.Client.Delete(ctx, p.pods[member.Name]); err != nil && !apierrors.IsNotFound(err) {
-		return true, stage{}, fmt.Errorf("deleting the Pod of EtcdMember %s to restart it: %w", member.Name, err)
+	hash := p.podHash()
+	if isManualMember(member) {
+		var err error
+		hash, err = p.memberHash(member)
+		if err != nil {
+			return true, stage{}, err
+		}
 	}
-	delete(p.pods, member.Name)
-	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRestarted, actionMember,
-		"restarted %s: its Pod was made from a template or certificates that changed since", member.Name)
+	if err := p.authorizeRestart(ctx, member, hash); err != nil {
+		return true, stage{}, err
+	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
-		"%s is restarted on the Pod template and the certificates the operator renders now", member.Name), nil
+		"%s is restarted on the Pod template and the certificates the operator overlays now", member.Name), nil
 }
 
 // remediateAlarms handles the active etcd alarms ahead of everything else:
