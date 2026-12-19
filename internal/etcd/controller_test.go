@@ -612,6 +612,66 @@ func TestRollOnVersionChangeRestartsFollowersThenLeader(t *testing.T) {
 	}
 }
 
+// The arguments a user writes in the Pod template reach every member Pod, the
+// operator's first and the user's after with the user's value where a flag
+// is named twice; changing them rolls the members one at a time, followers
+// first and the leader last.
+func TestArgChangeRollsMembersOneByOneLeadersLast(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+	}
+	cluster = h.reupdate(cluster)
+	h.counter.deletes = nil
+	cluster, members := h.settle(cluster)
+	for _, member := range members {
+		pod := h.pod(&member)
+		if pod == nil {
+			t.Fatalf("member %s has no Pod", member.Name)
+		}
+		args := pod.Spec.Containers[0].Args
+		joined := strings.Join(args, " ")
+		for _, want := range []string{" --quota-backend-bytes 1024 ", " --feature-gates=Example=true ", " --experimental-initial-corrupt-check"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("the Pod of %s should carry %q, got %v", member.Name, strings.TrimSpace(want), args)
+			}
+		}
+		if strings.Contains(joined, " --quota-backend-bytes 2147483648 ") {
+			t.Errorf("the user's --quota-backend-bytes should replace the operator's in the Pod of %s, got %v", member.Name, args)
+		}
+		if args[0] != "--name" || args[1] != "$(POD_NAME)" {
+			t.Errorf("the operator's args should stay first in the Pod of %s, got %v", member.Name, args)
+		}
+	}
+	var deleted []string
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			deleted = append(deleted, d.name)
+		}
+	}
+	if len(deleted) != 3 {
+		t.Fatalf("all 3 Pods should be restarted once, got %v", deleted)
+	}
+	if deleted[len(deleted)-1] != "east-1" {
+		t.Errorf("the leader east-1 should be restarted last, got order %v", deleted)
+	}
+	if h.callCount("MoveLeader") == 0 {
+		t.Error("leadership should be moved before restarting the leader")
+	}
+	// A settled pass with the merged args in every member's template writes
+	// nothing: overlaying what the members carry leaves it as it is.
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled pass with user args should write nothing, made %d writes", h.counter.writes)
+	}
+}
+
 func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 1)
