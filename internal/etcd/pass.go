@@ -312,7 +312,7 @@ func (p *pass) refresh(ctx context.Context) {
 			known[i] = Member{ID: id, Name: member.Name, ClientURL: ClientURL(p.cluster, member.Name)}
 		}
 		for i, probed := range protocol.MemberStatuses(protocolCtx, known) {
-			p.status.Members[i].Ready, p.status.Members[i].Leader = probed.Ready, probed.Leader
+			p.status.Members[i].Ready = probed.Ready
 		}
 		return
 	}

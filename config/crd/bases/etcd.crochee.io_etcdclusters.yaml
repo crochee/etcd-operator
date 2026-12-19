@@ -9611,10 +9611,6 @@ spec:
                     EtcdClusterMember reports one member of the etcd cluster as the protocol
                     lists it.
                   properties:
-                    leader:
-                      description: Leader reports whether the member has the leadership
-                        of the etcd cluster.
-                      type: boolean
                     memberID:
                       description: |-
                         MemberID is the ID etcd gave the member, as its decimal string. It is
