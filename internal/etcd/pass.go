@@ -73,9 +73,6 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	}
 	p.refresh(ctx)
 
-	if done, s, err := p.reconcileTerminating(ctx); done {
-		return p.finish(ctx, s, err)
-	}
 	// No member yet: the first one is the seed and forms the cluster alone.
 	if len(p.members) == 0 {
 		member, err := p.createMember(ctx, 0)
@@ -94,6 +91,14 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		return p.finish(ctx, s, err)
 	}
 	if done, s, err := p.ensurePods(ctx); done {
+		return p.finish(ctx, s, err)
+	}
+	// Terminating members are taken out of etcd only once the Pods of the
+	// other members exist: a refusal to remove (quorum would break, or etcd
+	// does not answer) must not stop the pass before those Pods are recreated,
+	// because they are what restores quorum. ensureClaims, ensureMemberTemplates
+	// and ensurePods skip terminating members.
+	if done, s, err := p.reconcileTerminating(ctx); done {
 		return p.finish(ctx, s, err)
 	}
 	if !p.live {

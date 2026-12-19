@@ -450,6 +450,31 @@ func TestTerminatingMemberHeldWhileUnreachableStillRecreatesMissingMemberPods(t 
 	}
 }
 
+// A terminating member refused by the quorum check must not stop the pass
+// before the missing Pod of another member is recreated.
+func TestTerminatingMemberRefusedWhileAnotherMemberPodIsMissingStillCreatesIt(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	victim := memberByName(t, members, "east-0").DeepCopy()
+	if err := h.client.Delete(context.Background(), victim); err != nil {
+		t.Fatalf("deleting the EtcdMember: %v", err)
+	}
+	// east-2 does not answer and its Pod is gone: removing east-0 is refused
+	// while east-2's Pod is the way quorum comes back.
+	h.setMemberReady(cluster, "east-2", false)
+	if err := h.client.Delete(context.Background(), h.pod(memberByName(t, members, "east-2"))); err != nil {
+		t.Fatalf("deleting the Pod of east-2: %v", err)
+	}
+	h.protocol.calls = nil
+	h.reconcile(cluster)
+	if h.pod(memberByName(t, members, "east-2")) == nil {
+		t.Errorf("the Pod of east-2 should be recreated even though the terminating member is refused")
+	}
+	if h.callCount("Remove") != 0 {
+		t.Errorf("east-0 must not be removed while quorum would break, got %d Remove calls", h.callCount("Remove"))
+	}
+}
+
 // setLeader makes the listed member called name the leader in the fake.
 func (h *harness) setLeader(cluster *etcdv1alpha1.EtcdCluster, name string) {
 	h.t.Helper()
