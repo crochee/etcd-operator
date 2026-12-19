@@ -35,7 +35,8 @@ etcd clusters that behave the way etcd's protocol requires:
   Job (named after the snapshot, owned by it) with the `snapshot-save`
   subcommand of the operator image, pointed at the member's own client URL,
   writing the snapshot to S3 (streaming SigV4 PUT, `UNSIGNED-PAYLOAD`) or to
-  a per-snapshot claim `<snapshot>-data` it creates (`snapshot.db`); the
+  a per-snapshot claim `<snapshot>-data` it creates (`snapshot.db`, labelled
+  `etcd.crochee.io/snapshot`, no ownerRef so the data outlives the CR); the
   cluster controller creates scheduled snapshots with label
   `etcd.crochee.io/scheduled=true` from `EtcdCluster.spec.backup` and prunes
   per member. `status` carries `phase` (`Pending`/`Running`/`Succeeded`/`Failed`),
@@ -69,10 +70,12 @@ and the cleanup of a deleted member (Certificate, Secret, Pod, claims,
 finalizer). `EtcdSnapshotReconciler` (one key per snapshot) owns the
 snapshot's Job and claim: it checks the member is Ready and that no earlier
 snapshot of the same cluster is in flight (cluster-level serialization by
-creation time then name), creates the Job and PVC, maps Job/Pod state to
-`Running`/`Succeeded`/`Failed` (size and revision from the Pod termination
-message), and orders prune cleanup before releasing the snapshot finalizer;
-it is the only writer of `EtcdSnapshot` status. The cluster controller's
+creation time then name), creates the Job and PVC without waiting for the
+claim to be Bound (a `WaitForFirstConsumer` class binds when the Job's Pod
+schedules), maps Job/Pod state to `Running`/`Succeeded`/`Failed` (size and
+revision from the Pod termination message), and orders prune cleanup before
+releasing the snapshot finalizer; it is the only writer of `EtcdSnapshot`
+status. The cluster controller's
 backup branch (`internal/etcd/backup.go`) creates one scheduled `EtcdSnapshot`
 per member when `spec.backup.every` is due (`newest scheduled creation +
 every`, immediately when none exists; the tick name is
@@ -190,7 +193,8 @@ operator with `--etcd-operator=external`.
    each member's scheduled snapshots beyond `retention` by patching
    `etcd.crochee.io/prune=true` and deleting them; it returns `RequeueAfter`
    for the next due tick. Deleting the `EtcdCluster` cascades its scheduled
-   `EtcdSnapshot`s, Jobs and PVCs (ownerRefs), while S3 objects stay.
+   `EtcdSnapshot`s and Jobs (ownerRefs), while S3 objects and labelled PVCs
+   stay unless pruned.
 8. `kcm` consumes the library: `internal/controller/cluster_etcd.go` creates
    its own `kcm.io/v1alpha1 EtcdClient` objects, reads `EtcdCluster` status
    and the trusted CA ConfigMap (`ca.crt`, `own.crt`), sets the

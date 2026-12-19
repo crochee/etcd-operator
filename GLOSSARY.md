@@ -81,7 +81,7 @@ _Avoid_: initial member, seed（单独使用）
 _Avoid_: snapshot seeding, learner snapshot
 
 **EtcdSnapshot**:
-`etcd.crochee.io` API 中的一个自定义资源，代表**一个成员的一份运行期快照**：`EtcdSnapshotReconciler` 为它建一个 Job，Job 跑 operator 镜像的 `snapshot-save` 子命令，从该成员自己的 client URL 流式读出快照并写到目标（`spec.destination` 恰好一个 `s3` 或 `pvc`，创建后不可变）；PVC 目标由 operator 新建 `<snapshot>-data`，S3 目标流式 SigV4 PUT。同集群同一时刻只有一个快照在跑（其余 `Pending` + `AnotherSnapshotRunning`）。`status.location`（`s3://…` 或 `pvc://<claim>/snapshot.db`）记录留存位置；`EtcdSnapshotPhase` 为 `Pending`、`Running`、`Succeeded`、`Failed`（失败终态，不重试）。finalizer `etcd.crochee.io/snapshot-data` 在删除时生效：带 `etcd.crochee.io/prune=true` 时先删数据再放行，否则只放行 finalizer、数据保留；`etcd.crochee.io/scheduled=true` 标记备份调度生成的快照，按成员保留最近 `retention` 个。
+`etcd.crochee.io` API 中的一个自定义资源，代表**一个成员的一份运行期快照**：`EtcdSnapshotReconciler` 为它建一个 Job，Job 跑 operator 镜像的 `snapshot-save` 子命令，从该成员自己的 client URL 流式读出快照并写到目标（`spec.destination` 恰好一个 `s3` 或 `pvc`，创建后不可变）；PVC 目标由 operator 新建 `<snapshot>-data`（带 cluster/member/snapshot 标签、不设 ownerRef，数据比 CR 活得久；不等 `Bound` 就建 Job），S3 目标流式 SigV4 PUT。同集群同一时刻只有一个快照在跑（其余 `Pending` + `AnotherSnapshotRunning`）。`status.location`（`s3://…` 或 `pvc://<claim>/snapshot.db`）记录留存位置；`EtcdSnapshotPhase` 为 `Pending`、`Running`、`Succeeded`、`Failed`（失败终态，不重试）。finalizer `etcd.crochee.io/snapshot-data` 在删除时生效：带 `etcd.crochee.io/prune=true` 时先删数据再放行，否则只放行 finalizer、数据保留；`etcd.crochee.io/scheduled=true` 标记备份调度生成的快照，按成员保留最近 `retention` 个。
 _Avoid_: backup CR（泛称时）, etcd backup job
 
 **Backup schedule**:

@@ -12,7 +12,9 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   `spec.destination` 恰好一个 `s3` 或 `pvc`：`s3` 复用 `EtcdS3Snapshot` 的形状
   （`bucket`/`key`/`endpoint?`/`region` 默认 `us-east-1`/`credentialsSecret`/`caCertSecret?`）；
   `pvc` 只写 `size` 与 `storageClassName?`，operator 为该快照新建 `<snapshot>-data` 的 PVC，
-  ownerRef 指向 `EtcdSnapshot`，文件是 `snapshot.db`。
+  带 `etcd.crochee.io/cluster`、`etcd.crochee.io/member`、`etcd.crochee.io/snapshot` 标签而**不设
+  ownerRef**（数据必须比 CR 活得久），文件是 `snapshot.db`。PVC 不等 `Bound` 就创建 Job：
+  `WaitForFirstConsumer` 的 StorageClass 要等 Job 的 Pod 调度才绑定 claim。
 - `EtcdSnapshotReconciler` 是 `EtcdSnapshot` status 的唯一写入者，watch `For(EtcdSnapshot)`、
   `Owns(Job)`、`Owns(PersistentVolumeClaim)`。每轮先校验成员存在、未终止、属于该集群且 Ready
   （否则 `MemberUnavailable` 终态或 `MemberNotReady` 等待），再按集群串行（见下），收敛
@@ -50,7 +52,8 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   存在前加；删除中若带 `etcd.crochee.io/prune=true`，先删 S3 对象或删 PVC（claim 仍在终止就
   保留 finalizer 并 requeue），确认数据没了才放行 finalizer；用户手工删除不带该 annotation
   时只释放 finalizer，**不碰数据**，`status.location` 是留存定位信息。删除 `EtcdCluster` 时
-  它的 scheduled `EtcdSnapshot`、Job、PVC 随 ownerRef 级联回收，S3 对象保留。
+  它拥有的 scheduled `EtcdSnapshot` 与 Job 随 ownerRef 级联回收，S3 对象保留；PVC 不设
+  ownerRef，数据只由显式 prune 或 retention 回收。
 - **恢复路径不变**：仍只有 bootstrap 的 `spec.snapshot.s3`；本特性不提供从 `EtcdSnapshot` 恢复。
 
 ## Considered Options
@@ -62,7 +65,7 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
 - **S3 上传先落盘再 PUT（否决）**：需要与快照等大的临时存储，和流式读出重复一份数据；流式
   PUT 用 `UNSIGNED-PAYLOAD` 避免二次哈希与缓冲，代价是端点须支持它。
 - **一个 PVC 装多份快照 / 复用用户已有 claim（否决）**：命名冲突与容量/清理边界复杂；每个
-  快照一个 claim 使 ownerRef、size、prune 一对一，语义清楚。
+  快照一个 claim 使命名、size、标签归属与 prune 一对一，语义清楚。
 - **集群级共享锁/租约协调并发（否决）**：快照顺序只需要确定性排队，列出同集群未完成快照按
   creationTimestamp 排即可；少一个需要清理的协调对象。
 - **失败自动重试（否决）**：成员不可用或 agent 失败重试只会长时间挡住同集群后续快照；失败即
@@ -76,7 +79,8 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   leader 迁移。
 - S3 流式上传要求 S3 兼容端点支持 `UNSIGNED-PAYLOAD`。
 - 用户删除 `EtcdSnapshot` 默认保留 S3 对象或 PVC，回收存储要显式 prune 或由 scheduled retention
-  执行；PVC 目标的 claim 在用户删 CR 后仍留在命名空间，需用户自己清理（或使用 scheduled 快照）。
+  执行；PVC 目标的 claim 不设 ownerRef，删 CR 后仍以同名、带快照标签留在命名空间，需用户自己
+  清理（或使用 scheduled 快照的 retention）。
 - 恢复仍是 bootstrap-only（ADR 0003）：运维从 `status.location` 取到对象后，把它写进新集群的
   `spec.snapshot.s3` 恢复。
 - 测试缝：envtest 用假 Job/Pod 状态与 `httptest` 假 S3 覆盖 controller；agent 单测覆盖 SigV4
