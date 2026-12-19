@@ -15,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -279,6 +280,115 @@ func retainedMemberName(cluster *etcdv1alpha1.EtcdCluster) (string, bool) {
 // data claim the cluster kept to scale back up from zero.
 func resumingRetainedData(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
 	return cluster.Status.RetainedDataClaim == dataClaimName(member)
+}
+
+// acceptsEmptyCluster reports whether the user explicitly accepted an empty
+// cluster with the annotation that discards unusable retained data.
+func acceptsEmptyCluster(cluster *etcdv1alpha1.EtcdCluster) bool {
+	return cluster.Annotations[etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation] == "true"
+}
+
+// retainedDataRefused reports whether the cluster reported that its retained
+// data is unavailable: no controller starts or changes anything until the
+// user fixes the claim or accepts an empty cluster.
+func retainedDataRefused(cluster *etcdv1alpha1.EtcdCluster) bool {
+	condition := meta.FindStatusCondition(cluster.Status.Conditions, etcdv1alpha1.ConditionReady)
+	return condition != nil && condition.Reason == etcdv1alpha1.ReasonEtcdRetainedDataUnavailable
+}
+
+// retainedClaimUnavailable reports why the data claim recorded in
+// status.retainedDataClaim cannot be resumed: the claim is gone or on its way
+// out. It returns the empty string when the claim is there and usable.
+func (p *pass) retainedClaimUnavailable(ctx context.Context) (string, error) {
+	name := p.cluster.Status.RetainedDataClaim
+	if name == "" {
+		return "", nil
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: name}, claim); {
+	case apierrors.IsNotFound(err):
+		return fmt.Sprintf("the retained data claim %s is gone: refusing to resume the cluster without its data; set %s=true on the EtcdCluster to accept an empty cluster",
+			name, etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation), nil
+	case err != nil:
+		return "", fmt.Errorf("reading the retained data claim %s of EtcdCluster %s: %w", name, p.cluster.Name, err)
+	case !claim.DeletionTimestamp.IsZero():
+		return fmt.Sprintf("the retained data claim %s is being deleted: refusing to resume the cluster without its data; set %s=true on the EtcdCluster to accept an empty cluster",
+			name, etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation), nil
+	default:
+		return "", nil
+	}
+}
+
+// retainedClusterIDMismatch reports why the live etcd cluster cannot be the
+// one the retained data belongs to: the member resuming it answers with a
+// different cluster ID than the one latched in status.clusterID. It returns
+// the empty string when no member has answered or the IDs agree.
+func (p *pass) retainedClusterIDMismatch() string {
+	latched := p.cluster.Status.ClusterID
+	if p.cluster.Spec.Replicas == 0 || p.cluster.Status.RetainedDataClaim == "" ||
+		!p.live || p.liveClusterID == 0 || latched == "" {
+		return ""
+	}
+	live := strconv.FormatUint(p.liveClusterID, 10)
+	if live == latched {
+		return ""
+	}
+	return fmt.Sprintf("the member resuming the retained data reports etcd cluster ID %s, not the latched %s: the retained data does not hold the cluster; set %s=true on the EtcdCluster to accept an empty cluster",
+		live, latched, etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation)
+}
+
+// acceptEmptyCluster discards unusable retained data once the user accepted
+// an empty cluster: the retained data claim is released for deletion, the
+// operator-managed members resuming it are stopped without etcd calls, and
+// the retained record and latched cluster ID are cleared so that the next
+// pass seeds a new empty cluster and latches its own ID.
+func (p *pass) acceptEmptyCluster(ctx context.Context) (ctrl.Result, error) {
+	claimName := p.cluster.Status.RetainedDataClaim
+	if claimName != "" {
+		claim := &corev1.PersistentVolumeClaim{}
+		switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: claimName}, claim); {
+		case apierrors.IsNotFound(err):
+		case err != nil:
+			return ctrl.Result{}, fmt.Errorf("reading the retained data claim %s of EtcdCluster %s: %w", claimName, p.cluster.Name, err)
+		default:
+			if _, marked := claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel]; marked {
+				base := claim.DeepCopy()
+				delete(claim.Labels, etcdv1alpha1.EtcdRetainedDataLabel)
+				if err := p.r.Client.Patch(ctx, claim, client.MergeFrom(base)); err != nil && !apierrors.IsNotFound(err) {
+					return ctrl.Result{}, fmt.Errorf("clearing the retained marker on the data claim %s: %w", claimName, err)
+				}
+			}
+			if !claim.DeletionTimestamp.IsZero() {
+				return p.r.report(ctx, p.cluster, *p.status, p.block, progressing(
+					etcdv1alpha1.ReasonEtcdMemberNotReady,
+					"accepted an empty cluster: waiting for the retained data claim %s to finish deleting before seeding", claimName))
+			}
+			if err := p.r.Client.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
+				return ctrl.Result{}, fmt.Errorf("deleting the retained data claim %s: %w", claimName, err)
+			}
+		}
+	}
+	for _, member := range p.members {
+		if isManualMember(member) || foreignOwner(member, p.cluster) != nil {
+			continue
+		}
+		if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
+			if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		if member.DeletionTimestamp.IsZero() {
+			if err := deleteForeground(ctx, p.r.Client, member); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+	}
+	p.status.RetainedDataClaim = ""
+	p.status.ClusterID = ""
+	p.status.Members = nil
+	p.status.Endpoints = nil
+	return p.r.report(ctx, p.cluster, *p.status, p.block, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+		"accepted an empty cluster: the retained data %s is discarded; a new seed forms the cluster", claimName))
 }
 
 // retainedDataClaim reports whether claim is the retained data claim of

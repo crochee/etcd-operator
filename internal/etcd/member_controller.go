@@ -103,6 +103,9 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if cluster.Spec.Paused {
 		return ctrl.Result{}, nil
 	}
+	if retainedDataRefused(cluster) {
+		return ctrl.Result{RequeueAfter: memberRequeue}, nil
+	}
 	// The peer and server certificates of the member are its own: issued by
 	// the Issuer of the cluster into Secrets named after the member, owned by
 	// it, so that they go with the member.
@@ -139,6 +142,17 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	// cluster controller replaces it, never a fresh claim under the old
 	// identity.
 	if member.Status.MemberID == "" {
+		if resumingRetainedData(cluster, member) {
+			dataClaim := &corev1.PersistentVolumeClaim{}
+			switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: dataClaimName(member)}, dataClaim); {
+			case apierrors.IsNotFound(err):
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			case err != nil:
+				return ctrl.Result{}, fmt.Errorf("reading the retained data claim of EtcdMember %s: %w", member.Name, err)
+			case !dataClaim.DeletionTimestamp.IsZero():
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
+		}
 		for _, claimTemplate := range cluster.Spec.VolumeClaimTemplates {
 			name := ClaimName(claimTemplate.Name, member.Name)
 			claim := &corev1.PersistentVolumeClaim{}
