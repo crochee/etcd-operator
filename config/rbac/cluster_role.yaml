@@ -38,6 +38,17 @@ rules:
   - create
   - patch
 - apiGroups:
+  - batch
+  resources:
+  - jobs
+  verbs:
+  - create
+  - delete
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
   - cert-manager.io
   resources:
   - certificates
@@ -82,12 +93,14 @@ rules:
   resources:
   - etcdclusters/status
   - etcdmembers/status
+  - etcdsnapshots/status
   verbs:
   - patch
 - apiGroups:
   - etcd.crochee.io
   resources:
   - etcdmembers
+  - etcdsnapshots
   verbs:
   - create
   - delete

@@ -25,6 +25,7 @@ status: accepted
 
 ## Consequences
 
+- 恢复路径保持 bootstrap-only，与运行期备份 `EtcdSnapshot`（ADR 0011）无关：从 `EtcdSnapshot` 恢复仍不在本模块范围内，新集群只能通过 `spec.snapshot.s3` 在首次启动时恢复。
 - 恢复出来的快照若带 auth，必须已包含 operator 的 `etcd-admin`（或关闭 auth），文档注明。
 - 下载使用节点临时盘的 emptyDir；超大快照占节点临时存储，需注明容量规划。
 - 不再需要「快照新鲜度预检」：bootstrap 恢复是有意的时点恢复。

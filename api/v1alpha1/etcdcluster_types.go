@@ -6,13 +6,13 @@ import (
 )
 
 // EtcdClusterLabel marks the objects the operator creates for an EtcdCluster,
-// and the EtcdMembers of it; its value is the name of the EtcdCluster. An
-// EtcdMember names its cluster by this label alone: the operator lists the
-// members of a cluster by it.
+// the EtcdMembers of it and the EtcdSnapshots of its members; its value is
+// the name of the EtcdCluster. An EtcdMember names its cluster by this label
+// alone: the operator lists the members of a cluster by it.
 const EtcdClusterLabel = "etcd.crochee.io/cluster"
 
-// EtcdMemberLabel marks the Pod and the claim of an EtcdMember; its value is
-// the name of the EtcdMember.
+// EtcdMemberLabel marks the Pod and the claim of an EtcdMember, and the
+// EtcdSnapshots taken from it; its value is the name of the EtcdMember.
 const EtcdMemberLabel = "etcd.crochee.io/member"
 
 // EtcdMemberRoleLabel marks the part a member Pod takes in the consensus, for
@@ -326,7 +326,9 @@ type EtcdClaimTemplate struct {
 }
 
 // EtcdS3Snapshot names one snapshot object in an S3-compatible bucket. It is
-// read once, by the seed member at bootstrap: no List permission is needed.
+// the bootstrap restore input of EtcdCluster.spec.snapshot.s3, read once by the
+// seed member at bootstrap, and the runtime destination of an EtcdSnapshot or
+// a backup schedule, written once per snapshot: no List permission is needed.
 type EtcdS3Snapshot struct {
 	// Bucket is the bucket holding the snapshot object.
 	// +kubebuilder:validation:MinLength=1
@@ -363,12 +365,39 @@ type EtcdS3Snapshot struct {
 	CACertSecret *corev1.LocalObjectReference `json:"caCertSecret,omitempty"`
 }
 
-// EtcdSnapshotSpec says from what snapshot a new EtcdCluster is bootstrapped.
-// It is read at bootstrap only: the seed member restores it before the
-// cluster forms, and the rest of the members join as learners.
-type EtcdSnapshotSpec struct {
+// EtcdClusterSnapshotSpec says from what snapshot a new EtcdCluster is
+// bootstrapped. It is read at bootstrap only: the seed member restores it
+// before the cluster forms, and the rest of the members join as learners.
+// EtcdSnapshotSpec is the spec of an EtcdSnapshot, a snapshot taken from a
+// member of a running cluster.
+type EtcdClusterSnapshotSpec struct {
 	// S3 is the snapshot object the seed member restores.
 	S3 EtcdS3Snapshot `json:"s3"`
+}
+
+// EtcdClusterBackupSpec declares the backup schedule of an EtcdCluster: every
+// interval the operator takes one EtcdSnapshot per member, and per member it
+// keeps the newest retention scheduled snapshots. every, retention and
+// destination are set together or all left out.
+// +kubebuilder:validation:XValidation:rule="has(self.every) && has(self.retention) && has(self.destination)",message="every, retention and destination must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.every) || duration(self.every) >= duration('1m')",fieldPath=.every,message="every must be at least 1m"
+type EtcdClusterBackupSpec struct {
+	// Every is how often the operator takes a snapshot of every member.
+	// +kubebuilder:validation:Format=duration
+	// +optional
+	Every *metav1.Duration `json:"every,omitempty"`
+
+	// Retention is how many scheduled snapshots the operator keeps per
+	// member. Older scheduled snapshots are marked for pruning and deleted;
+	// snapshots a user created by hand are never pruned.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Retention *int32 `json:"retention,omitempty"`
+
+	// Destination is where the scheduled snapshots are written: exactly one
+	// of s3 or pvc, the same shape as EtcdSnapshot.spec.destination.
+	// +optional
+	Destination *EtcdSnapshotDestination `json:"destination,omitempty"`
 }
 
 // EtcdClusterSpec defines the desired state of an EtcdCluster.
@@ -429,7 +458,13 @@ type EtcdClusterSpec struct {
 	// storage. It applies once at bootstrap, to the seed member, and cannot
 	// change afterwards.
 	// +optional
-	Snapshot *EtcdSnapshotSpec `json:"snapshot,omitempty"`
+	Snapshot *EtcdClusterSnapshotSpec `json:"snapshot,omitempty"`
+
+	// Backup declares the backup schedule of the cluster: every, retention
+	// and destination are all set together or all left out. Left out, the
+	// operator takes no scheduled snapshots.
+	// +optional
+	Backup *EtcdClusterBackupSpec `json:"backup,omitempty"`
 
 	// PodTemplate is the Pod every member is built from, the user's input:
 	// it has to hold a container named etcd. The operator overlays what the

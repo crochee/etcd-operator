@@ -225,6 +225,197 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	}
 }
 
+// An EtcdSnapshot with a PVC destination runs the snapshot-save Job in the
+// operator image against one member, writes snapshot.db to a claim the
+// operator creates, reports Succeeded with the location/size/revision, and
+// keeps the claim and the file when the user deletes the EtcdSnapshot CR
+// without the prune annotation.
+func TestEtcdSnapshotToPVCSucceedsAndKeepsDataOnDeletion(t *testing.T) {
+	if os.Getenv("E2E_SKIP") != "" {
+		t.Skip("E2E_SKIP is set")
+	}
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(etcdv1alpha1.AddToScheme(scheme))
+	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating the client: %v", err)
+	}
+	ctx := context.Background()
+	namespace := "etcd-e2e-snapshot"
+	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: namespace},
+		Spec:       e2eClusterSpec("3.7.0-0", 1),
+	}
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatalf("creating the EtcdCluster: %v", err)
+	}
+	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
+
+	snapName := "backup-snap"
+	snap := &etcdv1alpha1.EtcdSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: snapName, Namespace: namespace},
+		Spec: etcdv1alpha1.EtcdSnapshotSpec{
+			Cluster: cluster.Name,
+			Member:  cluster.Name + "-0",
+			Destination: etcdv1alpha1.EtcdSnapshotDestination{
+				PVC: &etcdv1alpha1.EtcdSnapshotPVC{Size: resource.MustParse("1Gi")},
+			},
+		},
+	}
+	if err := c.Create(ctx, snap); err != nil {
+		t.Fatalf("creating the EtcdSnapshot: %v", err)
+	}
+	stored := waitSnapshotSucceeded(t, c, snap, 8*time.Minute)
+	claimName := snapName + "-data"
+	wantLocation := "pvc://" + claimName + "/snapshot.db"
+	if stored.Status.Location != wantLocation || stored.Status.SizeBytes <= 0 || stored.Status.Revision <= 0 ||
+		stored.Status.JobName != snapName {
+		t.Errorf("the succeeded EtcdSnapshot should report location %q, a positive size and revision and its Job, got %+v",
+			wantLocation, stored.Status)
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: claimName}, claim); err != nil {
+		t.Fatalf("the snapshot claim should exist: %v", err)
+	}
+	if claim.Status.Phase != corev1.ClaimBound {
+		t.Errorf("the snapshot claim should be Bound, got %+v", claim.Status)
+	}
+
+	// Run etcdutl snapshot status from the etcd image on the claim: exit 0
+	// proves snapshot.db is there and is a readable snapshot.
+	reader := runSnapshotReader(t, c, namespace, claimName, snapName+"-reader")
+	if err := c.Delete(ctx, reader); err != nil {
+		t.Fatalf("deleting the reader Pod: %v", err)
+	}
+	waitPodGone(t, c, reader, 2*time.Minute)
+
+	// Deleting the EtcdSnapshot without the prune annotation releases its
+	// finalizer and keeps the claim and the snapshot file.
+	if err := c.Delete(ctx, snap); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		err := c.Get(ctx, client.ObjectKeyFromObject(snap), &etcdv1alpha1.EtcdSnapshot{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the EtcdSnapshot should be gone after the finalizer is released, got %v", err)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	// Leave time for the garbage collector to act if it wrongly considered
+	// the claim owned by the deleted snapshot.
+	time.Sleep(15 * time.Second)
+	claim = &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: claimName}, claim); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot without prune should keep its claim: %v", err)
+	}
+	if !claim.DeletionTimestamp.IsZero() {
+		t.Errorf("deleting the EtcdSnapshot without prune should not delete its claim, got %+v", claim)
+	}
+	runSnapshotReader(t, c, namespace, claimName, snapName+"-reader-after")
+}
+
+// waitSnapshotSucceeded waits for snapshot to reach Succeeded and returns it.
+func waitSnapshotSucceeded(t *testing.T, c client.Client, snapshot *etcdv1alpha1.EtcdSnapshot, timeout time.Duration) *etcdv1alpha1.EtcdSnapshot {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	stored := &etcdv1alpha1.EtcdSnapshot{}
+	for {
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(snapshot), stored); err != nil {
+			t.Fatalf("reading the EtcdSnapshot: %v", err)
+		}
+		switch stored.Status.Phase {
+		case etcdv1alpha1.EtcdSnapshotPhaseSucceeded:
+			return stored
+		case etcdv1alpha1.EtcdSnapshotPhaseFailed:
+			t.Fatalf("the EtcdSnapshot failed: %s: %s", stored.Status.Reason, stored.Status.Message)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the EtcdSnapshot did not succeed; status %+v", stored.Status)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// runSnapshotReader runs `etcdutl snapshot status` of the etcd image on the
+// claim, read-only, as the snapshot agent's non-root user, and waits for the
+// Pod to succeed.
+func runSnapshotReader(t *testing.T, c client.Client, namespace, claimName, podName string) *corev1.Pod {
+	t.Helper()
+	ctx := context.Background()
+	runAsUser := int64(65532)
+	runAsNonRoot := true
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: namespace},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			SecurityContext: &corev1.PodSecurityContext{
+				RunAsNonRoot: &runAsNonRoot,
+				RunAsUser:    &runAsUser,
+			},
+			Volumes: []corev1.Volume{{
+				Name: "backup",
+				VolumeSource: corev1.VolumeSource{
+					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+						ClaimName: claimName, ReadOnly: true,
+					},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name:    "reader",
+				Image:   "registry.k8s.io/etcd:3.7.0-0",
+				Command: []string{"/usr/local/bin/etcdutl"},
+				Args:    []string{"snapshot", "status", "/backup/snapshot.db"},
+				VolumeMounts: []corev1.VolumeMount{{
+					Name: "backup", MountPath: "/backup", ReadOnly: true,
+				}},
+			}},
+		},
+	}
+	if err := c.Create(ctx, pod); err != nil {
+		t.Fatalf("creating the snapshot reader Pod: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Minute)
+	stored := &corev1.Pod{}
+	for {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(pod), stored); err != nil {
+			t.Fatalf("reading the snapshot reader Pod: %v", err)
+		}
+		switch stored.Status.Phase {
+		case corev1.PodSucceeded:
+			return stored
+		case corev1.PodFailed:
+			t.Fatalf("the snapshot reader Pod failed: %+v", stored.Status)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the snapshot reader Pod did not finish; status %+v", stored.Status)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
+// waitPodGone waits for pod to be deleted and gone.
+func waitPodGone(t *testing.T, c client.Client, pod *corev1.Pod, timeout time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
+	for {
+		err := c.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})
+		if apierrors.IsNotFound(err) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the Pod %s should be gone, got %v", pod.Name, err)
+		}
+		time.Sleep(2 * time.Second)
+	}
+}
+
 // e2eClusterSpec is the spec of the clusters of the e2e: the etcd image
 // repository and version, the data claim template and a Pod template with
 // the etcd container the operator overlays.

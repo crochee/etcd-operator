@@ -66,6 +66,134 @@ spec:
               The first rule judges a spec without replicas too, because the API server
               checks every default, the default of replicas included, against the rules.
             properties:
+              backup:
+                description: |-
+                  Backup declares the backup schedule of the cluster: every, retention
+                  and destination are all set together or all left out. Left out, the
+                  operator takes no scheduled snapshots.
+                properties:
+                  destination:
+                    description: |-
+                      Destination is where the scheduled snapshots are written: exactly one
+                      of s3 or pvc, the same shape as EtcdSnapshot.spec.destination.
+                    properties:
+                      pvc:
+                        description: |-
+                          PVC is the claim the operator creates for the snapshot, when the
+                          cluster has no S3-compatible storage to write to.
+                        properties:
+                          size:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            description: |-
+                              Size is how much room the claim has. A snapshot is taken from a member
+                              of a running cluster, so it is as large as the data directory of that
+                              member, and it never shrinks.
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          storageClassName:
+                            description: |-
+                              StorageClassName is the storage class of the claim. Left out, the
+                              default storage class of the cluster is used.
+                            type: string
+                        required:
+                        - size
+                        type: object
+                      s3:
+                        description: |-
+                          S3 is the object the snapshot is written to, in S3-compatible storage.
+                          It is the shape an EtcdCluster is bootstrapped from, and what the
+                          snapshot agent signs its request with.
+                        properties:
+                          bucket:
+                            description: Bucket is the bucket holding the snapshot
+                              object.
+                            maxLength: 255
+                            minLength: 1
+                            type: string
+                          caCertSecret:
+                            description: |-
+                              CACertSecret names a Secret in the namespace of the EtcdCluster holding
+                              ca.crt under that key, the CA the snapshot endpoint is verified with
+                              when it is not signed by a public root.
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          credentialsSecret:
+                            description: |-
+                              CredentialsSecret names a Secret in the namespace of the EtcdCluster
+                              holding accessKeyID and secretAccessKey, and optionally sessionToken,
+                              under those keys.
+                            properties:
+                              name:
+                                default: ""
+                                description: |-
+                                  Name of the referent.
+                                  This field is effectively required, but due to backwards compatibility is
+                                  allowed to be empty. Instances of this type with an empty value here are
+                                  almost certainly wrong.
+                                  More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                                type: string
+                            type: object
+                            x-kubernetes-map-type: atomic
+                          endpoint:
+                            description: |-
+                              Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
+                              the region is used.
+                            pattern: ^https://.*$
+                            type: string
+                          key:
+                            description: |-
+                              Key is the key of the snapshot object in the bucket, as etcdctl
+                              snapshot save wrote it.
+                            maxLength: 1024
+                            minLength: 1
+                            type: string
+                          region:
+                            default: us-east-1
+                            description: |-
+                              Region is the AWS region of the bucket, and the region the request is
+                              signed for.
+                            type: string
+                        required:
+                        - bucket
+                        - credentialsSecret
+                        - key
+                        type: object
+                    type: object
+                    x-kubernetes-validations:
+                    - message: destination must hold exactly one of s3 or pvc
+                      rule: has(self.s3) != has(self.pvc)
+                  every:
+                    description: Every is how often the operator takes a snapshot
+                      of every member.
+                    format: duration
+                    type: string
+                  retention:
+                    description: |-
+                      Retention is how many scheduled snapshots the operator keeps per
+                      member. Older scheduled snapshots are marked for pruning and deleted;
+                      snapshots a user created by hand are never pruned.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: every, retention and destination must be set together
+                  rule: has(self.every) && has(self.retention) && has(self.destination)
+                - fieldPath: .every
+                  message: every must be at least 1m
+                  rule: '!has(self.every) || duration(self.every) >= duration(''1m'')'
               ca:
                 description: |-
                   CA says who signs the certificates of the EtcdCluster. Left out, the

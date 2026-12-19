@@ -1,8 +1,10 @@
 package etcd
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"slices"
+	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -24,6 +26,48 @@ func Image(repository, version string) string { return repository + ":" + versio
 // ClaimName returns the name of the claim of a member from a claim template:
 // <template>-<member>.
 func ClaimName(template, member string) string { return template + "-" + member }
+
+// SnapshotClaimName returns the name of the claim an EtcdSnapshot keeps its
+// data on: <snapshot>-data.
+func SnapshotClaimName(snapshot string) string { return snapshot + "-data" }
+
+// maxNameLength is the 63-character limit on Kubernetes object names and
+// label values.
+const maxNameLength = 63
+
+// snapshotJobName returns the name of the Job that takes a snapshot: the
+// snapshot's own name when it fits in 63 characters, and otherwise a
+// deterministic name from the first 54 characters (trimmed of trailing '-')
+// and the first 8 hex characters of the SHA-256 of the snapshot's name.
+func snapshotJobName(snapshot string) string {
+	if len(snapshot) <= maxNameLength {
+		return snapshot
+	}
+	sum := sha256.Sum256([]byte(snapshot))
+	prefix := strings.TrimRight(snapshot[:maxNameLength-9], "-")
+	return fmt.Sprintf("%s-%x", prefix, sum[:4])
+}
+
+// snapshotLabelValue returns the value of the snapshot label: the snapshot's
+// name when it fits in a label value, and otherwise the derived Job name.
+func snapshotLabelValue(snapshot string) string {
+	if len(snapshot) <= maxNameLength {
+		return snapshot
+	}
+	return snapshotJobName(snapshot)
+}
+
+// scheduledSnapshotName returns the name of the scheduled snapshot of member
+// at tick: <cluster>-<member>-<tick>, or when that exceeds 63 characters a
+// deterministic sched-<8 hex of the SHA-256 of cluster/member/tick>-<tick>.
+func scheduledSnapshotName(cluster, member string, tick int64) string {
+	name := fmt.Sprintf("%s-%s-%d", cluster, member, tick)
+	if len(name) <= maxNameLength {
+		return name
+	}
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s/%s/%d", cluster, member, tick)))
+	return fmt.Sprintf("sched-%x-%d", sum[:4], tick)
+}
 
 // The suffixes of the names of the objects an EtcdCluster owns, each appended
 // to its name, and of the claim of a member.

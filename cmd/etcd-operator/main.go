@@ -1,7 +1,7 @@
 // Command etcd-operator reconciles EtcdCluster resources into etcd clusters,
-// member by EtcdMember. The same binary is the snapshot restore agent: the
+// member by EtcdMember. The same binary is the snapshot agent: the
 // subcommands snapshot-restore and copy-self run inside the seed Pod's init
-// containers.
+// containers, and snapshot-save inside the snapshot Job.
 package main
 
 import (
@@ -65,7 +65,7 @@ func main() {
 	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
 		"How many EtcdClusters reconcile in parallel; one cluster serializes its own passes.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
-		"Image holding the snapshot restore agent (this image), required only by an EtcdCluster with spec.snapshot.")
+		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	zapOpts := zap.Options{Development: false}
 	zapOpts.BindFlags(fs)
 	flag.Parse()
@@ -81,10 +81,12 @@ func runSubcommand(name string, args []string) error {
 	switch name {
 	case "snapshot-restore":
 		return snapshot.CLI(args, os.Stdout, os.Stderr, os.Getenv)
+	case "snapshot-save":
+		return snapshot.SaveCLI(args, os.Stdout, os.Stderr)
 	case "copy-self":
 		return snapshot.CopySelf(args)
 	default:
-		return fmt.Errorf("unknown subcommand %q: snapshot-restore or copy-self", name)
+		return fmt.Errorf("unknown subcommand %q: snapshot-restore, snapshot-save or copy-self", name)
 	}
 }
 

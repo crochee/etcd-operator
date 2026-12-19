@@ -40,16 +40,17 @@ type Options struct {
 	// MaxRecreates is how many Pod recreates a member gets before it is
 	// replaced. Zero takes the default (3).
 	MaxRecreates int32
-	// SnapshotAgentImage is the image holding the snapshot restore agent
-	// (this project's image): required only by a cluster with spec.snapshot.
+	// SnapshotAgentImage is the image holding the snapshot agent (this
+	// project's image): required by a cluster with spec.snapshot and by an
+	// EtcdSnapshot.
 	SnapshotAgentImage string
 	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
 	// zero takes the default (4). One cluster always serializes its passes.
 	MaxConcurrentReconciles int
 }
 
-// SetupWithManager registers the single EtcdCluster reconciler and its
-// watches on mgr.
+// SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
+// reconcilers and their watches on mgr.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
@@ -88,6 +89,10 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	members := &etcd.EtcdMemberReconciler{Options: reconciler.Options}
 	if err := members.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("registering the EtcdMember controller: %w", err)
+	}
+	snapshots := &etcd.EtcdSnapshotReconciler{Options: reconciler.Options}
+	if err := snapshots.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("registering the EtcdSnapshot controller: %w", err)
 	}
 	return nil
 }

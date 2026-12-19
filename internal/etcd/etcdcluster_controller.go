@@ -6,6 +6,7 @@
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdclusters/status,verbs=patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers/status,verbs=patch
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdsnapshots,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
@@ -117,8 +118,9 @@ type Options struct {
 	// MaxRecreates is how many Pod recreates a member gets before it is
 	// replaced. Zero takes defaultMaxRecreates.
 	MaxRecreates int32
-	// SnapshotAgentImage is the image of the snapshot restore agent, the
-	// operator image itself: required only by a cluster with spec.snapshot.
+	// SnapshotAgentImage is the image of the snapshot agent, the operator
+	// image itself: required by a cluster with spec.snapshot and by an
+	// EtcdSnapshot.
 	SnapshotAgentImage string
 	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
 	// zero takes defaultMaxConcurrentReconciles.

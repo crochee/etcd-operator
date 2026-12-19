@@ -186,11 +186,11 @@ func CLI(args []string, stdout, stderr io.Writer, getenv func(string) string) er
 
 	accessKeyID, secretAccessKey, sessionToken, err := readCredentials(*credentialsDir)
 	if err != nil {
-		return err
+		return fmt.Errorf("snapshot-restore: %w", err)
 	}
 	caCert, err := readCACert(*caCertPath)
 	if err != nil {
-		return err
+		return fmt.Errorf("snapshot-restore: %w", err)
 	}
 
 	cfg := RestoreConfig{
@@ -224,28 +224,28 @@ func CLI(args []string, stdout, stderr io.Writer, getenv func(string) string) er
 
 func readCredentials(dir string) (accessKeyID, secretAccessKey, sessionToken string, err error) {
 	if dir == "" {
-		return "", "", "", errors.New("snapshot-restore: credentials dir is empty")
+		return "", "", "", errors.New("credentials dir is empty")
 	}
 	info, err := os.Stat(dir)
 	if err != nil {
-		return "", "", "", fmt.Errorf("snapshot-restore: credentials dir %s: %w", dir, err)
+		return "", "", "", fmt.Errorf("credentials dir %s: %w", dir, err)
 	}
 	if !info.IsDir() {
-		return "", "", "", fmt.Errorf("snapshot-restore: credentials dir %s is not a directory", dir)
+		return "", "", "", fmt.Errorf("credentials dir %s is not a directory", dir)
 	}
 	accessKeyID, err = readCredentialFile(dir, "accessKeyID", false)
 	if err != nil {
 		return "", "", "", err
 	}
 	if accessKeyID == "" {
-		return "", "", "", errors.New("snapshot-restore: accessKeyID is empty")
+		return "", "", "", errors.New("accessKeyID is empty")
 	}
 	secretAccessKey, err = readCredentialFile(dir, "secretAccessKey", false)
 	if err != nil {
 		return "", "", "", err
 	}
 	if secretAccessKey == "" {
-		return "", "", "", errors.New("snapshot-restore: secretAccessKey is empty")
+		return "", "", "", errors.New("secretAccessKey is empty")
 	}
 	sessionToken, err = readCredentialFile(dir, "sessionToken", true)
 	if err != nil {
@@ -261,7 +261,7 @@ func readCredentialFile(dir, name string, optional bool) (string, error) {
 		if optional && errors.Is(err, fs.ErrNotExist) {
 			return "", nil
 		}
-		return "", fmt.Errorf("snapshot-restore: read %s: %w", path, err)
+		return "", fmt.Errorf("read %s: %w", path, err)
 	}
 	return strings.TrimSpace(string(data)), nil
 }
@@ -275,7 +275,7 @@ func readCACert(path string) ([]byte, error) {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
-		return nil, fmt.Errorf("snapshot-restore: read CA certificate %s: %w", path, err)
+		return nil, fmt.Errorf("read CA certificate %s: %w", path, err)
 	}
 	return data, nil
 }
