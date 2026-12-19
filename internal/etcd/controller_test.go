@@ -856,7 +856,7 @@ func TestUnprotectedArgInTemplateReachesMemberPods(t *testing.T) {
 		"--experimental-initial-corrupt-check",
 	}
 	cluster = h.reupdate(cluster)
-	cluster, members := h.settle(cluster)
+	_, members := h.settle(cluster)
 	for _, member := range members {
 		pod := h.pod(&member)
 		if pod == nil {
