@@ -161,6 +161,78 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	}
 }
 
+// A member a user created by hand names its cluster by the
+// etcd.crochee.io/cluster label alone: the operator adopts it, hands it the
+// template the cluster renders, adds it as a learner and promotes it, and
+// the cluster lists it among its endpoints.
+func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
+	if os.Getenv("E2E_SKIP") != "" {
+		t.Skip("E2E_SKIP is set")
+	}
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(etcdv1alpha1.AddToScheme(scheme))
+	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating the client: %v", err)
+	}
+	ctx := context.Background()
+	namespace := "etcd-e2e-manual"
+	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "manual", Namespace: namespace},
+		Spec: etcdv1alpha1.EtcdClusterSpec{
+			Version:  "3.7.0-0",
+			Replicas: 1,
+			Storage:  etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")},
+		},
+	}
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatalf("creating the EtcdCluster: %v", err)
+	}
+	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
+
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "manual-9", Namespace: namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+	}
+	if err := c.Create(ctx, member); err != nil {
+		t.Fatalf("creating the EtcdMember by hand: %v", err)
+	}
+
+	wantEndpoint := "https://manual-9.manual-peers." + namespace + ".svc:2379"
+	deadline := time.Now().Add(10 * time.Minute)
+	stored := &etcdv1alpha1.EtcdMember{}
+	for {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(member), stored); err != nil {
+			t.Fatalf("reading the EtcdMember: %v", err)
+		}
+		clusterStored := &etcdv1alpha1.EtcdCluster{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), clusterStored); err != nil {
+			t.Fatalf("reading the EtcdCluster: %v", err)
+		}
+		if stored.Status.State == etcdv1alpha1.EtcdMemberVoter && stored.Status.Ready &&
+			slices.Contains(clusterStored.Status.Endpoints, wantEndpoint) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the hand-made member did not join as a Ready voter; member %+v, cluster %+v",
+				stored.Status, clusterStored.Status)
+		}
+		time.Sleep(3 * time.Second)
+	}
+	if metav1.GetControllerOf(stored) != nil {
+		t.Errorf("the hand-made member should stay nobody's, got owner %+v", metav1.GetControllerOf(stored))
+	}
+	if stored.Spec.PodTemplate == nil || len(stored.Spec.PodTemplate.Spec.Containers) != 1 ||
+		stored.Spec.PodTemplate.Spec.Containers[0].Image != "registry.k8s.io/etcd:3.7.0-0" {
+		t.Errorf("the hand-made member should have been handed the template the cluster renders, got %+v", stored.Spec.PodTemplate)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "manual-9"}, &corev1.Pod{}); err != nil {
+		t.Errorf("the Pod of the hand-made member should exist: %v", err)
+	}
+}
+
 func update(t *testing.T, c client.Client, cluster *etcdv1alpha1.EtcdCluster, mutate func(*etcdv1alpha1.EtcdCluster)) {
 	t.Helper()
 	stored := &etcdv1alpha1.EtcdCluster{}
