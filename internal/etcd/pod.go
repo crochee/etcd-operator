@@ -113,7 +113,11 @@ func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemp
 	out.Spec.AutomountServiceAccountToken = ptr.To(false)
 	etcd.Image = Image(cluster.Spec.Repository, cluster.Spec.Version)
 	etcd.Command = []string{"/usr/local/bin/etcd"}
-	etcd.Args = mergeArgs(etcdArgs(), etcd.Args)
+	operatorArgs := etcdArgs()
+	if flag, ok := protectedArgIn(operatorArgs, etcd.Args); ok {
+		return nil, &protectedArgError{flag: flag}
+	}
+	etcd.Args = mergeArgs(operatorArgs, etcd.Args)
 	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, certificateMounts())
 	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, certificateVolumes(cluster))
 	return out, nil
@@ -282,6 +286,44 @@ func etcdArgs() []string {
 		"--quota-backend-bytes", "2147483648",
 		"--listen-metrics-urls", "http://0.0.0.0:2381",
 	}
+}
+
+// protectedArgError is the permanent failure of a Pod template that sets an
+// etcd flag the operator owns instead of leaving it to the operator.
+type protectedArgError struct{ flag string }
+
+func (e *protectedArgError) Error() string {
+	return fmt.Sprintf("the etcd arguments of the Pod template set %s, which the operator owns and refuses to override", e.flag)
+}
+
+// protectedArgIn returns the first flag of the user's etcd arguments that the
+// operator owns. A template the operator already overlaid carries the
+// operator's own protected flags; those are not the user's and are allowed,
+// so the overlay stays idempotent.
+func protectedArgIn(operator, args []string) (string, bool) {
+	own := map[string]argGroup{}
+	for _, group := range groupArgs(operator) {
+		if isProtectedArg(group.name) {
+			own[group.name] = group
+		}
+	}
+	alreadyMerged := slices.Equal(mergeArgs(operator, args), args)
+	for _, group := range groupArgs(args) {
+		if !isProtectedArg(group.name) {
+			continue
+		}
+		if alreadyMerged && slices.Equal(group.tokens, own[group.name].tokens) {
+			continue
+		}
+		return group.name, true
+	}
+	return "", false
+}
+
+// isProtectedArg reports whether name is one of the etcd flags the operator
+// owns.
+func isProtectedArg(name string) bool {
+	return slices.Contains(etcdv1alpha1.EtcdProtectedArgs, name)
 }
 
 // argGroup is one flag of a command line and the value token that follows
