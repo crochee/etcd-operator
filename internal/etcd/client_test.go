@@ -85,12 +85,16 @@ type fakeMember struct {
 	dbSize           int64
 	dbSizeInUse      int64
 	dbSizeQuota      int64
+	// statusBlocks makes Status wait for the context to end, standing for a
+	// member restarting and not answering yet.
+	statusBlocks bool
 }
 
 // fakeEtcd is a fake etcd of two members: the first answers and leads, the
 // second is listed but does not answer its status.
 type fakeEtcd struct {
 	cluster   *fakeCluster
+	members   []*fakeMember
 	endpoints []string
 	// material is what the client identifies with, and the servers.
 	material tlsMaterial
@@ -120,6 +124,7 @@ func startFakeEtcd(t *testing.T) *fakeEtcd {
 		cluster.members = append(cluster.members, &pb.Member{ID: member.id, Name: name,
 			PeerURLs: []string{"https://" + name + ":2380"}, ClientURLs: []string{endpoint}})
 		fake.endpoints = append(fake.endpoints, endpoint)
+		fake.members = append(fake.members, member)
 	}
 	return fake
 }
@@ -261,7 +266,11 @@ func (m *fakeMember) UserGrantRole(_ context.Context, r *pb.AuthUserGrantRoleReq
 // Status is what a member says of itself: its ID, the leader it follows,
 // and what it reports about its Raft progress and database. A member that
 // does not answer is unreachable.
-func (m *fakeMember) Status(context.Context, *pb.StatusRequest) (*pb.StatusResponse, error) {
+func (m *fakeMember) Status(ctx context.Context, _ *pb.StatusRequest) (*pb.StatusResponse, error) {
+	if m.statusBlocks {
+		<-ctx.Done()
+		return nil, status.FromContextError(ctx.Err()).Err()
+	}
 	if !m.answering {
 		return nil, status.Error(codes.Unavailable, "etcdserver: server stopped")
 	}
@@ -426,6 +435,35 @@ func newTLSMaterial(t *testing.T) tlsMaterial {
 // identityOf returns the identity of the fake's material.
 func (f *fakeEtcd) identity() Identity {
 	return Identity{CA: f.material.caPEM, Certificate: f.material.certPEM, Key: f.material.keyPEM}
+}
+
+// TestOneSlowMemberStatusDoesNotStarveTheOthers proves that a member that
+// does not answer its Status (a restarting member) only marks itself not
+// ready: it cannot spend the context budget of the members asked after it.
+func TestOneSlowMemberStatusDoesNotStarveTheOthers(t *testing.T) {
+	fake := startFakeEtcd(t)
+	fake.members[1].answering = true
+	fake.members[1].statusBlocks = true
+	protocol := dialFake(t, fake, fake.endpoints)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	started := time.Now()
+	members, _, err := protocol.Members(ctx)
+	if err != nil {
+		t.Fatalf("listing the members: %v", err)
+	}
+	if elapsed := time.Since(started); elapsed > memberStatusTimeout+2*time.Second {
+		t.Errorf("Members took %s: a stalled member spent the budget of the others (limit %s)", elapsed, memberStatusTimeout)
+	}
+	if len(members) != 2 {
+		t.Fatalf("expected 2 members, got %d", len(members))
+	}
+	if !members[0].Ready {
+		t.Error("the answering member alpha should stay Ready while beta stalls")
+	}
+	if members[1].Ready {
+		t.Error("the stalled member beta should not be Ready")
+	}
 }
 
 // dialFake dials the fake etcd with the fake's identity and closes the

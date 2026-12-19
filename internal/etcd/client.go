@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -18,6 +19,10 @@ import (
 // dialTimeout is how long the etcd client takes to settle its connection
 // before its first call.
 const dialTimeout = 5 * time.Second
+
+// memberStatusTimeout bounds the Status call to one member: a member that is
+// restarting cannot spend the budget of the others.
+const memberStatusTimeout = 3 * time.Second
 
 // Dialer returns the DialFunc on go.etcd.io/etcd/client/v3: the membership,
 // authentication, client users and maintenance of the etcd cluster answering
@@ -70,31 +75,44 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 		return nil, 0, fmt.Errorf("listing the members: %w", err)
 	}
 	clusterID := response.Header.GetClusterId()
-	members := make([]Member, 0, len(response.Members))
-	for _, listed := range response.Members {
-		member := Member{
+	members := make([]Member, len(response.Members))
+	var wg sync.WaitGroup
+	for i, listed := range response.Members {
+		members[i] = Member{
 			ID:        listed.ID,
 			Name:      listed.Name,
 			PeerURL:   firstURL(listed.PeerURLs),
 			ClientURL: firstURL(listed.ClientURLs),
 			Learner:   listed.IsLearner,
 		}
-		// A member that does not answer is simply not ready: the status is
-		// an observation, not a failure of the listing.
-		if member.ClientURL != "" {
-			if state, err := c.client.Status(ctx, member.ClientURL); err == nil {
-				member.Ready = true
-				member.Leader = state.Leader == state.Header.GetMemberId()
-				member.RaftIndex = state.RaftIndex
-				member.RaftAppliedIndex = state.RaftAppliedIndex
-				member.DbSize = state.DbSize
-				member.DbSizeInUse = state.DbSizeInUse
-				member.DbSizeQuota = state.DbSizeQuota
-				member.Version = state.Version
-			}
+		if members[i].ClientURL == "" {
+			continue
 		}
-		members = append(members, member)
+		// Each member's Status gets its own bounded context and runs beside
+		// the others: a member that does not answer (restarting, unreachable)
+		// marks itself not ready and cannot starve the status of the members
+		// after it. A member that does not answer is simply not ready: the
+		// status is an observation, not a failure of the listing.
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			statusCtx, cancel := context.WithTimeout(ctx, memberStatusTimeout)
+			defer cancel()
+			state, err := c.client.Status(statusCtx, members[i].ClientURL)
+			if err != nil {
+				return
+			}
+			members[i].Ready = true
+			members[i].Leader = state.Leader == state.Header.GetMemberId()
+			members[i].RaftIndex = state.RaftIndex
+			members[i].RaftAppliedIndex = state.RaftAppliedIndex
+			members[i].DbSize = state.DbSize
+			members[i].DbSizeInUse = state.DbSizeInUse
+			members[i].DbSizeQuota = state.DbSizeQuota
+			members[i].Version = state.Version
+		}(i)
 	}
+	wg.Wait()
 	return members, clusterID, nil
 }
 
