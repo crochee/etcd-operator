@@ -342,6 +342,30 @@ func requestFor(object client.Object) ctrl.Request {
 	return ctrl.Request{NamespacedName: client.ObjectKeyFromObject(object)}
 }
 
+// A pass that cannot reach etcd keeps the members the last pass observed as
+// they were: a transient Members failure (a member restarting) must not read
+// as every member going down at once.
+func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	before := slices.Clone(cluster.Status.Members)
+	h.protocol.mu.Lock()
+	h.protocol.failures["Members"] = errUnreachable
+	h.protocol.mu.Unlock()
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	if !slices.EqualFunc(before, cluster.Status.Members, func(a, b etcdv1alpha1.EtcdClusterMember) bool {
+		return a.Name == b.Name && a.MemberID == b.MemberID && a.State == b.State &&
+			a.Ready == b.Ready && a.Leader == b.Leader
+	}) {
+		t.Errorf("an unreachable etcd should keep the last observed members, before %+v got %+v", before, cluster.Status.Members)
+	}
+	condition := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+	if condition == nil || condition.Reason != etcdv1alpha1.ReasonEtcdUnavailable {
+		t.Errorf("the cluster should report Unavailable, got %+v", condition)
+	}
+}
+
 // A listed member whose claim is being deleted is data loss: the repair must
 // replace the member even though the Pod still mounts the claim (and the
 // PVC protection finalizer keeps it alive until that Pod is deleted).

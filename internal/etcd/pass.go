@@ -299,10 +299,11 @@ func (p *pass) refresh(ctx context.Context) {
 	defer cancel()
 	listed, clusterID, err := protocol.Members(protocolCtx)
 	if err != nil {
+		// No list to report: the members keep what the last pass observed —
+		// wiping them would read as every member going down at once while the
+		// cluster is only briefly unreachable. The pass still reports
+		// Unavailable and changes nothing of the cluster.
 		p.liveErr = err
-		for i := range p.status.Members {
-			p.status.Members[i].Ready, p.status.Members[i].Leader = false, false
-		}
 		return
 	}
 	p.live = true
