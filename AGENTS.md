@@ -176,12 +176,17 @@ operator with `--etcd-operator=external`.
    cluster admin Secret, its trusted CA ConfigMap and the destination (S3
    credentials/CA Secret, or the claim at `/backup`), then runs
    `/etcd-operator snapshot-save` against
-   `https://<member>.<cluster>-client.<ns>.svc:2379`: the agent records the
+   `https://<member>.<cluster>-peers.<ns>.svc:2379` (the member's client URL
+   under the headless peers Service, covered by the member hostname/subdomain
+   and server cert SAN): the agent records the
    member's revision via `Status`, streams `Maintenance.Snapshot` directly to
    S3 with SigV4 PUT (`x-amz-content-sha256: UNSIGNED-PAYLOAD`) or to
    `/backup/snapshot.db` via a temp file, and writes
    `{"sizeBytes":…,"revision":…}` to the Pod termination message. The Job has
    `backoffLimit: 0`; a failed snapshot is terminal (`Failed`), never retried.
+   The Job runs with labels `etcd.crochee.io/member` and
+   `etcd.crochee.io/snapshot=<name>` but no `etcd.crochee.io/cluster`: the
+   member Services select on that cluster label and must not pick the Job Pod.
    Snapshots of one cluster serialize: a snapshot waits as `Pending` with
    `AnotherSnapshotRunning` while an earlier one is not terminal. On deletion,
    the finalizer `etcd.crochee.io/snapshot-data` releases only after pruning

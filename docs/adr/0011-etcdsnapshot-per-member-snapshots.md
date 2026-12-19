@@ -21,14 +21,18 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   finalizer、PVC 目标与 Job，把 Job/Pod 状态映射为 `Running`/`Succeeded`/`Failed`，成功时从
   Pod 的 termination message（≤ 4KiB 的 `{"sizeBytes":…,"revision":…}`）取大小与修订。
 - **一个 Job 跑 operator 镜像的 `snapshot-save` 子命令**，不是 `etcdctl`，也不在 reconciler
-  里流式传输。Job 名字等于快照名，ownerRef 指向 `EtcdSnapshot`，镜像取
+  里流式传输。Job 名字等于快照名，ownerRef 指向 `EtcdSnapshot`，标签是
+  `etcd.crochee.io/member` 与 `etcd.crochee.io/snapshot=<snapshot>`、不带
+  `etcd.crochee.io/cluster`（成员 Service 按 cluster 标签选 Pod，Job Pod 不能被选进成员
+  endpoints），镜像取
   `Options.SnapshotAgentImage`（未配置则 `Failed` + `AgentImageMissing`），
   `/etcd-operator snapshot-save …`，`backoffLimit: 0`，`automountServiceAccountToken: false`，
   非 root；挂载 `<cluster>-admin` Secret 与 `<cluster>-trusted-ca` ConfigMap，S3 目标另挂凭据
   Secret（与可选 CA Secret），PVC 目标挂 `<snapshot>-data`。
-- **端点用该成员自己的 client URL**：`https://<member>.<cluster>-client.<ns>.svc:2379`（headless
-  client Service 的每成员 DNS）。agent 先用 `Status` 取 revision，再用 `Maintenance.Snapshot`
-  流式读出快照。快照由成员自己服务；它只读，不改成员配置。
+- **端点用该成员自己的 client URL**：`https://<member>.<cluster>-peers.<ns>.svc:2379`（headless
+  peers Service 的每成员 DNS：成员 Pod 的 hostname/subdomain 与 server 证书 SAN 都覆盖它；
+  client Service 只提供集群级 Service DNS，没有每成员记录）。agent 先用 `Status` 取 revision，
+  再用 `Maintenance.Snapshot` 流式读出快照。快照由成员自己服务；它只读，不改成员配置。
 - **S3 落盘方式是流式 SigV4 PUT**：stdlib 签名，`x-amz-content-sha256: UNSIGNED-PAYLOAD`，不落
   盘；prune 用 SigV4 DELETE。要求 S3 端点支持未签名 payload（AWS S3、MinIO 支持）。**PVC 目标**
   则每个快照一个由 operator 新建的 PVC（不复用用户已有 claim）。
