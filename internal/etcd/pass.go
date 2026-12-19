@@ -457,6 +457,13 @@ func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, err
 			return ctrl.Result{}, pdbErr
 		}
 	}
+	wait, backupErr := p.reconcileBackup(ctx)
+	if backupErr != nil {
+		return ctrl.Result{}, fmt.Errorf("converging the backup schedule of EtcdCluster %s: %w", p.cluster.Name, backupErr)
+	}
+	if wait > 0 && (s.requeue <= 0 || wait < s.requeue) {
+		s.requeue = wait
+	}
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 

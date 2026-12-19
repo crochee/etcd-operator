@@ -373,6 +373,31 @@ type EtcdClusterSnapshotSpec struct {
 	S3 EtcdS3Snapshot `json:"s3"`
 }
 
+// EtcdClusterBackupSpec declares the backup schedule of an EtcdCluster: every
+// interval the operator takes one EtcdSnapshot per member, and per member it
+// keeps the newest retention scheduled snapshots. every, retention and
+// destination are set together or all left out.
+// +kubebuilder:validation:XValidation:rule="has(self.every) && has(self.retention) && has(self.destination)",message="every, retention and destination must be set together"
+// +kubebuilder:validation:XValidation:rule="!has(self.every) || duration(self.every) >= duration('1m')",fieldPath=.every,message="every must be at least 1m"
+type EtcdClusterBackupSpec struct {
+	// Every is how often the operator takes a snapshot of every member.
+	// +kubebuilder:validation:Format=duration
+	// +optional
+	Every *metav1.Duration `json:"every,omitempty"`
+
+	// Retention is how many scheduled snapshots the operator keeps per
+	// member. Older scheduled snapshots are marked for pruning and deleted;
+	// snapshots a user created by hand are never pruned.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	Retention *int32 `json:"retention,omitempty"`
+
+	// Destination is where the scheduled snapshots are written: exactly one
+	// of s3 or pvc, the same shape as EtcdSnapshot.spec.destination.
+	// +optional
+	Destination *EtcdSnapshotDestination `json:"destination,omitempty"`
+}
+
 // EtcdClusterSpec defines the desired state of an EtcdCluster.
 // The first rule judges a spec without replicas too, because the API server
 // checks every default, the default of replicas included, against the rules.
@@ -432,6 +457,12 @@ type EtcdClusterSpec struct {
 	// change afterwards.
 	// +optional
 	Snapshot *EtcdClusterSnapshotSpec `json:"snapshot,omitempty"`
+
+	// Backup declares the backup schedule of the cluster: every, retention
+	// and destination are all set together or all left out. Left out, the
+	// operator takes no scheduled snapshots.
+	// +optional
+	Backup *EtcdClusterBackupSpec `json:"backup,omitempty"`
 
 	// PodTemplate is the Pod every member is built from, the user's input:
 	// it has to hold a container named etcd. The operator overlays what the

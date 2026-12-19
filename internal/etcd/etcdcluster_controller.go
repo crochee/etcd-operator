@@ -6,6 +6,7 @@
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdclusters/status,verbs=patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers/status,verbs=patch
+// +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdsnapshots,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
