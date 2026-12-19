@@ -11,9 +11,10 @@ ReplicaSet 那样是每个成员的载体，成员 Pod 从成员自己的模板�
 - `EtcdCluster.spec.podTemplate` 是**用户输入**（必填）：用户写 Pod 模板，必须含名为 `etcd`
   的容器。resources、探针、亲和、其它卷与环境变量由用户决定。
 - operator 在模板上**叠加协议必需项**（幂等）：镜像 `<repository>:<version>`、etcd 容器的
-  command 与 args、证书卷与挂载（peer/server/admin/ca）、集群标签、
-  `automountServiceAccountToken=false`。用户写的同名字段被覆盖；模板没有 `etcd` 容器时
-  报 `ProvisioningFailed`，不建 Pod。
+  command、证书卷与挂载（peer/server/admin/ca）、集群标签、
+  `automountServiceAccountToken=false`。用户写的同名字段被覆盖（etcd 容器 args 例外：
+  按 ADR 0013 与 operator 默认参数合并，同名用户 flag 生效，受保护 flag 拒绝）；模板没有
+  `etcd` 容器时报 `ProvisioningFailed`，不建 Pod。
 - `spec.repository`（必填）与 `spec.version`（必填）：etcd 容器镜像恒为
   `<repository>:<version>`，模板里的镜像被覆盖；版本闸门、`status.version`、快照 restore
   initContainer 都跟着这两个字段。
@@ -51,4 +52,5 @@ ReplicaSet 那样是每个成员的载体，成员 Pod 从成员自己的模板�
 - 用户模板没有 `etcd` 容器或缺少 `data` claim 模板时被 API server（claim 模板）或
   reconcile（容器）拒绝，报可读错误。
 - 版本变化不再直接改 `spec.podTemplate`，而是改 `spec.version`（镜像覆盖）与成员生效模板。
-- 手工成员仍可自带 resources 等，但镜像与 args 由集群 overlay 决定。
+- 手工成员仍可自带 resources 等，镜像由集群 overlay 决定；args 按 ADR 0013 合并（集群模板
+  的 args 作底，手工成员自己模板的 args 覆盖同名项）。

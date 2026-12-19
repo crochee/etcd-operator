@@ -1293,6 +1293,106 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 	}
 }
 
+// Cluster-level etcd args reach a manual member's Pod without rewriting the
+// manual member's own template, and changing the cluster args rolls the
+// manual member's Pod.
+func TestClusterArgsReachAndRollManualMember(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	ctx := context.Background()
+	own := cluster.Spec.PodTemplate.DeepCopy()
+	own.Spec.Containers[0].Args = []string{"--logger", "zap"}
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 4)
+	joined := h.storedMember(manual)
+	pod := h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod")
+	}
+	joinedArgs := " " + strings.Join(pod.Spec.Containers[0].Args, " ") + " "
+	if !strings.Contains(joinedArgs, " --logger zap ") {
+		t.Errorf("the manual member's Pod should carry its own arg, got %v", pod.Spec.Containers[0].Args)
+	}
+	beforeUID := pod.UID
+
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--log-level=debug",
+	}
+	cluster = h.reupdate(cluster)
+	h.settleMembers(cluster, 4)
+	joined = h.storedMember(manual)
+	if !apiequality.Semantic.DeepEqual(own, joined.Spec.PodTemplate) {
+		t.Errorf("the manual member's template should stay the user's own, got %+v", joined.Spec.PodTemplate)
+	}
+	pod = h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod after the cluster args change")
+	}
+	if pod.UID == beforeUID {
+		t.Error("changing the cluster args should roll the manual member's Pod")
+	}
+	joinedArgs = " " + strings.Join(pod.Spec.Containers[0].Args, " ") + " "
+	for _, want := range []string{" --quota-backend-bytes 1024 ", " --log-level=debug ", " --logger zap "} {
+		if !strings.Contains(joinedArgs, want) {
+			t.Errorf("the manual member's Pod should carry %q, got %v", strings.TrimSpace(want), pod.Spec.Containers[0].Args)
+		}
+	}
+	if strings.Contains(joinedArgs, "--quota-backend-bytes 2147483648") {
+		t.Errorf("the cluster's --quota-backend-bytes should replace the operator's, got %v", pod.Spec.Containers[0].Args)
+	}
+}
+
+// A protected flag in a member-level template is reported on the cluster with
+// the stable ProtectedFlag condition naming the flag, not swallowed by the
+// member controller.
+func TestProtectedArgInManualMemberTemplateIsReportedOnTheCluster(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	ctx := context.Background()
+	own := mustTemplate(t, cluster)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	joined := h.storedMember(manual)
+	pod := h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod")
+	}
+	podUID := pod.UID
+
+	joined.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--data-dir=/tmp/etcd"}
+	if err := h.client.Update(ctx, joined); err != nil {
+		t.Fatalf("editing the manual member's template: %v", err)
+	}
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	ready := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != etcdv1alpha1.ReasonEtcdProtectedFlag {
+		t.Fatalf("Ready should be False with reason %s, got %+v", etcdv1alpha1.ReasonEtcdProtectedFlag, ready)
+	}
+	if !strings.Contains(ready.Message, "--data-dir") {
+		t.Errorf("the condition should name the offending flag --data-dir, got %q", ready.Message)
+	}
+	if got := h.pod(h.storedMember(manual)); got == nil || got.UID != podUID {
+		t.Errorf("the manual member's Pod should be left as it was, got %+v", got)
+	}
+}
+
 // A member a user created by hand without a template is handed the template
 // the cluster renders once, and joins with it.
 func TestManualMemberWithoutATemplateTakesTheClusterTemplate(t *testing.T) {

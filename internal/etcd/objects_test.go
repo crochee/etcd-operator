@@ -497,6 +497,17 @@ func TestMergeArgsLaysUserFlagsOverOperatorFlags(t *testing.T) {
 			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes=2"},
 		},
 		{
+			name: "a single-dash user flag replaces the operator's flag of the same name",
+			user: []string{"-quota-backend-bytes", "1024"},
+			want: []string{"--name", "op", "--client-cert-auth", "-quota-backend-bytes", "1024"},
+		},
+		{
+			name: "a repeated user-only flag collapses to its last occurrence",
+			user: []string{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
+				"--feature-gates=A=true", "--logger", "json"},
+		},
+		{
 			name: "a token starting no flag is kept in the user's order",
 			user: []string{"stray", "--x", "1"},
 			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648", "stray", "--x", "1"},
@@ -527,7 +538,11 @@ func TestOverlayTemplateRefusesProtectedEtcdArgs(t *testing.T) {
 		"--client-cert-auth", "--peer-client-cert-auth",
 	}
 	for _, flag := range flags {
-		for _, args := range [][]string{{flag, "value"}, {flag + "=value"}, {flag}} {
+		single := "-" + strings.TrimPrefix(flag, "--")
+		for _, args := range [][]string{
+			{flag, "value"}, {flag + "=value"}, {flag},
+			{single, "value"}, {single + "=value"}, {single},
+		} {
 			t.Run(strings.Join(args, " "), func(t *testing.T) {
 				cluster := testCluster()
 				cluster.Spec.PodTemplate.Spec.Containers[0].Args = args
@@ -538,6 +553,50 @@ func TestOverlayTemplateRefusesProtectedEtcdArgs(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// The etcd args of the cluster's Pod template are part of every member's
+// effective args: the operator's defaults first, then the cluster template's
+// args, then the member template's own args, which win when a flag is named
+// twice.
+func TestMemberTemplateMergesClusterArgsUnderMemberArgs(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--feature-gates=Cluster=true",
+	}
+	own := testPodTemplate()
+	own.Spec.Containers[0].Args = []string{"--quota-backend-bytes=512", "--logger", "zap"}
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("66666666-6666-6666-6666-666666666666")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	template, err := memberTemplate(cluster, member, own)
+	if err != nil {
+		t.Fatalf("overlaying the member template: %v", err)
+	}
+	args := template.Spec.Containers[0].Args
+	joined := " " + strings.Join(args, " ") + " "
+	for _, want := range []string{
+		" --name $(POD_NAME) ", " --quota-backend-bytes=512 ",
+		" --feature-gates=Cluster=true ", " --logger zap ",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the member's etcd args should carry %q, got %v", strings.TrimSpace(want), args)
+		}
+	}
+	for _, unwanted := range []string{" --quota-backend-bytes 1024 ", " --quota-backend-bytes 2147483648 "} {
+		if strings.Contains(joined, unwanted) {
+			t.Errorf("the member's --quota-backend-bytes should replace the cluster and operator values, got %v", args)
+		}
+	}
+	clusterFlag, memberFlag := slices.Index(args, "--feature-gates=Cluster=true"), slices.Index(args, "--logger")
+	if clusterFlag < 0 || memberFlag < 0 || clusterFlag > memberFlag {
+		t.Errorf("the cluster's args should come before the member's own args, got %v", args)
+	}
+	if got := own.Spec.Containers[0].Args; !slices.Equal(got, []string{"--quota-backend-bytes=512", "--logger", "zap"}) {
+		t.Errorf("the member's template should not be modified, got %v", got)
 	}
 }
 
@@ -566,6 +625,8 @@ func TestMergeArgsIsIdempotent(t *testing.T) {
 		{"--quota-backend-bytes", "1024", "--feature-gates=A=true"},
 		{"--quota-backend-bytes=1024", "--auto-compaction-retention=10m"},
 		{"--logger", "zap", "--logger", "json"},
+		{"-quota-backend-bytes", "1024", "-logger", "zap"},
+		{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
 		{"stray", "--experimental-x"},
 		{"--experimental-x", "stray", "--quota-backend-bytes", "1"},
 		{"--listen-metrics-urls"},

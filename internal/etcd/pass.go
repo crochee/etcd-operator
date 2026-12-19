@@ -140,6 +140,11 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if done, s, err := p.reconcileTerminating(ctx); done {
 		return p.finish(ctx, s, err)
 	}
+	if !p.live || len(p.listed) == 0 {
+		if done, s, err := p.neverReadyWithoutLiveEtcd(ctx); done || err != nil {
+			return p.finish(ctx, s, err)
+		}
+	}
 	if !p.live {
 		return p.finish(ctx, p.unreachableStage(), nil)
 	}

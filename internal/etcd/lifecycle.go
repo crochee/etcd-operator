@@ -185,32 +185,29 @@ func scaleDownVictim(candidates []Member, listed []Member) (Member, bool) {
 	return best, true
 }
 
-// scaleToZeroVictim returns the member a scale-down to zero stops last and
-// keeps the data of: the only candidate, the only voter etcd lists, and a
-// voter that answers. The quorum arithmetic of removalKeepsQuorum does not
-// apply to it: it is the last voter, which etcd refuses to remove by the
-// protocol, so the operator stops it without MemberRemove and keeps its data
-// claim. With another voter listed (a manual member), or a candidate that is
-// not a healthy voter, the ordinary scale-down arithmetic decides and the
-// second result is false.
-func scaleToZeroVictim(candidates []Member, listed []Member) (Member, bool) {
+// canStopLastMember reports whether a scale-down to zero stops the last
+// operator-managed member directly and keeps its data on: the only candidate,
+// the only voter etcd lists, and a voter that answers. The quorum arithmetic
+// of removalKeepsQuorum does not apply to it: it is the last voter, which
+// etcd refuses to remove by the protocol, so the operator stops it without
+// MemberRemove and keeps its data claim. With another voter listed (a manual
+// member), or a candidate that is not a healthy voter, the ordinary
+// scale-down arithmetic decides and this reports false.
+func canStopLastMember(candidates []Member, listed []Member) bool {
 	if len(candidates) != 1 {
-		return Member{}, false
+		return false
 	}
 	if voters, _ := tally(listed); voters != 1 {
-		return Member{}, false
+		return false
 	}
 	candidate := candidates[0]
 	for _, member := range listed {
 		if !lifecycleSameMember(member, candidate) {
 			continue
 		}
-		if memberReady(member) {
-			return member, true
-		}
-		return Member{}, false
+		return memberReady(member)
 	}
-	return Member{}, false
+	return false
 }
 
 // lifecycleOrdinalBefore reports whether a sorts before b by ordinal then

@@ -103,7 +103,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if cluster.Spec.Paused {
 		return ctrl.Result{}, nil
 	}
-	if retainedDataRefused(cluster) {
+	if retainedDataUnavailableReported(cluster) {
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
 	// The peer and server certificates of the member are its own: issued by
@@ -143,13 +143,11 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	// identity.
 	if member.Status.MemberID == "" {
 		if resumingRetainedData(cluster, member) {
-			dataClaim := &corev1.PersistentVolumeClaim{}
-			switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: dataClaimName(member)}, dataClaim); {
-			case apierrors.IsNotFound(err):
-				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			_, usable, err := lookupClaim(ctx, r.Client, member.Namespace, dataClaimName(member))
+			switch {
 			case err != nil:
 				return ctrl.Result{}, fmt.Errorf("reading the retained data claim of EtcdMember %s: %w", member.Name, err)
-			case !dataClaim.DeletionTimestamp.IsZero():
+			case !usable:
 				return ctrl.Result{RequeueAfter: memberRequeue}, nil
 			}
 		}
