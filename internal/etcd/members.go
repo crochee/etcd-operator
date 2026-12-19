@@ -830,10 +830,17 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 	active := 0
 	taken := map[int]string{}
+	terminating := map[int]string{}
 	for _, member := range p.members {
-		ordinal, ok := ordinalOf(member.Name)
-		if ok {
-			taken[ordinal] = member.Name
+		if ordinal, ok := ordinalOf(member.Name); ok {
+			if member.DeletionTimestamp.IsZero() {
+				taken[ordinal] = member.Name
+			} else {
+				// A terminating member still holds its name, not its ordinal:
+				// the replacement takes the same ordinal, and waits for the
+				// old member to go rather than jumping to a higher one.
+				terminating[ordinal] = member.Name
+			}
 		}
 		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
 			continue
@@ -852,6 +859,10 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 		if _, exists := taken[next]; !exists {
 			break
 		}
+	}
+	if old, busy := terminating[next]; busy {
+		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+			"waiting for %s to finish terminating before %s replaces it", old, MemberName(p.cluster, next)), nil
 	}
 	member, err := p.createMember(ctx, next)
 	if err != nil {

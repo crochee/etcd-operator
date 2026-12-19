@@ -450,6 +450,57 @@ func TestTerminatingMemberHeldWhileUnreachableStillRecreatesMissingMemberPods(t 
 	}
 }
 
+// A replacement takes the ordinal of the terminating member it replaces,
+// never the next free one: the new member waits for the old one to go.
+func TestReplacementWaitsForTheTerminatingMemberInsteadOfTakingAHigherOrdinal(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	victim := memberByName(t, members, "east-1").DeepCopy()
+	victim.Finalizers = append(victim.Finalizers, "test.io/hold")
+	if err := h.client.Update(context.Background(), victim); err != nil {
+		t.Fatalf("holding the member: %v", err)
+	}
+	if claim := h.claim(victim); claim == nil {
+		t.Fatalf("member east-1 has no claim")
+	} else if err := h.client.Delete(context.Background(), claim); err != nil {
+		t.Fatalf("deleting the claim: %v", err)
+	}
+	h.advance(time.Minute)
+	for range 8 {
+		if !h.storedMember(victim).DeletionTimestamp.IsZero() {
+			break
+		}
+		h.reconcile(cluster)
+	}
+	if h.storedMember(victim).DeletionTimestamp.IsZero() {
+		t.Fatalf("east-1 should be terminating (phase %q)", h.storedMember(victim).Status.Phase)
+	}
+	for range 5 {
+		h.reconcile(cluster)
+	}
+	for _, member := range h.members(cluster) {
+		if ordinal, ok := ordinalOf(member.Name); ok && ordinal > 2 {
+			t.Errorf("no member past ordinal 2 should be created while east-1 terminates, got %s", member.Name)
+		}
+	}
+	stored := h.storedMember(victim)
+	stored.Finalizers = slices.DeleteFunc(stored.Finalizers, func(finalizer string) bool { return finalizer == "test.io/hold" })
+	if err := h.client.Update(context.Background(), stored); err != nil {
+		t.Fatalf("releasing the hold: %v", err)
+	}
+	h.advance(time.Minute)
+	cluster, after := h.settle(cluster)
+	if len(after) != 3 {
+		t.Fatalf("the cluster should have 3 members again, got %v", memberNames(after))
+	}
+	if memberByName(t, after, "east-1").UID == victim.UID {
+		t.Errorf("east-1 should be a new EtcdMember")
+	}
+	if !h.allReady(cluster) {
+		t.Errorf("the cluster should settle Ready again, got %+v", cluster.Status)
+	}
+}
+
 // A terminating member refused by the quorum check must not stop the pass
 // before the missing Pod of another member is recreated.
 func TestTerminatingMemberRefusedWhileAnotherMemberPodIsMissingStillCreatesIt(t *testing.T) {
