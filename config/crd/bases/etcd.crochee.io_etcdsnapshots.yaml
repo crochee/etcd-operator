@@ -1,0 +1,255 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.23.0
+  name: etcdsnapshots.etcd.crochee.io
+spec:
+  group: etcd.crochee.io
+  names:
+    kind: EtcdSnapshot
+    listKind: EtcdSnapshotList
+    plural: etcdsnapshots
+    singular: etcdsnapshot
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.cluster
+      name: Cluster
+      type: string
+    - jsonPath: .spec.member
+      name: Member
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.sizeBytes
+      name: Size
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          EtcdSnapshot is one snapshot of one member of an EtcdCluster: the operator
+          runs a Job that reads the snapshot from the member and writes it to the
+          destination the spec names, and reports where it is, how large and at which
+          revision. A user creates one by hand before a dangerous change; the
+          EtcdCluster controller creates one per member on the schedule of
+          spec.backup. Deleting an EtcdSnapshot leaves the data alone unless it
+          carries the prune annotation.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              EtcdSnapshotSpec defines the desired state of an EtcdSnapshot: one
+              snapshot of one member, written to one destination. Nothing here can change
+              once the EtcdSnapshot is created: a snapshot is taken once, from the member
+              it names, to the destination it names.
+            properties:
+              cluster:
+                description: Cluster is the name of the EtcdCluster the member belongs
+                  to.
+                maxLength: 53
+                minLength: 1
+                type: string
+              destination:
+                description: 'Destination is where the snapshot is written: exactly
+                  one of s3 or pvc.'
+                properties:
+                  pvc:
+                    description: |-
+                      PVC is the claim the operator creates for the snapshot, when the
+                      cluster has no S3-compatible storage to write to.
+                    properties:
+                      size:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        description: |-
+                          Size is how much room the claim has. A snapshot is taken from a member
+                          of a running cluster, so it is as large as the data directory of that
+                          member, and it never shrinks.
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      storageClassName:
+                        description: |-
+                          StorageClassName is the storage class of the claim. Left out, the
+                          default storage class of the cluster is used.
+                        type: string
+                    required:
+                    - size
+                    type: object
+                  s3:
+                    description: |-
+                      S3 is the object the snapshot is written to, in S3-compatible storage.
+                      It is the shape an EtcdCluster is bootstrapped from, and what the
+                      snapshot agent signs its request with.
+                    properties:
+                      bucket:
+                        description: Bucket is the bucket holding the snapshot object.
+                        maxLength: 255
+                        minLength: 1
+                        type: string
+                      caCertSecret:
+                        description: |-
+                          CACertSecret names a Secret in the namespace of the EtcdCluster holding
+                          ca.crt under that key, the CA the snapshot endpoint is verified with
+                          when it is not signed by a public root.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      credentialsSecret:
+                        description: |-
+                          CredentialsSecret names a Secret in the namespace of the EtcdCluster
+                          holding accessKeyID and secretAccessKey, and optionally sessionToken,
+                          under those keys.
+                        properties:
+                          name:
+                            default: ""
+                            description: |-
+                              Name of the referent.
+                              This field is effectively required, but due to backwards compatibility is
+                              allowed to be empty. Instances of this type with an empty value here are
+                              almost certainly wrong.
+                              More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                            type: string
+                        type: object
+                        x-kubernetes-map-type: atomic
+                      endpoint:
+                        description: |-
+                          Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
+                          the region is used.
+                        pattern: ^https://.*$
+                        type: string
+                      key:
+                        description: |-
+                          Key is the key of the snapshot object in the bucket, as etcdctl
+                          snapshot save wrote it.
+                        maxLength: 1024
+                        minLength: 1
+                        type: string
+                      region:
+                        default: us-east-1
+                        description: |-
+                          Region is the AWS region of the bucket, and the region the request is
+                          signed for.
+                        type: string
+                    required:
+                    - bucket
+                    - credentialsSecret
+                    - key
+                    type: object
+                type: object
+                x-kubernetes-validations:
+                - message: destination must hold exactly one of s3 or pvc
+                  rule: has(self.s3) != has(self.pvc)
+              member:
+                description: |-
+                  Member is the name of the EtcdMember the snapshot is taken from:
+                  <cluster>-<ordinal>, or the name of a member a user created by hand.
+                  The snapshot is read from that member's own client URL, so it is a
+                  snapshot of what that member holds.
+                maxLength: 63
+                minLength: 1
+                type: string
+            required:
+            - cluster
+            - destination
+            - member
+            type: object
+            x-kubernetes-validations:
+            - fieldPath: .cluster
+              message: cluster cannot be changed once the EtcdSnapshot is created
+              rule: oldSelf.cluster == self.cluster
+            - fieldPath: .member
+              message: member cannot be changed once the EtcdSnapshot is created
+              rule: oldSelf.member == self.member
+            - fieldPath: .destination
+              message: destination cannot be changed once the EtcdSnapshot is created
+              rule: oldSelf.destination == self.destination
+          status:
+            description: |-
+              EtcdSnapshotStatus defines the observed state of an EtcdSnapshot.
+              The operator is its only writer.
+            properties:
+              completedAt:
+                description: CompletedAt is when the snapshot succeeded or failed
+                  for good.
+                format: date-time
+                type: string
+              jobName:
+                description: JobName is the name of the Job that takes the snapshot.
+                type: string
+              location:
+                description: |-
+                  Location is where the snapshot is kept, once it is there:
+                  s3://<bucket>/<key>, or pvc://<claim>/snapshot.db. It outlives the
+                  EtcdSnapshot: deleting one does not delete the data.
+                type: string
+              message:
+                description: Message says in words what reason says in one.
+                type: string
+              phase:
+                description: Phase is the phase of the EtcdSnapshot's lifecycle.
+                enum:
+                - Pending
+                - Running
+                - Succeeded
+                - Failed
+                type: string
+              reason:
+                description: |-
+                  Reason is why the snapshot is in its phase; it is absent once a
+                  snapshot has succeeded.
+                type: string
+              revision:
+                description: |-
+                  Revision is the etcd revision the snapshot was taken at, so that a
+                  restore knows which point in time it holds.
+                format: int64
+                type: integer
+              sizeBytes:
+                description: |-
+                  SizeBytes is the size of the snapshot in bytes, as the agent that took
+                  it reported it.
+                format: int64
+                type: integer
+              startedAt:
+                description: StartedAt is when the Job that takes the snapshot started.
+                format: date-time
+                type: string
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

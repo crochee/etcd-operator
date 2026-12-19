@@ -6,13 +6,13 @@ import (
 )
 
 // EtcdClusterLabel marks the objects the operator creates for an EtcdCluster,
-// and the EtcdMembers of it; its value is the name of the EtcdCluster. An
-// EtcdMember names its cluster by this label alone: the operator lists the
-// members of a cluster by it.
+// the EtcdMembers of it and the EtcdSnapshots of its members; its value is
+// the name of the EtcdCluster. An EtcdMember names its cluster by this label
+// alone: the operator lists the members of a cluster by it.
 const EtcdClusterLabel = "etcd.crochee.io/cluster"
 
-// EtcdMemberLabel marks the Pod and the claim of an EtcdMember; its value is
-// the name of the EtcdMember.
+// EtcdMemberLabel marks the Pod and the claim of an EtcdMember, and the
+// EtcdSnapshots taken from it; its value is the name of the EtcdMember.
 const EtcdMemberLabel = "etcd.crochee.io/member"
 
 // EtcdMemberRoleLabel marks the part a member Pod takes in the consensus, for
@@ -363,10 +363,12 @@ type EtcdS3Snapshot struct {
 	CACertSecret *corev1.LocalObjectReference `json:"caCertSecret,omitempty"`
 }
 
-// EtcdSnapshotSpec says from what snapshot a new EtcdCluster is bootstrapped.
-// It is read at bootstrap only: the seed member restores it before the
-// cluster forms, and the rest of the members join as learners.
-type EtcdSnapshotSpec struct {
+// EtcdClusterSnapshotSpec says from what snapshot a new EtcdCluster is
+// bootstrapped. It is read at bootstrap only: the seed member restores it
+// before the cluster forms, and the rest of the members join as learners.
+// EtcdSnapshotSpec is the spec of an EtcdSnapshot, a snapshot taken from a
+// member of a running cluster.
+type EtcdClusterSnapshotSpec struct {
 	// S3 is the snapshot object the seed member restores.
 	S3 EtcdS3Snapshot `json:"s3"`
 }
@@ -429,7 +431,7 @@ type EtcdClusterSpec struct {
 	// storage. It applies once at bootstrap, to the seed member, and cannot
 	// change afterwards.
 	// +optional
-	Snapshot *EtcdSnapshotSpec `json:"snapshot,omitempty"`
+	Snapshot *EtcdClusterSnapshotSpec `json:"snapshot,omitempty"`
 
 	// PodTemplate is the Pod every member is built from, the user's input:
 	// it has to hold a container named etcd. The operator overlays what the

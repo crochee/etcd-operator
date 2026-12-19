@@ -1,5 +1,6 @@
 // Package v1alpha1 defines the etcd.crochee.io/v1alpha1 API: EtcdCluster, an
-// etcd cluster of its own, and EtcdMember, one member of an EtcdCluster.
+// etcd cluster of its own, EtcdMember, one member of an EtcdCluster, and
+// EtcdSnapshot, one snapshot of one member.
 // +kubebuilder:object:generate=true
 // +groupName=etcd.crochee.io
 package v1alpha1
@@ -20,7 +21,7 @@ var SchemeBuilder = runtime.NewSchemeBuilder(addKnownTypes)
 var AddToScheme = SchemeBuilder.AddToScheme
 
 func addKnownTypes(s *runtime.Scheme) error {
-	s.AddKnownTypes(GroupVersion, &EtcdCluster{}, &EtcdClusterList{}, &EtcdMember{}, &EtcdMemberList{})
+	s.AddKnownTypes(GroupVersion, &EtcdCluster{}, &EtcdClusterList{}, &EtcdMember{}, &EtcdMemberList{}, &EtcdSnapshot{}, &EtcdSnapshotList{})
 	metav1.AddToGroupVersion(s, GroupVersion)
 	return nil
 }

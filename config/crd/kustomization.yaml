@@ -6,3 +6,4 @@ kind: Kustomization
 resources:
   - bases/etcd.crochee.io_etcdclusters.yaml
   - bases/etcd.crochee.io_etcdmembers.yaml
+  - bases/etcd.crochee.io_etcdsnapshots.yaml
