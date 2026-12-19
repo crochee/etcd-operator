@@ -9,18 +9,9 @@ rules:
   - ""
   resources:
   - configmaps
-  - services
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - watch
-- apiGroups:
-  - ""
-  resources:
   - persistentvolumeclaims
   - pods
+  - services
   verbs:
   - create
   - delete

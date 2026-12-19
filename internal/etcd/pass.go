@@ -26,11 +26,18 @@ type pass struct {
 	members []*etcdv1alpha1.EtcdMember
 	now     time.Time
 
-	secrets      map[string]*corev1.Secret
-	template     *corev1.PodTemplateSpec
-	templateData map[string]string
-	trustBundle  map[string]string
-	identity     Identity
+	secrets map[string]*corev1.Secret
+	// template is the Pod template the EtcdCluster needs now, rendered from
+	// its spec: the one its spec.podTemplate carries and its members follow.
+	template    *corev1.PodTemplateSpec
+	trustBundle map[string]string
+	identity    Identity
+	// hash is what a Pod made of the template, the Secrets and the trust
+	// bundle of this pass is annotated with, computed once.
+	hash string
+	// block is why the members cannot move to the template the cluster
+	// renders now, nil when they can.
+	block *upgradeBlock
 
 	protocol Protocol
 	listed   []Member
@@ -50,9 +57,9 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	}
 	if s, err := p.prepare(ctx); err != nil || s != nil {
 		if err != nil {
-			return p.r.stopped(ctx, p.cluster, *p.status, err)
+			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 		}
-		return p.r.report(ctx, p.cluster, *p.status, *s)
+		return p.r.report(ctx, p.cluster, *p.status, p.block, *s)
 	}
 	defer func() {
 		if p.protocol != nil {
@@ -61,8 +68,8 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			_ = p.protocol.Close()
 		}
 	}()
-	if err := p.loadTemplate(ctx); err != nil {
-		return p.r.stopped(ctx, p.cluster, *p.status, err)
+	if err := p.loadTrustBundle(ctx); err != nil {
+		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
 	p.refresh(ctx)
 
@@ -81,6 +88,9 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			"%s is forming the cluster; no member answers yet", member.Name), nil)
 	}
 	if done, s, err := p.ensureClaims(ctx); done {
+		return p.finish(ctx, s, err)
+	}
+	if done, s, err := p.ensureMemberTemplates(ctx); done {
 		return p.finish(ctx, s, err)
 	}
 	if done, s, err := p.ensurePods(ctx); done {
@@ -197,7 +207,7 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	if p.status.Version == "" {
 		p.status.Version = p.cluster.Spec.Version
 	}
-	if err := p.loadTemplateIfPresent(ctx); err != nil {
+	if err := p.loadTrustBundle(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
 	p.refresh(ctx)
@@ -217,44 +227,19 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 			s = readyStage("EtcdCluster is paused; all %d members are Ready voters", len(p.listed))
 		}
 	}
-	return p.r.report(ctx, p.cluster, *p.status, s)
+	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
-// loadTemplate reads the Pod template and the trust bundle ConfigMaps.
-func (p *pass) loadTemplate(ctx context.Context) error {
-	cm := &corev1.ConfigMap{}
-	if err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: podTemplateName(p.cluster)}, cm); err != nil {
-		if apierrors.IsNotFound(err) {
-			return &permanentError{err: fmt.Errorf("the Pod template ConfigMap of EtcdCluster %s is missing", p.cluster.Name)}
-		}
-		return fmt.Errorf("reading the Pod template of EtcdCluster %s: %w", p.cluster.Name, err)
+// podHash returns what a Pod started from the template, the Secrets and the
+// trust bundle of this pass is annotated with.
+func (p *pass) podHash() string {
+	if p.hash == "" {
+		p.hash = TemplateHash(p.template, p.secrets, p.trustBundle)
 	}
-	template, err := decodePodTemplate(cm.Data[podTemplateKey])
-	if err != nil {
-		return &permanentError{err: err}
-	}
-	p.template, p.templateData = template, cm.Data
-	return p.loadTrustBundle(ctx)
+	return p.hash
 }
 
-// loadTemplateIfPresent reads the template and trust bundle when they are
-// there already, for a paused pass.
-func (p *pass) loadTemplateIfPresent(ctx context.Context) error {
-	cm := &corev1.ConfigMap{}
-	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: podTemplateName(p.cluster)}, cm); {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return fmt.Errorf("reading the Pod template of EtcdCluster %s: %w", p.cluster.Name, err)
-	default:
-		template, err := decodePodTemplate(cm.Data[podTemplateKey])
-		if err != nil {
-			return &permanentError{err: err}
-		}
-		p.template, p.templateData = template, cm.Data
-	}
-	return p.loadTrustBundle(ctx)
-}
-
+// loadTrustBundle reads the trust bundle ConfigMap the members mount.
 func (p *pass) loadTrustBundle(ctx context.Context) error {
 	bundle := &corev1.ConfigMap{}
 	switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: p.cluster.Namespace, Name: trustedCAName(p.cluster)}, bundle); {
@@ -420,16 +405,16 @@ func (p *pass) snapshotStage(name string) stage {
 // status once.
 func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, error) {
 	if err != nil {
-		return p.r.stopped(ctx, p.cluster, *p.status, err)
+		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
 	if syncErr := p.syncMembers(ctx, false); syncErr != nil {
 		var foreign *foreignError
 		var fatal *permanentError
 		switch {
 		case errors.As(syncErr, &foreign):
-			return p.r.report(ctx, p.cluster, *p.status, failed(etcdv1alpha1.ReasonEtcdObjectConflict, "%v", syncErr))
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(etcdv1alpha1.ReasonEtcdObjectConflict, "%v", syncErr))
 		case errors.As(syncErr, &fatal):
-			return p.r.report(ctx, p.cluster, *p.status, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", syncErr))
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", syncErr))
 		}
 		return ctrl.Result{}, syncErr
 	}
@@ -445,7 +430,7 @@ func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, err
 			return ctrl.Result{}, pdbErr
 		}
 	}
-	return p.r.report(ctx, p.cluster, *p.status, s)
+	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
 // ensurePDB converges the PodDisruptionBudget of the voter Pods.

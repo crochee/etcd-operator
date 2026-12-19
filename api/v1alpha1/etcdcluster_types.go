@@ -87,6 +87,13 @@ const (
 	// ConditionQuorumAtRisk: fewer members are ready than the etcd cluster
 	// needs to keep a majority of its voters.
 	ConditionQuorumAtRisk = "QuorumAtRisk"
+
+	// ConditionUpgradeBlocked: the Pod template the cluster renders asks for
+	// an etcd version its members cannot be rolled to: a downgrade, or more
+	// than one minor version above the version a member runs. The members
+	// keep the template and the Pods they have, and no member is added or
+	// joined, until the desired version is compatible again.
+	ConditionUpgradeBlocked = "UpgradeBlocked"
 )
 
 // EtcdClusterPhase is the phase of an EtcdCluster's lifecycle.
@@ -213,6 +220,16 @@ const (
 	ReasonEtcdQuorumWouldBreak = "QuorumWouldBreak"
 	// ReasonEtcdQuorumIntact: a majority of the voters is ready.
 	ReasonEtcdQuorumIntact = "QuorumIntact"
+
+	// Reasons of UpgradeBlocked.
+	//
+	// ReasonVersionIncompatible: the Pod template the cluster renders asks
+	// for an etcd version a member cannot be rolled to: a downgrade, or more
+	// than one minor version above the version the member runs.
+	ReasonVersionIncompatible = "VersionIncompatible"
+	// ReasonVersionsCompatible: the etcd version of the Pod template the
+	// cluster renders is the version its members run, or one minor above.
+	ReasonVersionsCompatible = "VersionsCompatible"
 )
 
 // Reasons of the Ready condition of an EtcdMember.
@@ -349,7 +366,9 @@ type EtcdClusterSpec struct {
 	// Replicas is the number of members of the etcd cluster. It must be odd
 	// for etcd to keep quorum. Growing it adds members one at a time, each
 	// as a learner promoted once it has caught up; shrinking it removes the
-	// highest ordinal that keeps quorum, one at a time.
+	// highest ordinal that keeps quorum, one at a time. It sizes the members
+	// the operator creates: an EtcdMember a user created by hand does not
+	// count against it and is never removed to scale down.
 	// +kubebuilder:default=3
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=7
@@ -380,6 +399,14 @@ type EtcdClusterSpec struct {
 	// change afterwards.
 	// +optional
 	Snapshot *EtcdSnapshotSpec `json:"snapshot,omitempty"`
+
+	// PodTemplate is the Pod template the EtcdCluster needs now, rendered by
+	// the operator from the spec: version, resources, affinity, probes and the
+	// certificates the members mount. It is the operator's field, not a user
+	// input: a user changes version or resources and the operator keeps this
+	// current. Each EtcdMember hands the template in its own spec to its Pod.
+	// +optional
+	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate,omitempty"`
 }
 
 // EtcdClusterMember reports one member of the etcd cluster as the protocol
@@ -448,10 +475,18 @@ type EtcdClusterStatus struct {
 	// +optional
 	Phase EtcdClusterPhase `json:"phase,omitempty"`
 
-	// Endpoints is where clients reach the etcd cluster: the client Service
-	// of the EtcdCluster.
+	// Endpoints is where clients reach the members of the etcd cluster: one
+	// client URL per EtcdMember that is not terminating, sorted by member
+	// name.
+	// +listType=set
 	// +optional
-	Endpoints string `json:"endpoints,omitempty"`
+	Endpoints []string `json:"endpoints,omitempty"`
+
+	// Endpoint is where clients reach the etcd cluster by one name: the
+	// headless client Service of the EtcdCluster, which resolves to every
+	// member that is Ready.
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
 
 	// Version is the etcd version the cluster runs, as the leader reports
 	// it; spec.version until a member reports.
@@ -489,7 +524,9 @@ type EtcdClusterStatus struct {
 
 	// Conditions report the EtcdCluster: Ready says whether the etcd cluster
 	// is up with every member; QuorumAtRisk says whether fewer voters are
-	// ready than a majority.
+	// ready than a majority; UpgradeBlocked says whether the etcd version of
+	// the Pod template the cluster renders is one its members cannot be
+	// rolled to.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
@@ -507,7 +544,7 @@ type EtcdClusterStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="Version",type=string,JSONPath=".status.version"
-// +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=".status.endpoints"
+// +kubebuilder:printcolumn:name="Endpoint",type=string,JSONPath=".status.endpoint"
 // +kubebuilder:printcolumn:name="Admin Secret",type=string,JSONPath=".status.adminSecret"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 
@@ -531,7 +568,12 @@ type EtcdClusterList struct {
 	Items           []EtcdCluster `json:"items"`
 }
 
-// EtcdMemberSpec defines the desired state of an EtcdMember.
+// EtcdMemberSpec defines the desired state of an EtcdMember. The operator
+// creates the EtcdMembers of an EtcdCluster and is their only writer: users
+// do not edit them. A user may create an EtcdMember by hand for an
+// EtcdCluster (spec.cluster names it, no owner reference to the cluster): it
+// joins the cluster like any member, keeps the template its own spec carries
+// and is not sized by spec.replicas.
 // +kubebuilder:validation:XValidation:rule="!has(oldSelf.cluster) || oldSelf.cluster == self.cluster",fieldPath=.cluster,message="cluster cannot be changed once the EtcdMember is created"
 type EtcdMemberSpec struct {
 	// Cluster is the name of the EtcdCluster the member belongs to. It cannot
@@ -540,6 +582,18 @@ type EtcdMemberSpec struct {
 	// +kubebuilder:validation:MaxLength=53
 	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
 	Cluster string `json:"cluster"`
+
+	// PodTemplate is the Pod template the member hands to its Pod: the
+	// template its Pod was started from. On a member the operator creates it
+	// is the operator's field, not a user input: it starts as the template of
+	// the EtcdCluster and follows it when the member is rolled, so a member
+	// keeps the template it runs until then. On a member a user created by
+	// hand it is the user's template, initialised from the cluster's when
+	// left out and never rewritten by the operator; editing it restarts the
+	// Pod from the new template. A member starts no Pod from any other
+	// template than the one its spec carries.
+	// +optional
+	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate,omitempty"`
 }
 
 // EtcdMemberStatus defines the observed state of an EtcdMember.
@@ -609,7 +663,8 @@ type EtcdMemberStatus struct {
 // in and the claim it keeps its data on. The operator creates the members of
 // an EtcdCluster, named <etcdcluster>-<ordinal>, and adds each to the etcd
 // cluster by the protocol; deleting one forces its replacement at the same
-// ordinal.
+// ordinal. A member a user creates by hand is added the same way, keeps the
+// Pod template its spec carries, and is never removed to scale down.
 type EtcdMember struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

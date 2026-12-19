@@ -1,7 +1,6 @@
 package etcd
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -11,7 +10,6 @@ import (
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
 	"github.com/google/go-cmp/cmp"
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -88,13 +86,13 @@ func TestRenderPeerServiceGivesEveryMemberAName(t *testing.T) {
 	}
 }
 
-func TestRenderClientServiceIsWhereClientsLand(t *testing.T) {
+func TestRenderClientServiceIsHeadlessAndNamesEveryReadyMember(t *testing.T) {
 	service := mustBuild(t, ClientService)
-	if service.Name != "events-client" || service.Namespace != "etcd-system" || service.Spec.ClusterIP != "" {
-		t.Errorf("the client Service should be events-client with a ClusterIP of its own, got %s/%s with ClusterIP %q", service.Namespace, service.Name, service.Spec.ClusterIP)
+	if service.Name != "events-client" || service.Namespace != "etcd-system" || service.Spec.ClusterIP != corev1.ClusterIPNone {
+		t.Errorf("the client Service should be the headless events-client, got %s/%s with ClusterIP %q", service.Namespace, service.Name, service.Spec.ClusterIP)
 	}
 	if service.Spec.PublishNotReadyAddresses {
-		t.Error("the client Service should take traffic to Ready members only")
+		t.Error("the client Service should resolve to Ready members only")
 	}
 	if len(service.Spec.Ports) != 1 || service.Spec.Ports[0].Port != 2379 || service.Spec.Ports[0].Name != "client" {
 		t.Errorf("the client Service should serve the client port, got %+v", service.Spec.Ports)
@@ -300,25 +298,6 @@ func TestPodTemplateIsWhatTheSpecSays(t *testing.T) {
 	if diff := cmp.Diff(wantResources, defaulted.Spec.Containers[0].Resources); diff != "" {
 		t.Errorf("an empty spec.resources should get the member defaults, diff (-want +got):\n%s", diff)
 	}
-
-	// The ConfigMap holds the template itself, as the member reads it.
-	data, err := PodTemplateConfigMap(cluster, testScheme)
-	if err != nil {
-		t.Fatalf("building the Pod template ConfigMap: %v", err)
-	}
-	if data.Name != "events-pod-template" || len(data.Data) != 1 {
-		t.Fatalf("the ConfigMap should be events-pod-template with one key, got %+v", data)
-	}
-	if owner := metav1.GetControllerOf(data); owner == nil || owner.UID != cluster.UID {
-		t.Errorf("the Pod template ConfigMap should be controlled by the EtcdCluster, got %+v", owner)
-	}
-	var stored corev1.PodTemplateSpec
-	if err := json.Unmarshal([]byte(data.Data[podTemplateKey]), &stored); err != nil {
-		t.Fatalf("decoding the template in the ConfigMap: %v", err)
-	}
-	if !apiequality.Semantic.DeepEqual(*template, stored) {
-		t.Errorf("the template in the ConfigMap should be the template rendered, diff (-rendered +stored):\n%s", cmp.Diff(*template, stored))
-	}
 }
 
 func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
@@ -353,17 +332,19 @@ func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
 func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	cluster := testCluster()
 	cluster.UID = types.UID("22222222-2222-2222-2222-222222222222")
-	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")}}
-	template := PodTemplate(cluster)
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(cluster)},
+	}
 	others := []Member{
 		{ID: 1, Name: MemberName(cluster, 1), PeerURL: PeerURL(cluster, MemberName(cluster, 1)), Ready: true, Leader: true},
 		{ID: 2, Name: MemberName(cluster, 2), PeerURL: PeerURL(cluster, MemberName(cluster, 2))},
 	}
-	first, err := MemberPod(cluster, member, PodSpec{Template: template, Bootstrap: true, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
+	first, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
 	if err != nil {
 		t.Fatalf("building the Pod of the first member: %v", err)
 	}
-	joining, err := MemberPod(cluster, member, PodSpec{Template: template, Bootstrap: false, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleLearner}, testScheme)
+	joining, err := MemberPod(cluster, member, PodSpec{Bootstrap: false, Members: others, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleLearner}, testScheme)
 	if err != nil {
 		t.Fatalf("building the Pod of a joining member: %v", err)
 	}
@@ -455,14 +436,41 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	}
 }
 
+// A member hands its own spec template to its Pod and never the one the
+// cluster status carries: the Pod is what EtcdMember.spec.podTemplate says,
+// and a member without one has no Pod.
+func TestMemberPodIsBuiltFromTheMemberSpecTemplate(t *testing.T) {
+	old := testCluster()
+	old.Spec.Version = "3.7.0"
+	cluster := testCluster()
+	cluster.Spec.Version = "3.7.1"
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("55555555-5555-5555-5555-555555555555")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(old)},
+	}
+	pod, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme)
+	if err != nil {
+		t.Fatalf("building the Pod: %v", err)
+	}
+	if pod.Spec.Containers[0].Image != Image("3.7.0") {
+		t.Errorf("the Pod should run the image of the template in the spec of its member, got %s", pod.Spec.Containers[0].Image)
+	}
+	member.Spec.PodTemplate = nil
+	if _, err := MemberPod(cluster, member, PodSpec{Bootstrap: true, Hash: "hash-a", Role: etcdv1alpha1.EtcdRoleVoter}, testScheme); err == nil {
+		t.Error("a member without a template should not get a Pod")
+	}
+}
+
 // The seed member of a cluster bootstrapped from a snapshot gets the two
 // restore init containers, the volumes they mount and the arguments that
 // name the snapshot object and the seed's identity; no member gets them
 // when Restore is nil or partial (optional endpoint and CA Secret left out).
 func TestPodRestoreInitContainers(t *testing.T) {
 	cluster := testCluster()
-	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("44444444-4444-4444-4444-444444444444")}}
-	template := PodTemplate(cluster)
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("44444444-4444-4444-4444-444444444444")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: cluster.Name, PodTemplate: PodTemplate(cluster)},
+	}
 	restore := &SeedRestore{
 		AgentImage:   "ghcr.io/crochee/etcd-operator:test",
 		SecretName:   "snapshot-credentials",
@@ -474,7 +482,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 		Token:        "restore-token",
 	}
 	pod, err := MemberPod(cluster, member, PodSpec{
-		Template: template, Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: restore,
+		Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: restore,
 	}, testScheme)
 	if err != nil {
 		t.Fatalf("building the seed Pod with restore: %v", err)
@@ -546,7 +554,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 	withoutOptional := *restore
 	withoutOptional.Endpoint, withoutOptional.CASecretName = "", ""
 	partial, err := MemberPod(cluster, member, PodSpec{
-		Template: template, Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: &withoutOptional,
+		Bootstrap: true, Hash: "hash-r", Role: etcdv1alpha1.EtcdRoleVoter, Restore: &withoutOptional,
 	}, testScheme)
 	if err != nil {
 		t.Fatalf("building the seed Pod with a partial restore spec: %v", err)
@@ -568,7 +576,7 @@ func TestPodRestoreInitContainers(t *testing.T) {
 	}
 
 	plain, err := MemberPod(cluster, member, PodSpec{
-		Template: template, Bootstrap: true, Hash: "hash-p", Role: etcdv1alpha1.EtcdRoleVoter,
+		Bootstrap: true, Hash: "hash-p", Role: etcdv1alpha1.EtcdRoleVoter,
 	}, testScheme)
 	if err != nil {
 		t.Fatalf("building the seed Pod without restore: %v", err)
@@ -587,13 +595,10 @@ func TestPodRestoreInitContainers(t *testing.T) {
 // the Secrets it mounts, by their bytes: a renewed certificate changes it,
 // re-rendering the same template does not.
 func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
-	template, err := PodTemplateConfigMap(testCluster(), testScheme)
-	if err != nil {
-		t.Fatalf("building the Pod template ConfigMap: %v", err)
-	}
+	template := PodTemplate(testCluster())
 	bundle := map[string]string{"ca.crt": "the-ca"}
-	first := TemplateHash(template.Data, certificateSecrets(), bundle)
-	if first != TemplateHash(template.Data, certificateSecrets(), bundle) {
+	first := TemplateHash(template, certificateSecrets(), bundle)
+	if first != TemplateHash(template, certificateSecrets(), bundle) {
 		t.Error("the same template, the same Secrets and the same bundle should hash the same")
 	}
 	if len(first) != 64 {
@@ -601,25 +606,41 @@ func TestTemplateHashCoversTheTemplateAndTheCertificates(t *testing.T) {
 	}
 	renewed := certificateSecrets()
 	renewed["events-peer"].Data["tls.crt"] = []byte("peer-renewed.crt")
-	if TemplateHash(template.Data, renewed, bundle) == first {
+	if TemplateHash(template, renewed, bundle) == first {
 		t.Error("a renewed certificate should change the hash")
 	}
 	same := certificateSecrets()
 	same["events-peer"].ResourceVersion = "99"
-	if TemplateHash(template.Data, same, bundle) != first {
+	if TemplateHash(template, same, bundle) != first {
 		t.Error("a change of nothing but the resourceVersion should not change the hash")
 	}
 	edited := testCluster()
 	edited.Spec.Version = "3.7.1"
-	other, err := PodTemplateConfigMap(edited, testScheme)
-	if err != nil {
-		t.Fatalf("building the edited Pod template ConfigMap: %v", err)
-	}
-	if TemplateHash(other.Data, certificateSecrets(), bundle) == first {
+	if TemplateHash(PodTemplate(edited), certificateSecrets(), bundle) == first {
 		t.Error("an edited template should change the hash")
 	}
-	if TemplateHash(template.Data, certificateSecrets(), map[string]string{"ca.crt": "the-ca\nand-another"}) == first {
+	if TemplateHash(template, certificateSecrets(), map[string]string{"ca.crt": "the-ca\nand-another"}) == first {
 		t.Error("a changed trust bundle should change the hash, so the members roll")
+	}
+}
+
+// The status tells a client where the cluster is: one name that resolves to
+// every member that answers, and the client URL of each member, by name.
+func TestClientServiceURLAndEndpointURLs(t *testing.T) {
+	cluster := testCluster()
+	if got := ClientServiceURL(cluster); got != "https://events-client.etcd-system.svc:2379" {
+		t.Errorf("the client Service URL should be the headless Service on the client port, got %q", got)
+	}
+	want := []string{
+		"https://events-0.events-peers.etcd-system.svc:2379",
+		"https://events-1.events-peers.etcd-system.svc:2379",
+		"https://events-2.events-peers.etcd-system.svc:2379",
+	}
+	if diff := cmp.Diff(want, EndpointURLs(cluster, []string{"events-2", "events-0", "events-1"})); diff != "" {
+		t.Errorf("the endpoints should be the client URL of each member, sorted by name, diff (-want +got):\n%s", diff)
+	}
+	if got := EndpointURLs(cluster, nil); len(got) != 0 {
+		t.Errorf("a cluster without members has no endpoint, got %v", got)
 	}
 }
 

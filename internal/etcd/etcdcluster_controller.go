@@ -6,7 +6,8 @@
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdclusters/status,verbs=patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups=etcd.crochee.io,resources=etcdmembers/status,verbs=patch
-// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;patch;delete
@@ -21,6 +22,7 @@ package etcd
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -34,6 +36,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -153,9 +156,18 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if _, err := ensureFinalizer(ctx, r.Client, &cluster, etcdv1alpha1.EtcdClusterFinalizer); err != nil {
 		return ctrl.Result{}, fmt.Errorf("adding the finalizer to EtcdCluster %s: %w", cluster.Name, err)
 	}
+	// The template every member is started from is rendered from the spec on
+	// every pass, paused or not. The cluster carries it in its spec as the
+	// desired template; each member carries the one its Pod runs in its own
+	// spec.
+	template := PodTemplate(&cluster)
+	if err := r.ensureClusterTemplate(ctx, &cluster, template); err != nil {
+		return ctrl.Result{}, err
+	}
 	status := etcdv1alpha1.EtcdClusterStatus{
 		ObservedGeneration: cluster.Generation,
-		Endpoints:          Endpoints(&cluster),
+		Endpoint:           ClientServiceURL(&cluster),
+		Endpoints:          EndpointURLs(&cluster, activeMemberNames(members)),
 		Phase:              cluster.Status.Phase,
 		Version:            cluster.Status.Version,
 		AdminSecret:        cluster.Status.AdminSecret,
@@ -165,13 +177,56 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Members:            slices.Clone(cluster.Status.Members),
 	}
 	p := &pass{
-		r:       r,
-		cluster: &cluster,
-		status:  &status,
-		members: members,
-		now:     r.now(),
+		r:        r,
+		cluster:  &cluster,
+		status:   &status,
+		members:  members,
+		template: template,
+		block:    upgradeBlockOf(&cluster, template, members),
+		now:      r.now(),
 	}
 	return p.run(ctx)
+}
+
+// ensureClusterTemplate keeps spec.podTemplate of the EtcdCluster the Pod
+// template the operator renders from the spec now. The field is the
+// operator's, not a user input, and it is written only when it differs: a
+// settled cluster sees no write.
+func (r *EtcdClusterReconciler) ensureClusterTemplate(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	template *corev1.PodTemplateSpec) error {
+	if apiequality.Semantic.DeepEqual(cluster.Spec.PodTemplate, template) {
+		return nil
+	}
+	value, err := json.Marshal(template)
+	if err != nil {
+		return fmt.Errorf("encoding the Pod template of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	// A JSON merge patch would merge the maps of the two templates into one
+	// another, keeping what the rendered one dropped; a JSON patch replaces
+	// the whole field, under the resourceVersion the cluster was read at.
+	patch, err := json.Marshal([]map[string]any{
+		{"op": "test", "path": "/metadata/resourceVersion", "value": cluster.ResourceVersion},
+		{"op": "add", "path": "/spec/podTemplate", "value": json.RawMessage(value)},
+	})
+	if err != nil {
+		return fmt.Errorf("encoding the Pod template patch of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	if err := r.Client.Patch(ctx, cluster, client.RawPatch(types.JSONPatchType, patch)); err != nil {
+		return fmt.Errorf("setting the Pod template of EtcdCluster %s: %w", cluster.Name, err)
+	}
+	return nil
+}
+
+// activeMemberNames returns the names of the members that are not on their
+// way out.
+func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
+	names := make([]string, 0, len(members))
+	for _, member := range members {
+		if member.DeletionTimestamp.IsZero() {
+			names = append(names, member.Name)
+		}
+	}
+	return names
 }
 
 // releaseOrphanMembers releases the finalizer of every EtcdMember of a
@@ -239,16 +294,21 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	return ctrl.Result{}, nil
 }
 
-// etcdMembers lists the EtcdMembers of the cluster, by ordinal ascending.
+// etcdMembers lists the EtcdMembers of the cluster, by ordinal ascending:
+// the ones the operator created for it and the ones a user created by hand
+// for it, which name the cluster in spec.cluster or carry its label.
 func (r *EtcdClusterReconciler) etcdMembers(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([]*etcdv1alpha1.EtcdMember, error) {
 	var list etcdv1alpha1.EtcdMemberList
-	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace)); err != nil {
 		return nil, fmt.Errorf("listing the EtcdMembers of EtcdCluster %s: %w", cluster.Name, err)
 	}
 	members := make([]*etcdv1alpha1.EtcdMember, 0, len(list.Items))
 	for i := range list.Items {
-		members = append(members, &list.Items[i])
+		member := &list.Items[i]
+		if member.Spec.Cluster != cluster.Name && member.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name {
+			continue
+		}
+		members = append(members, member)
 	}
 	slices.SortFunc(members, func(a, b *etcdv1alpha1.EtcdMember) int {
 		aOrd, aOK := ordinalOf(a.Name)
@@ -314,28 +374,29 @@ func readyStage(format string, args ...any) stage {
 // stopped reports a pass that ended over an error of the cluster's objects:
 // one no retry fixes is a condition, an error is for what a retry may fix.
 func (r *EtcdClusterReconciler) stopped(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	status etcdv1alpha1.EtcdClusterStatus, err error) (ctrl.Result, error) {
+	status etcdv1alpha1.EtcdClusterStatus, block *upgradeBlock, err error) (ctrl.Result, error) {
 	var foreign *foreignError
 	var fatal *permanentError
 	switch {
 	case errors.As(err, &foreign):
-		return r.report(ctx, cluster, status, failed(etcdv1alpha1.ReasonEtcdObjectConflict, "%v", err))
+		return r.report(ctx, cluster, status, block, failed(etcdv1alpha1.ReasonEtcdObjectConflict, "%v", err))
 	case errors.As(err, &fatal):
-		return r.report(ctx, cluster, status, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
+		return r.report(ctx, cluster, status, block, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
 	}
 	return ctrl.Result{}, fmt.Errorf("provisioning EtcdCluster %s: %w", cluster.Name, err)
 }
 
 // report writes the status of the EtcdCluster once, when it differs from
-// what is stored, and records what turned: Ready becoming True, and a
-// condition becoming False for good or a quorum refusal.
+// what is stored, and records what turned: Ready becoming True, a condition
+// becoming False for good or a quorum refusal, and an upgrade becoming
+// blocked.
 func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	status etcdv1alpha1.EtcdClusterStatus, s stage) (ctrl.Result, error) {
+	status etcdv1alpha1.EtcdClusterStatus, block *upgradeBlock, s stage) (ctrl.Result, error) {
 	if s.err != nil {
-		return r.stopped(ctx, cluster, status, s.err)
+		return r.stopped(ctx, cluster, status, block, s.err)
 	}
 	status.Phase = s.phase
-	status.Conditions = conditions(status, s.reason, s.message, cluster.Generation, metav1.NewTime(r.now()))
+	status.Conditions = conditions(status, s.reason, s.message, cluster.Generation, metav1.NewTime(r.now()), block)
 	preserveConditionTransitionTimes(status.Conditions, cluster.Status.Conditions)
 	if apiequality.Semantic.DeepEqual(cluster.Status, status) {
 		return ctrl.Result{RequeueAfter: s.requeue}, nil
@@ -354,14 +415,23 @@ func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha
 		(stored == nil || stored.Reason != s.reason || stored.Message != s.message) {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, s.reason, actionCluster, "%s", s.message)
 	}
+	blocked := meta.FindStatusCondition(status.Conditions, etcdv1alpha1.ConditionUpgradeBlocked)
+	storedBlock := meta.FindStatusCondition(base.Status.Conditions, etcdv1alpha1.ConditionUpgradeBlocked)
+	if blocked != nil && blocked.Status == metav1.ConditionTrue &&
+		(storedBlock == nil || storedBlock.Status != metav1.ConditionTrue || storedBlock.Message != blocked.Message) {
+		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, etcdv1alpha1.ReasonVersionIncompatible, actionCluster, "%s", blocked.Message)
+	}
 	return ctrl.Result{RequeueAfter: s.requeue}, nil
 }
 
 // conditions returns the conditions of an EtcdCluster for a pass: Ready says
 // what the stage says; QuorumAtRisk says whether a removal or a restart was
-// refused, or whether fewer voters answer than a majority of them; CARotated
-// says where a CA rotation is.
-func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, generation int64, now metav1.Time) []metav1.Condition {
+// refused, or whether fewer voters answer than a majority of them;
+// UpgradeBlocked says whether the etcd version the cluster's Pod template
+// asks for cannot be rolled out to its members; CARotated says where a CA
+// rotation is.
+func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, generation int64, now metav1.Time,
+	block *upgradeBlock) []metav1.Condition {
 	ready := metav1.Condition{
 		Type:               etcdv1alpha1.ConditionReady,
 		Reason:             reason,
@@ -392,7 +462,18 @@ func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, g
 	default:
 		quorum.Message = fmt.Sprintf("%d of %d voters answer the etcd protocol", answering, voters)
 	}
-	return []metav1.Condition{ready, quorum, etcdCARotatedCondition(status, generation, now)}
+	upgrade := metav1.Condition{
+		Type:               etcdv1alpha1.ConditionUpgradeBlocked,
+		Reason:             etcdv1alpha1.ReasonVersionsCompatible,
+		Message:            "the Pod template the cluster asks for names an etcd version its members can be rolled to",
+		Status:             metav1.ConditionFalse,
+		ObservedGeneration: generation,
+		LastTransitionTime: now,
+	}
+	if block != nil {
+		upgrade.Status, upgrade.Reason, upgrade.Message = metav1.ConditionTrue, etcdv1alpha1.ReasonVersionIncompatible, block.message()
+	}
+	return []metav1.Condition{ready, quorum, upgrade, etcdCARotatedCondition(status, generation, now)}
 }
 
 // statusVoters turns the voters the status reports into the protocol's

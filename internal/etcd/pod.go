@@ -54,12 +54,11 @@ const (
 	snapshotCADir             = "/etc/etcd-snapshot-ca"
 )
 
-// PodSpec is what MemberPod adds to the Pod template of an EtcdCluster: the
+// PodSpec is what MemberPod adds to the Pod template of its EtcdMember: the
 // member's place in the cluster, the hash of what the Pod was made from, the
 // role the Pod is labelled with, and the restore seed, when the member is the
 // seed of a cluster bootstrapped from a snapshot.
 type PodSpec struct {
-	Template  *corev1.PodTemplateSpec
 	Bootstrap bool
 	Members   []Member
 	Hash      string
@@ -246,24 +245,6 @@ func etcdctl(args ...string) []string {
 	}, args...)
 }
 
-// encodePodTemplate returns the template as the Pod template ConfigMap holds it.
-func encodePodTemplate(template *corev1.PodTemplateSpec) (string, error) {
-	encoded, err := json.Marshal(template)
-	if err != nil {
-		return "", fmt.Errorf("encoding the Pod template: %w", err)
-	}
-	return string(encoded), nil
-}
-
-// decodePodTemplate returns the template the Pod template ConfigMap holds.
-func decodePodTemplate(encoded string) (*corev1.PodTemplateSpec, error) {
-	var template corev1.PodTemplateSpec
-	if err := json.Unmarshal([]byte(encoded), &template); err != nil {
-		return nil, fmt.Errorf("decoding the Pod template: %w", err)
-	}
-	return &template, nil
-}
-
 // identityEnv is what a member adds to the Pod template: its name, where the
 // others reach it, and the cluster it starts in. A member that forms the
 // cluster is alone in it; one that joins lists every member etcd knows,
@@ -309,25 +290,26 @@ func initialCluster(cluster *etcdv1alpha1.EtcdCluster, member string, members []
 	return strings.Join(pairs, ",")
 }
 
-// MemberPod returns the Pod of a member: the Pod template of its EtcdCluster
-// with the member's identity and its claim, annotated with the hash of what
-// it was made from. bootstrap says whether the member forms the cluster;
-// members is what etcd lists as it starts. A seed restoring from a snapshot
-// gets the restore init containers ahead of its etcd container.
+// MemberPod returns the Pod of a member: the Pod template the member carries
+// in its own spec, with the member's identity and its claim, annotated with
+// the hash of what it was made from. bootstrap says whether the member forms
+// the cluster; members is what etcd lists as it starts. A seed restoring from
+// a snapshot gets the restore init containers ahead of its etcd container.
 func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
-	if spec.Template == nil || len(spec.Template.Spec.Containers) == 0 {
+	template := member.Spec.PodTemplate
+	if template == nil || len(template.Spec.Containers) == 0 {
 		return nil, fmt.Errorf("the Pod of member %s: the template has no container", member.Name)
 	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        member.Name,
 			Namespace:   member.Namespace,
-			Labels:      maps.Clone(spec.Template.Labels),
+			Labels:      maps.Clone(template.Labels),
 			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: spec.Hash},
 		},
 		// The member is named and hosted as its name under the peer Service:
 		// that is where the others reach it.
-		Spec: *spec.Template.Spec.DeepCopy(),
+		Spec: *template.Spec.DeepCopy(),
 	}
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
@@ -460,19 +442,25 @@ func MemberPVC(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 }
 
 // TemplateHash returns the hash a member Pod is annotated with: the sha256 of
-// the Pod template and of the data of every Secret the Pod mounts, each
-// accounted of by name and key in order and by the bytes themselves. It is
-// by the bytes and not by the resourceVersion of a Secret that it counts, so
-// that a Secret touched with nothing changed hashes the same, and a renewed
-// certificate does not.
-func TemplateHash(template map[string]string, secrets map[string]*corev1.Secret, trustBundle map[string]string) string {
+// the Pod template, as its JSON encoding, and of the data of every Secret the
+// Pod mounts, each accounted of by name and key in order and by the bytes
+// themselves. It is by the bytes and not by the resourceVersion of a Secret
+// that it counts, so that a Secret touched with nothing changed hashes the
+// same, and a renewed certificate does not.
+func TemplateHash(template *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret, trustBundle map[string]string) string {
 	h := sha256.New()
 	// feed writes to the hash; the write of a hash never fails.
 	feed := func(format string, args ...any) {
 		_, _ = fmt.Fprintf(h, format, args...) // a hash.Hash takes every write
 	}
-	for _, key := range slices.Sorted(maps.Keys(template)) {
-		feed("%s=%d:%s", key, len(template[key]), template[key])
+	encoded, err := json.Marshal(template)
+	if err != nil {
+		// encoding/json refuses a channel, a func or a cyclic value, none of
+		// which a PodTemplateSpec holds; should one ever appear, it must not
+		// hash as the empty template.
+		feed("unencodable template: %v", err)
+	} else {
+		feed("template=%d:%s", len(encoded), encoded)
 	}
 	for _, name := range slices.Sorted(maps.Keys(secrets)) {
 		feed("secret %s:", name)

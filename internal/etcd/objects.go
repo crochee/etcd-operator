@@ -54,14 +54,17 @@ func PeerService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*co
 	return service, nil
 }
 
-// ClientService returns the ClusterIP Service the clients of the EtcdCluster
-// are pointed at: it takes traffic to the members that are Ready.
+// ClientService returns the headless Service the clients of the EtcdCluster
+// are pointed at: its name resolves to every member that is Ready, so a
+// client that dials it reaches a member that answers. It publishes the
+// addresses of Ready members only.
 func ClientService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*corev1.Service, error) {
 	service := &corev1.Service{
 		ObjectMeta: objectMeta(cluster, clientServiceName(cluster)),
 		Spec: corev1.ServiceSpec{
-			Type:     corev1.ServiceTypeClusterIP,
-			Selector: selector(cluster),
+			Type:      corev1.ServiceTypeClusterIP,
+			ClusterIP: corev1.ClusterIPNone,
+			Selector:  selector(cluster),
 			Ports: []corev1.ServicePort{
 				{Name: "client", Protocol: corev1.ProtocolTCP, Port: clientPort, TargetPort: intstr.FromInt32(clientPort)},
 			},
@@ -77,27 +80,6 @@ func ClientService(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*
 // operator puts on every member Pod.
 func selector(cluster *etcdv1alpha1.EtcdCluster) map[string]string {
 	return map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}
-}
-
-// podTemplateKey is the key of the ConfigMap holding the Pod template.
-const podTemplateKey = "template"
-
-// PodTemplateConfigMap returns the ConfigMap holding the Pod every member
-// starts from, rendered from the spec of the EtcdCluster as JSON under one
-// key: members read it, add their identity and start their Pod from it.
-func PodTemplateConfigMap(cluster *etcdv1alpha1.EtcdCluster, scheme *runtime.Scheme) (*corev1.ConfigMap, error) {
-	encoded, err := encodePodTemplate(PodTemplate(cluster))
-	if err != nil {
-		return nil, err
-	}
-	configMap := &corev1.ConfigMap{
-		ObjectMeta: objectMeta(cluster, podTemplateName(cluster)),
-		Data:       map[string]string{podTemplateKey: encoded},
-	}
-	if err := own(cluster, configMap, scheme); err != nil {
-		return nil, fmt.Errorf("the Pod template ConfigMap %s: %w", configMap.Name, err)
-	}
-	return configMap, nil
 }
 
 // TrustedCABundle returns what every member and client of the EtcdCluster

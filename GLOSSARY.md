@@ -17,8 +17,20 @@ _Avoid_: replica, etcd Pod, ordinal（单独使用）
 _Avoid_: slot, index
 
 **Admin credential**:
-`<cluster>-admin` Secret：`tls.crt`/`tls.key` 是 `etcd-admin`（root 角色）的客户端证书与私钥，`ca.crt` 是信任包；`status.adminSecret` 指向它，`status.endpoints` 是客户端 Service。消费方用它自建用户与角色（`kcm` 的 `EtcdClient` 控制器就是这么做的）。
+`<cluster>-admin` Secret：`tls.crt`/`tls.key` 是 `etcd-admin`（root 角色）的客户端证书与私钥，`ca.crt` 是信任包；`status.adminSecret` 指向它，`status.endpoint` 是 headless 客户端 Service URL（`https://<cluster>-client.<ns>.svc:2379`，只解析 Ready 成员），`status.endpoints` 是每个成员的 client URL 列表（按成员名排序）。消费方用它自建用户与角色（`kcm` 的 `EtcdClient` 控制器就是这么做的）。
 _Avoid_: root password, admin key
+
+**Pod template**:
+`EtcdCluster.spec.podTemplate` 是期望模板：controller 每轮按 spec 渲染（paused 也渲染），仅在与渲染结果不同时 patch，属于 controller 维护的字段，不是用户输入；`EtcdMember.spec.podTemplate` 是该成员当前 Pod 的模板——`MemberPod` 只用它加成员身份构造 Pod，从不用集群期望模板直接建 Pod，成员 spec 也是 controller 写的（手工成员例外，见 **Manual member**）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群期望模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐（Pod 的 hash 注解等于当前 hash 时只补 spec 不重启，否则补齐并滚动）。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是模板 JSON、证书 Secret 与信任包的哈希。
+_Avoid_: Pod template ConfigMap, template in EtcdCluster status
+
+**Manual member**:
+用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，`spec.cluster` 指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
+_Avoid_: unmanaged member, foreign member（那是被别的 controller 拥有的、按 `ObjectConflict` 拒绝的对象）
+
+**Version gate**:
+把成员滚到集群期望模板前校验 etcd 版本（取自模板 etcd 容器镜像 tag，去前导 `v` 与 `-0` 后缀，否则回退 `spec.version`）：同 major.minor（patch 任意）或 minor 恰好 +1 才允许；降级或跨超过一个 minor 不兼容时不改成员 spec、不删 Pod、不扩容/不加 learner，报条件 `UpgradeBlocked=True`（reason `VersionIncompatible`，message 写明成员与两个版本）与 Warning 事件，`Ready` 保持诚实；兼容时 `UpgradeBlocked=False`（reason `VersionsCompatible`）。
+_Avoid_: auto-upgrade, forced roll
 
 **Client CA Secret**:
 命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。

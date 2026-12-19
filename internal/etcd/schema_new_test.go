@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -166,6 +168,67 @@ func TestEtcdMemberStatusKeepsPhaseAndRecreateCount(t *testing.T) {
 	stored.Status.Phase = "Sideways"
 	if err := c.Status().Update(ctx, stored); !slices.Contains(invalidFields(t, err), "status.phase") {
 		t.Errorf("an unknown phase should be refused, got %v", err)
+	}
+}
+
+// The status of an EtcdCluster carries where clients reach it; the spec of an
+// EtcdCluster carries the desired Pod template and the spec of an EtcdMember
+// the template the member hands to its Pod.
+func TestClusterTemplateAndEndpoints(t *testing.T) {
+	c := newClient(t, nil)
+	ctx := context.Background()
+	namespace := newNamespace(t, c)
+	template := &corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: "east"}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{
+			Name: "etcd", Image: "registry.k8s.io/etcd:3.7.0", Args: []string{"--name", "$(POD_NAME)"},
+		}}},
+	}
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
+		Spec: etcdv1alpha1.EtcdClusterSpec{Version: "3.7.0",
+			Storage: etcdv1alpha1.EtcdClusterStorage{Size: resource.MustParse("1Gi")}, PodTemplate: template},
+	}
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatalf("creating an EtcdCluster: %v", err)
+	}
+	cluster.Status.Endpoint = "https://east-client." + namespace + ".svc:2379"
+	cluster.Status.Endpoints = []string{
+		"https://east-0.east-peers." + namespace + ".svc:2379",
+		"https://east-1.east-peers." + namespace + ".svc:2379",
+	}
+	if err := c.Status().Update(ctx, cluster); err != nil {
+		t.Fatalf("setting the status: %v", err)
+	}
+	stored := &etcdv1alpha1.EtcdCluster{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), stored); err != nil {
+		t.Fatalf("reading the EtcdCluster back: %v", err)
+	}
+	if stored.Status.Endpoint != cluster.Status.Endpoint {
+		t.Errorf("endpoint should survive as written, got %q", stored.Status.Endpoint)
+	}
+	if diff := cmp.Diff(cluster.Status.Endpoints, stored.Status.Endpoints); diff != "" {
+		t.Errorf("endpoints should survive as written, diff (-want +got):\n%s", diff)
+	}
+	if !apiequality.Semantic.DeepEqual(template, stored.Spec.PodTemplate) {
+		t.Errorf("the Pod template in the spec of the cluster should survive as written, diff (-want +got):\n%s",
+			cmp.Diff(template, stored.Spec.PodTemplate))
+	}
+
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{Cluster: "east", PodTemplate: template},
+	}
+	if err := c.Create(ctx, member); err != nil {
+		t.Fatalf("creating an EtcdMember: %v", err)
+	}
+	storedMember := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), storedMember); err != nil {
+		t.Fatalf("reading the EtcdMember back: %v", err)
+	}
+	if !apiequality.Semantic.DeepEqual(template, storedMember.Spec.PodTemplate) {
+		t.Errorf("the Pod template in the spec of the member should survive as written, diff (-want +got):\n%s",
+			cmp.Diff(template, storedMember.Spec.PodTemplate))
 	}
 }
 

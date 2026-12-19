@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"fmt"
+	"slices"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -25,7 +26,6 @@ func Image(version string) string { return EtcdImageRepository + ":" + version }
 const (
 	peerServiceSuffix   = "-peers"
 	clientServiceSuffix = "-client"
-	podTemplateSuffix   = "-pod-template"
 	trustedCASuffix     = etcdv1alpha1.EtcdTrustedCAConfigMapSuffix
 	bootstrapSuffix     = "-ca-bootstrap"
 	caSuffix            = "-ca"
@@ -63,9 +63,6 @@ func peerServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
 func clientServiceName(cluster *etcdv1alpha1.EtcdCluster) string {
 	return cluster.Name + clientServiceSuffix
 }
-func podTemplateName(cluster *etcdv1alpha1.EtcdCluster) string {
-	return cluster.Name + podTemplateSuffix
-}
 func trustedCAName(cluster *etcdv1alpha1.EtcdCluster) string {
 	return cluster.Name + trustedCASuffix
 }
@@ -86,9 +83,21 @@ func ClientURL(cluster *etcdv1alpha1.EtcdCluster, member string) string {
 	return fmt.Sprintf("https://%s.%s:%d", member, peerDomain(cluster), clientPort)
 }
 
-// Endpoints returns where clients reach the etcd cluster: the client Service.
-func Endpoints(cluster *etcdv1alpha1.EtcdCluster) string {
+// ClientServiceURL returns where clients reach the etcd cluster by one name:
+// the headless client Service, which resolves to every member that answers.
+func ClientServiceURL(cluster *etcdv1alpha1.EtcdCluster) string {
 	return fmt.Sprintf("https://%s.%s.svc:%d", clientServiceName(cluster), cluster.Namespace, clientPort)
+}
+
+// EndpointURLs returns where clients reach each of the members named, sorted
+// by member name.
+func EndpointURLs(cluster *etcdv1alpha1.EtcdCluster, members []string) []string {
+	names := slices.Sorted(slices.Values(members))
+	urls := make([]string, 0, len(names))
+	for _, name := range names {
+		urls = append(urls, ClientURL(cluster, name))
+	}
+	return urls
 }
 
 // objectMeta returns the metadata of an object the EtcdCluster owns inside

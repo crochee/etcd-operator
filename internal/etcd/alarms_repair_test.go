@@ -8,6 +8,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -105,6 +106,10 @@ func TestCorruptAlarmReplacesMemberAndDisarms(t *testing.T) {
 	if newID == oldID {
 		t.Errorf("the corrupt member should be replaced with a new ID, old %d", oldID)
 	}
+	wantEndpoints := []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-1"), ClientURL(cluster, "east-2")}
+	if !slices.Equal(cluster.Status.Endpoints, wantEndpoints) {
+		t.Errorf("the status should carry the client URL of every member, want %v, got %v", wantEndpoints, cluster.Status.Endpoints)
+	}
 	if h.callCount("Disarm") == 0 {
 		t.Error("the CORRUPT alarm should be disarmed")
 	}
@@ -147,6 +152,11 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 		pod := h.pod(memberByName(t, h.members(cluster), "east-2"))
 		if pod == nil {
 			t.Fatalf("attempt %d: the Pod should be recreated", attempt)
+		}
+		recreated := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+		if !apiequality.Semantic.DeepEqual(PodTemplate(cluster), recreated.Spec.PodTemplate) {
+			t.Errorf("attempt %d: the member should hand its recreated Pod the template the cluster renders, got %+v",
+				attempt, recreated.Spec.PodTemplate)
 		}
 		pod.Status.Phase = corev1.PodRunning
 		if err := h.client.Status().Update(context.Background(), pod); err != nil {

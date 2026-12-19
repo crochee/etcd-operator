@@ -106,14 +106,21 @@ func (h *harness) reconcile(cluster *etcdv1alpha1.EtcdCluster) ctrl.Result {
 	return result
 }
 
+// members lists the EtcdMembers of the cluster the way the reconciler does:
+// the ones the operator created for it and the ones a user created by hand,
+// which name the cluster in spec.cluster or carry its label.
 func (h *harness) members(cluster *etcdv1alpha1.EtcdCluster) []etcdv1alpha1.EtcdMember {
 	h.t.Helper()
 	var list etcdv1alpha1.EtcdMemberList
-	if err := h.client.List(context.Background(), &list, client.InNamespace(cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+	if err := h.client.List(context.Background(), &list, client.InNamespace(cluster.Namespace)); err != nil {
 		h.t.Fatalf("listing the EtcdMembers: %v", err)
 	}
-	items := list.Items
+	items := make([]etcdv1alpha1.EtcdMember, 0, len(list.Items))
+	for _, member := range list.Items {
+		if member.Spec.Cluster == cluster.Name || member.Labels[etcdv1alpha1.EtcdClusterLabel] == cluster.Name {
+			items = append(items, member)
+		}
+	}
 	slices.SortFunc(items, func(a, b etcdv1alpha1.EtcdMember) int { return strings.Compare(a.Name, b.Name) })
 	return items
 }
@@ -305,6 +312,36 @@ func (h *harness) settle(cluster *etcdv1alpha1.EtcdCluster) (*etcdv1alpha1.EtcdC
 		}
 	}
 	h.t.Fatalf("EtcdCluster %s never became Ready with %d members; status %+v", cluster.Name, cluster.Spec.Replicas, cluster.Status)
+	return nil, nil
+}
+
+// settleMembers drives the reconciler and the kubelet/etcd stand-in until the
+// cluster has want members, every one of them a Ready voter, and returns it:
+// a cluster with a member a user created by hand has more members than
+// spec.replicas asks for.
+func (h *harness) settleMembers(cluster *etcdv1alpha1.EtcdCluster, want int) (*etcdv1alpha1.EtcdCluster, []etcdv1alpha1.EtcdMember) {
+	h.t.Helper()
+	for range 300 {
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		h.etcdTurn(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		members := h.members(cluster)
+		if len(members) != want || len(cluster.Status.Members) != want {
+			continue
+		}
+		all := true
+		for _, member := range cluster.Status.Members {
+			if member.State != etcdv1alpha1.EtcdMemberVoter || !member.Ready {
+				all = false
+			}
+		}
+		condition := meta.FindStatusCondition(cluster.Status.Conditions, etcdv1alpha1.ConditionReady)
+		if all && condition != nil && condition.Status == metav1.ConditionTrue {
+			return cluster, members
+		}
+	}
+	h.t.Fatalf("EtcdCluster %s never became Ready with %d members; status %+v", cluster.Name, want, cluster.Status)
 	return nil, nil
 }
 

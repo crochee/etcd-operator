@@ -8,13 +8,23 @@ etcd clusters that behave the way etcd's protocol requires:
 - **`EtcdCluster`** (`api/v1alpha1`): a cluster of `spec.replicas` (odd, 1–7)
   members: image version, storage size (immutable), resources, CA (self-signed
   or a cert-manager Issuer), `paused`, and an optional S3 snapshot for
-  bootstrap restore. The operator creates one **`EtcdMember`** per ordinal,
-  named `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same
-  name) and PVC (`<member>-data`) are owned by the `EtcdMember`.
+  bootstrap restore. `spec.podTemplate` is the desired Pod template the
+  operator renders from the rest of the spec and keeps current; it is a
+  controller-owned field, not a user input. The operator creates one
+  **`EtcdMember`** per ordinal, named `<cluster>-<ordinal>`, owned by the
+  cluster; each member's Pod (same name) and PVC (`<member>-data`) are owned
+  by the `EtcdMember`.
 - **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
   `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
-  `peerURL` and conditions. A deleted member is removed from etcd by its
-  finalizer, then replaced at the same ordinal with a new identity.
+  `peerURL` and conditions, and, in `spec.podTemplate`, the current template
+  of its Pod (what the member distributes to its Pod). The operator creates
+  `EtcdMember`s and is their only writer: users do not edit them. A user may
+  create an `EtcdMember` by hand (no controller ownerRef to the cluster) to
+  join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
+  rolled to the cluster's), is not counted against `spec.replicas` and is
+  never removed to scale down (see ADR 0006). A deleted member is removed
+  from etcd by its finalizer, then replaced at the same ordinal with a new
+  identity.
 Consumers are not a CRD of this module: a specialist etcd operator serves
 Kubernetes apiservers, services with the etcd client SDK and anything else.
 The operator enables authentication with the passwordless `root` and
@@ -46,11 +56,18 @@ operator with `--etcd-operator=external`.
 
 ## Architecture & Data Flow
 
-1. A pass over an `EtcdCluster` reads the object and its `EtcdMember`s. If
-   the cluster is not paused and not being deleted, it prepares the PKI and
-   objects (cert-manager Issuers/Certificates, Services, Pod template
-   ConfigMap, trust bundle ConfigMap, labelled client CAs, PDB) and then runs
-   the live refresh against etcd with the admin certificate and trust bundle.
+1. A pass over an `EtcdCluster` reads the object and its `EtcdMember`s and
+   renders the Pod template every member is started from from the spec,
+   paused or not: when it differs from `cluster.spec.podTemplate`, that
+   controller-owned field is patched to it (a JSON patch replaces the whole
+   field). If the cluster is not paused and not being deleted, the pass
+   prepares the PKI and objects (cert-manager Issuers/Certificates, the
+   headless peer and client Services, the trust bundle ConfigMap, labelled
+   client CAs, PDB) and then runs the live refresh against etcd with the
+   admin certificate and trust bundle. The template reaches a Pod through its
+   member: `EtcdMember.spec.podTemplate` is the current template of the
+   member's Pod, and `MemberPod` builds the Pod from it and from no other
+   template (see `docs/adr/0005-pod-template-in-the-cr-and-headless-client-service.md`).
 2. Priority of actions, first match wins: `Paused` (status only) → cluster
    deletion (while another finalizer holds the cluster it keeps serving;
    once the operator's finalizer is the only one, clear member finalizers,
@@ -64,26 +81,40 @@ operator with `--etcd-operator=external`.
    `MemberAddAsLearner`, Pod after it is listed; seed bootstrap uses
    `--initial-cluster-state=new`) → scale down (highest ordinal that keeps
    quorum, leader moved first, `MemberRemove`, delete `EtcdMember`
-   foreground) → roll (stale Pod template hash, followers first, leader
-   last) → PDB/Pod role labels → auth (root and `etcd-admin`) → CA rotation →
-   one status write per object when it differs.
+   foreground) → roll (a member whose spec template differs from the
+   cluster's desired one or whose Pod hash is stale: the member's spec takes
+   the desired template first, then its Pod restarts, followers first,
+   leader last; a member with an empty template is backfilled without a
+   restart when its Pod hash is already current) → PDB/Pod role labels →
+   auth (root and `etcd-admin`) → CA rotation → one status write per object
+   when it differs. Rolling to a desired template is version-gated: when the etcd
+   version of the template is a downgrade of the member's or more than one
+   minor above it, the member's spec and Pod stay as they are and the
+   cluster reports `UpgradeBlocked` (scale-up waits too); a manual member is
+   never rolled to the cluster's template. See
+   `docs/adr/0006-manual-members-and-version-gated-rollout.md`.
 3. Member Pods run `registry.k8s.io/etcd:<spec.version>` on TLS only:
    peer and client certificates from `<cluster>-peer` and `<cluster>-server`
    Secrets, the admin certificate in `<cluster>-admin`, the trust bundle in
    `<cluster>-trusted-ca`. Authentication is enabled on the first member that
    answers, after the `root` and `etcd-admin` users exist. The admin
    certificate is the cluster credential: `status.adminSecret` names it and
-   `status.endpoints` is the client Service. Consumers create their own users
-   and roles with it; CAs of other client certificates are trusted through
-   Secrets labelled `etcd.crochee.io/client-ca`.
+   `status.endpoint` is the headless client Service (`https://<cluster>-client.<ns>.svc:2379`),
+   which resolves to every member that is Ready; `status.endpoints` lists the
+   client URL of each member, sorted by member name. Consumers create their
+   own users and roles with it; CAs of other client certificates are trusted
+   through Secrets labelled `etcd.crochee.io/client-ca`.
 4. A `Member` becomes `Ready` as an `EtcdMember` condition only when it
    answers the etcd protocol **and** is a voter; a learner is never Ready.
-   `EtcdCluster` reports `Ready`, `QuorumAtRisk` and `CARotated`, and its
-   printer columns show the user-facing facts: Ready, Phase, Version,
-   Endpoint, Admin Secret and Age. `kubectl get etcdmembers` is for
-   technicians: Cluster, Phase, State, Ready, Leader, Member ID, Age.
-   Alarms are remediated with progress persisted in `status.maintenance`
-   (`alarm`, `compactedRevision`, `defragmented`).
+   `EtcdCluster` reports `Ready`, `QuorumAtRisk`, `CARotated` and
+   `UpgradeBlocked` (the etcd version of the desired template cannot be
+   rolled out to the members), and its printer columns show the user-facing
+   facts: Ready, Phase, Version, Endpoint (`.status.endpoint`), Admin Secret
+   and Age.
+   `kubectl get etcdmembers` is for technicians: Cluster, Phase, State,
+   Ready, Leader, Member ID, Age. Alarms are remediated with progress
+   persisted in `status.maintenance` (`alarm`, `compactedRevision`,
+   `defragmented`).
 5. Snapshot bootstrap: if `spec.snapshot.s3` is set and `status.clusterID` is
    still empty, the seed Pod (ordinal 0) gets two init containers:
    `install-tools` copies the operator binary (`copy-self`) into a shared

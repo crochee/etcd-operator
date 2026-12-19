@@ -16,9 +16,11 @@ library (`api/v1alpha1` + `controller`) in the same process.
   `memberID`, `state`, `ready`, `leader`, conditions); named
   `<cluster>-<ordinal>`; owns its Pod and PVC.
 Consumers are not a CRD here. The operator publishes `<cluster>-admin` (the
-`etcd-admin` client certificate, root role) and `status.endpoints`; clients
-create their own users and roles with that credential, and declare extra
-client CAs with a Secret labelled `etcd.crochee.io/client-ca=true`. A
+`etcd-admin` client certificate, root role), `status.endpoint` (the headless
+client Service, one name that resolves to every answering member) and
+`status.endpoints` (the client URL of each member); clients create their own
+users and roles with that credential, and declare extra client CAs with a
+Secret labelled `etcd.crochee.io/client-ca=true`. A
 consumer that needs a cluster kept alive holds a finalizer on the
 `EtcdCluster`; the operator keeps serving while another finalizer is present.
 `kubectl get etcdclusters` shows Ready, Phase, Version, Endpoint, Admin Secret
@@ -44,11 +46,26 @@ and Age; `kubectl get etcdmembers` is the technician view.
   and roll without interruption: followers first, best-effort leader move,
   quorum precheck before every restart or removal, one change per pass per
   cluster. Clusters reconcile in parallel (`--max-concurrent-reconciles`).
-- Access: `status.endpoints` is the client Service, `status.adminSecret` is the
-  Secret carrying the `etcd-admin` client certificate and CA bundle; extra
-  client CAs are trusted via Secrets labelled `etcd.crochee.io/client-ca=true`.
-  Consumers hold a finalizer on an `EtcdCluster` to keep it serving while a
-  consumer still uses it.
+- Access: `status.endpoint` is the headless client Service
+  (`https://<cluster>-client.<ns>.svc:2379`, Ready members only),
+  `status.endpoints` lists the client URL of every member, `status.adminSecret`
+  is the Secret carrying the `etcd-admin` client certificate and CA bundle;
+  extra client CAs are trusted via Secrets labelled
+  `etcd.crochee.io/client-ca=true`. Consumers hold a finalizer on an
+  `EtcdCluster` to keep it serving while a consumer still uses it.
+- Pod template: `EtcdCluster.spec.podTemplate` is the rendered desired template
+  (controller-owned, not a user input); each `EtcdMember` carries the current
+  template of its Pod in `spec.podTemplate` and starts its Pod from that
+  template and no other (see
+  `docs/adr/0005-pod-template-in-the-cr-and-headless-client-service.md`).
+- Version gate: rolling to the desired template is refused (no member spec or
+  Pod changes, scale-up waits) when its etcd version is a downgrade or more
+  than one minor above a member's; the cluster reports `UpgradeBlocked=True` and
+  stays Ready serving the old members (see
+  `docs/adr/0006-manual-members-and-version-gated-rollout.md`).
+- Manual member: a user-created `EtcdMember` (no controller ownerRef to the
+  cluster) joins like any member, keeps the `spec.podTemplate` its user gave it,
+  is not counted against `spec.replicas`, and is never removed to scale down.
 
 ## Build and test
 

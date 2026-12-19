@@ -48,7 +48,7 @@ func (p *pass) createMember(ctx context.Context, ordinal int) (*etcdv1alpha1.Etc
 			Labels:     map[string]string{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name},
 			Finalizers: []string{etcdv1alpha1.EtcdMemberFinalizer},
 		},
-		Spec: etcdv1alpha1.EtcdMemberSpec{Cluster: p.cluster.Name},
+		Spec: etcdv1alpha1.EtcdMemberSpec{Cluster: p.cluster.Name, PodTemplate: p.template.DeepCopy()},
 	}
 	if err := own(p.cluster, member, p.r.Scheme); err != nil {
 		return nil, &permanentError{err: err}
@@ -77,6 +77,16 @@ func (p *pass) isSeedBootstrap(member *etcdv1alpha1.EtcdMember) bool {
 	}
 	ordinal, ok := ordinalOf(member.Name)
 	return ok && ordinal == 0
+}
+
+// isManualMember reports whether a user wrote the member by hand: it has no
+// controller owner, so no EtcdCluster owns it. The operator adopts a manual
+// member into the cluster its spec.cluster names — it starts its Pod from
+// the template its spec carries, adds it as a learner and promotes it, and
+// repairs it — but never rewrites its template and never removes it to scale
+// down.
+func isManualMember(member *etcdv1alpha1.EtcdMember) bool {
+	return metav1.GetControllerOf(member) == nil
 }
 
 // foreignOwner returns the controller owner reference of the member when it
@@ -293,9 +303,6 @@ func (p *pass) ensureClaims(ctx context.Context) (bool, stage, error) {
 // role label is brought to what etcd says, and a Pod that is not the
 // member's is refused.
 func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
-	if p.template == nil {
-		return false, stage{}, nil
-	}
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil ||
 			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
@@ -352,6 +359,13 @@ func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
 		case !apierrors.IsNotFound(err):
 			return true, stage{}, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, err)
 		}
+		// A member starts its Pod from the template its own spec carries, and
+		// from no other: a member without one gets it from the template step
+		// or the roll before its Pod is made.
+		template := member.Spec.PodTemplate
+		if template == nil {
+			continue
+		}
 		// The claim must be there before the Pod is: it is created in an
 		// earlier pass, so a missing claim here is waited out.
 		claim := &corev1.PersistentVolumeClaim{}
@@ -368,12 +382,10 @@ func (p *pass) ensurePods(ctx context.Context) (bool, stage, error) {
 		if len(membersForPod) == 0 {
 			membersForPod = membersFromStatus(p.cluster, p.status.Members)
 		}
-		hash := TemplateHash(p.templateData, p.secrets, p.trustBundle)
 		podSpec := PodSpec{
-			Template:  p.template,
 			Bootstrap: bootstrap,
 			Members:   membersForPod,
-			Hash:      hash,
+			Hash:      TemplateHash(template, p.secrets, p.trustBundle),
 			Role:      role,
 		}
 		if bootstrap && p.cluster.Spec.Snapshot != nil && p.status.ClusterID == "" {
@@ -549,6 +561,10 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 	}
 	if candidate == nil {
 		return false, stage{}, nil
+	}
+	if p.block != nil {
+		return true, progressing(etcdv1alpha1.ReasonVersionIncompatible,
+			"not adding %s as a learner: %s", candidate.Name, p.block.message()), nil
 	}
 	if p.isSeedBootstrap(candidate) {
 		return true, p.formingStage(), nil
@@ -761,14 +777,15 @@ func (p *pass) readinessGate() (bool, stage) {
 	return false, stage{}
 }
 
-// scaleDown removes one member per pass when more members exist than
-// spec.replicas asks for: the highest ordinal whose removal keeps quorum,
-// after a best-effort leader move.
+// scaleDown removes one member per pass when more members the operator
+// manages exist than spec.replicas asks for: the highest ordinal whose
+// removal keeps quorum, after a best-effort leader move. A member a user
+// created by hand is not counted and never removed.
 func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 	active := 0
 	candidates := make([]Member, 0, len(p.listed))
 	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
+		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
 			continue
 		}
 		active++
@@ -807,7 +824,11 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 }
 
 // scaleUp creates the EtcdMember of the lowest ordinal that is missing, once
-// every existing member is a Ready voter.
+// every existing member is a Ready voter. Only the members the operator
+// creates count against spec.replicas; a member a user created by hand holds
+// its ordinal, so the new one takes the lowest ordinal nobody holds. A scale
+// up under an etcd version the members cannot be rolled to waits: a new
+// member joining an incompatible cluster catches up as a stuck learner.
 func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 	active := 0
 	taken := map[int]string{}
@@ -816,7 +837,7 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 		if ok {
 			taken[ordinal] = member.Name
 		}
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
+		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
 			continue
 		}
 		active++
@@ -824,20 +845,15 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 	if active >= int(p.cluster.Spec.Replicas) {
 		return false, stage{}, nil
 	}
-	next := -1
-	for ordinal := range int(p.cluster.Spec.Replicas) {
-		if _, exists := taken[ordinal]; !exists {
-			next = ordinal
+	if p.block != nil {
+		return true, progressing(etcdv1alpha1.ReasonVersionIncompatible,
+			"not scaling to %d members: %s", p.cluster.Spec.Replicas, p.block.message()), nil
+	}
+	next := 0
+	for ; ; next++ {
+		if _, exists := taken[next]; !exists {
 			break
 		}
-	}
-	if next < 0 {
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
-			"waiting for the old member of every ordinal to be removed before scaling to %d members", p.cluster.Spec.Replicas), nil
-	}
-	if occupied, exists := taken[next]; exists {
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
-			"waiting for the old member %s to be removed before creating %s", occupied, MemberName(p.cluster, next)), nil
 	}
 	member, err := p.createMember(ctx, next)
 	if err != nil {
@@ -850,9 +866,17 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 
 // roll restarts members whose Pod is out of date, followers first and the
 // leader last, one per pass, with a best-effort leader move and a quorum
-// precheck before the restart.
+// precheck before the restart. A member the operator manages is out of date
+// when its spec does not carry the template the cluster renders now, or when
+// its Pod was made from anything else than what its template, the Secrets
+// and the trust bundle hash to; the member's spec takes the desired template
+// first and its Pod is restarted from it, unless the desired etcd version is
+// one the member cannot be rolled to (a downgrade or a jump of more than one
+// minor, reported as UpgradeBlocked). A member a user created by hand keeps
+// the template its user gave it and is restarted only when its own template,
+// the Secrets and the trust bundle no longer hash to what its Pod carries.
 func (p *pass) roll(ctx context.Context) (bool, stage, error) {
-	hash := TemplateHash(p.templateData, p.secrets, p.trustBundle)
+	desired := templateVersion(p.template, p.cluster.Spec.Version)
 	stale := map[uint64]bool{}
 	inFlight := ""
 	for _, entry := range p.listed {
@@ -870,8 +894,24 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != member.UID {
 			continue
 		}
-		if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
-			stale[entry.ID] = true
+		if isManualMember(member) {
+			// A manual member keeps the template its user gave it: its Pod is
+			// restarted when that template, the Secrets and the trust bundle no
+			// longer hash to what the Pod carries.
+			if member.Spec.PodTemplate == nil ||
+				pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != TemplateHash(member.Spec.PodTemplate, p.secrets, p.trustBundle) {
+				stale[entry.ID] = true
+			}
+			continue
+		}
+		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
+			pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != p.podHash() {
+			// The desired etcd version may be one this member cannot be rolled
+			// to; the UpgradeBlocked condition says so and the member stays as
+			// it is, Pod included.
+			if upgradeCompatible(desired, templateVersion(member.Spec.PodTemplate, p.cluster.Spec.Version)) {
+				stale[entry.ID] = true
+			}
 		}
 	}
 	if len(stale) == 0 {
@@ -894,6 +934,11 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		voters, answering := afterRestart(p.listed, victim)
 		return true, refused("restarting %s would leave %d of %d voters answering: fewer than a majority",
 			member.Name, answering, voters), nil
+	}
+	if !isManualMember(member) {
+		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
+			return true, stage{}, err
+		}
 	}
 	if err := p.r.Client.Delete(ctx, p.pods[member.Name]); err != nil && !apierrors.IsNotFound(err) {
 		return true, stage{}, fmt.Errorf("deleting the Pod of EtcdMember %s to restart it: %w", member.Name, err)
@@ -1160,6 +1205,51 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// ensureMemberTemplates hands an EtcdMember with no template in its spec the
+// Pod template the cluster needs: one created before the template lived in
+// the spec, or one a user created by hand without a template. A member the
+// operator manages keeps its Pod when that Pod is the one the template
+// hashes to; one that is not is left to the roll, which sets the template
+// and restarts the Pod. The template of a manual member is its user's from
+// this initialisation on.
+func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
+	for _, member := range p.members {
+		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || member.Spec.PodTemplate != nil {
+			continue
+		}
+		if !isManualMember(member) {
+			pod := &corev1.Pod{}
+			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
+			case err == nil:
+				if !pod.DeletionTimestamp.IsZero() || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != p.podHash() {
+					continue
+				}
+			case !apierrors.IsNotFound(err):
+				return true, stage{}, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, err)
+			}
+		}
+		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
+			return true, stage{}, err
+		}
+		return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
+			"%s takes the Pod template the operator renders now", member.Name), nil
+	}
+	return false, stage{}, nil
+}
+
+// patchMemberTemplate writes template into the spec of the member under the
+// resourceVersion it was read at: a member that changed in between fails the
+// patch rather than being overwritten.
+func (p *pass) patchMemberTemplate(ctx context.Context, member *etcdv1alpha1.EtcdMember, template *corev1.PodTemplateSpec) error {
+	base := member.DeepCopy()
+	member.Spec.PodTemplate = template.DeepCopy()
+	if err := p.r.Client.Patch(ctx, member,
+		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return fmt.Errorf("setting the Pod template of EtcdMember %s: %w", member.Name, err)
 	}
 	return nil
 }

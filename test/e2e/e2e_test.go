@@ -61,8 +61,27 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), stored); err != nil {
 		t.Fatalf("reading the EtcdCluster: %v", err)
 	}
-	if stored.Status.AdminSecret != "e2e-admin" || stored.Status.Endpoints == "" || stored.Status.ClusterID == "" {
+	wantEndpoints := []string{
+		"https://e2e-0.e2e-peers." + namespace + ".svc:2379",
+		"https://e2e-1.e2e-peers." + namespace + ".svc:2379",
+		"https://e2e-2.e2e-peers." + namespace + ".svc:2379",
+	}
+	if stored.Status.AdminSecret != "e2e-admin" || stored.Status.Endpoint != "https://e2e-client."+namespace+".svc:2379" ||
+		!slices.Equal(stored.Status.Endpoints, wantEndpoints) || stored.Status.ClusterID == "" {
 		t.Errorf("status should carry admin secret, endpoints and cluster ID, got %+v", stored.Status)
+	}
+	// The client Service is headless: its name resolves to every member that
+	// answers.
+	clientService := &corev1.Service{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: "e2e-client"}, clientService); err != nil {
+		t.Fatalf("reading the client Service: %v", err)
+	}
+	if clientService.Spec.ClusterIP != corev1.ClusterIPNone || clientService.Spec.PublishNotReadyAddresses {
+		t.Errorf("the client Service should be headless and resolve to Ready members only, got %+v", clientService.Spec)
+	}
+	if stored.Spec.PodTemplate == nil || len(stored.Spec.PodTemplate.Spec.Containers) != 1 ||
+		stored.Spec.PodTemplate.Spec.Containers[0].Image != "registry.k8s.io/etcd:3.7.0-0" {
+		t.Errorf("the spec should carry the Pod template the cluster renders, got %+v", stored.Spec.PodTemplate)
 	}
 	pdb := &policyv1.PodDisruptionBudget{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), pdb); err != nil {
@@ -84,6 +103,22 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	// A version change rolls the members one at a time.
 	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) { ec.Spec.Version = "3.7.1-0" })
 	waitReady(t, c, cluster, 3, "3.7.1-0", 10*time.Minute)
+
+	// Every member carries the template its Pod was started from in its spec.
+	var rolled etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &rolled, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the EtcdMembers: %v", err)
+	}
+	if len(rolled.Items) != 3 {
+		t.Fatalf("the cluster should have 3 members, got %d", len(rolled.Items))
+	}
+	for _, member := range rolled.Items {
+		if member.Spec.PodTemplate == nil || len(member.Spec.PodTemplate.Spec.Containers) != 1 ||
+			member.Spec.PodTemplate.Spec.Containers[0].Image != "registry.k8s.io/etcd:3.7.1-0" {
+			t.Errorf("member %s should carry the template its Pod was started from in its spec, got %+v", member.Name, member.Spec.PodTemplate)
+		}
+	}
 
 	// Paused suppresses changes.
 	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
