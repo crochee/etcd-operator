@@ -1,9 +1,11 @@
 # An EtcdCluster with every default: three members of etcd 3.7.0 from the
-# default registry, a 1Gi data claim each from the default StorageClass, a
-# Pod template the user owns, and a CA the operator builds. The operator
-# overlays what the etcd protocol requires: the image, the etcd command, the
-# certificate mounts and the data claim, and merges the etcd container's args
-# over its own flags (same-named user flags win).
+# default registry (spec.replicas accepts 0 or odd: 0, 1, 3, 5 or 7; 0 stops
+# the cluster and retains the last member's data claim), a 1Gi data claim
+# each from the default StorageClass, a Pod template the user owns, and a CA
+# the operator builds. The operator overlays what the etcd protocol requires:
+# the image, the etcd command, the certificate mounts and the data claim, and
+# merges the etcd container's args over its own flags (same-named user flags
+# win).
 apiVersion: etcd.crochee.io/v1alpha1
 kind: EtcdCluster
 metadata:

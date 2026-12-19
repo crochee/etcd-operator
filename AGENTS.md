@@ -5,11 +5,11 @@
 `etcd-operator` turns the `etcd.crochee.io/v1alpha1` custom resources into
 etcd clusters that behave the way etcd's protocol requires:
 
-- **`EtcdCluster`** (`api/v1alpha1`): a cluster of `spec.replicas` (odd, 1–7)
-  members: etcd image `repository` and `version` (the image is
-  `<repository>:<version>`), `volumeClaimTemplates` (immutable; one claim per
-  template per member, named `<template>-<member>`; the template named `data`
-  is mounted at the etcd data directory), `podTemplate` (the user's Pod
+- **`EtcdCluster`** (`api/v1alpha1`): a cluster of `spec.replicas` (0 or odd:
+  0, 1, 3, 5 or 7) members: etcd image `repository` and `version` (the image
+  is `<repository>:<version>`), `volumeClaimTemplates` (immutable; one claim
+  per template per member, named `<template>-<member>`; the template named
+  `data` is mounted at the etcd data directory), `podTemplate` (the user's Pod
   template; it must hold a container named `etcd`, and the operator overlays
   what the etcd protocol requires: image, the etcd command, certificate
   volumes and mounts, labels, no service account token; the `etcd` container's
@@ -31,7 +31,12 @@ etcd clusters that behave the way etcd's protocol requires:
   rolled to the cluster's), is not counted against `spec.replicas` and is
   never removed to scale down (see ADR 0006). A deleted member is removed
   from etcd by its finalizer, then replaced at the same ordinal with a new
-  identity.
+  identity. Scaling the last operator-managed member to zero is the one
+  exception: its `data` claim is re-parented to the `EtcdCluster` and marked
+  `etcd.crochee.io/retained-data=true`, the member is stopped without a
+  protocol `MemberRemove` (etcd refuses to remove its last voter), and the
+  member controller skips the retained claim when it cleans up; scaling back
+  up recreates the member under its original name on that claim (see ADR 0014).
 - **`EtcdSnapshot`** (`api/v1alpha1`): one runtime snapshot of one member of
   an `EtcdCluster` (`spec.cluster`, `spec.member`, immutable
   `spec.destination`: exactly one of `s3` or `pvc`). The operator runs one
@@ -69,8 +74,8 @@ Services, PDB, trust bundle, the desired member set (creating and deleting
 and the order of a roll. `EtcdMemberReconciler` (one key per member) owns the
 member's local objects: its peer and server Certificates and Secrets, its
 claims and its Pod from the template its spec carries, restarts and recreates,
-and the cleanup of a deleted member (Certificate, Secret, Pod, claims,
-finalizer). `EtcdSnapshotReconciler` (one key per snapshot) owns the
+and the cleanup of a deleted member (Certificate, Secret, Pod, claims except
+a retained data claim, finalizer). `EtcdSnapshotReconciler` (one key per snapshot) owns the
 snapshot's Job and claim: it checks the member is Ready and that no earlier
 snapshot of the same cluster is in flight (cluster-level serialization by
 creation time then name), creates the Job and PVC without waiting for the
@@ -94,9 +99,18 @@ refreshes live state from etcd first (`MemberList`, per-member `Status`,
 `AlarmList`, `AuthEnabled`, cluster ID); status observation fields are never
 decision inputs. Scaling adds one learner at a time and promotes it only when
 etcd's own `MemberPromote` accepts it; scale-down removes the highest ordinal
-whose removal keeps quorum, moving the leader first; rolling changes restart
-followers first and the leader last; CORRUPT and NOSPACE alarms are remediated
-ahead of everything else; `Paused` stops mutations but not observation.
+whose removal keeps quorum, moving the leader first; scaling to zero retains
+the last operator-managed member's `data` claim (owned by the `EtcdCluster`,
+named by `status.retainedDataClaim`, reason `ScaledToZero`), stops that
+member without `MemberRemove`, and scaling up from zero resumes the original
+member on its retained data (etcd restores from the WAL: same cluster ID,
+same data) before adding the other ordinals as learners; if the retained
+claim is gone or deleting, or the resumed cluster ID differs from the latched
+one, the cluster refuses with `RetainedDataUnavailable` until the user sets
+`etcd.crochee.io/accept-empty-cluster=true` (see ADR 0014); rolling changes
+restart followers first and the leader last; CORRUPT and NOSPACE alarms are
+remediated ahead of everything else; `Paused` stops mutations but not
+observation.
 
 The module is both a standalone operator (`cmd/etcd-operator`) and a library
 (`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
@@ -121,10 +135,15 @@ operator with `--etcd-operator=external`.
    labelled client CAs, PDB) and then runs the live refresh against etcd with the
    admin certificate and trust bundle (see
    `docs/adr/0008-user-pod-template-and-claim-templates.md`).
-2. Priority of actions, first match wins: `Paused` (status only) → cluster
+2. Priority of actions, first match wins: `Paused` (status only) → unusable
+   retained data refusal (with `replicas > 0` and a retained claim gone or
+   deleting, or a live cluster ID that differs from the latch: stop, report
+   `RetainedDataUnavailable` unless the accept-empty annotation discards the
+   data and clears the latch) → cluster
    deletion (while another finalizer holds the cluster it keeps serving;
    once the operator's finalizer is the only one, clear member finalizers,
-   release) → terminating members (best-effort `MoveLeader`, quorum precheck,
+   release; a retained data claim is owned by the cluster and goes with it) →
+   terminating members (best-effort `MoveLeader`, quorum precheck,
    `MemberRemove`, delete Pod and claim, release finalizer; skipped while
    the cluster is going) → CORRUPT alarm → NOSPACE alarm → promote a caught-up
    learner → add an unlisted member as a learner (all listed voters answering,
@@ -132,11 +151,15 @@ operator with `--etcd-operator=external`.
    `recreateCount`, replace on data loss or at 3; a member never Ready on its
    current template is neither recreated nor replaced and reports
    `MemberNeverReady`) → remove ghosts → readiness
-   gate → scale up (next missing ordinal: PVC before
+   gate → resume retained data (from zero: recreate the member named by
+   `status.retainedDataClaim`, start its Pod on the retained claim without
+   `MemberAddAsLearner`, then return the claim to the member once it is a
+   healthy voter) → scale up (next missing ordinal: PVC before
    `MemberAddAsLearner`, Pod after it is listed; seed bootstrap uses
    `--initial-cluster-state=new`) → scale down (highest ordinal that keeps
    quorum, leader moved first, `MemberRemove`, delete `EtcdMember`
-   foreground) → roll (a member whose spec template differs from the
+   foreground; scaling to zero retains the last member's `data` claim to the
+   cluster and stops it without `MemberRemove`) → roll (a member whose spec template differs from the
    cluster's desired one or whose Pod hash is stale: the member's spec takes
    the desired template first, then its Pod restarts, followers first,
    leader last; a member with an empty template is backfilled without a
@@ -294,10 +317,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 
 | Seam | What it proves | Command |
 |---|---|---|
-| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization, backup schedule and retention, zero-write settled pass | `make test` (or `make test-envtest`) |
+| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization, backup schedule and retention, zero-write settled pass | `make test` (or `make test-envtest`) |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS: status, cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state | `make test` |
-| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
+| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
 
 - `make test` runs `go test -race -shuffle=on ./...` with `KUBEBUILDER_ASSETS`
   set, so the suites must not depend on their order: every object is named
@@ -320,8 +343,16 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   considered, the consequences.
 - A member is removed from etcd before its Pod and PVC go; a new member of an
   ordinal is created only after the old `EtcdMember`, Pod and PVC are gone.
+  The exception is scaling the last operator-managed member to 0: its `data`
+  claim is re-parented to the `EtcdCluster` and marked retained before the
+  member is stopped without `MemberRemove` (etcd refuses to remove its last
+  voter), the member controller skips that claim, and scaling back up recreates
+  the original member name on it (see ADR 0014).
 - An empty data directory never starts with a member's old identity: data loss
-  means replace, never recreate in place.
+  means replace, never recreate in place. Resuming a retained data claim after
+  scaling to 0 is not an empty directory (etcd restores from the WAL); if the
+  claim is gone or the live cluster ID differs from the latch, the operator
+  refuses until the accept-empty annotation.
 - The snapshot restore path exists only at bootstrap (`status.clusterID`
   empty); a restored data dir has a new cluster ID and cannot join a live
   cluster. Runtime snapshots (`EtcdSnapshot`) never feed restore.

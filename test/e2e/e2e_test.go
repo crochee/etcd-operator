@@ -21,6 +21,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -280,6 +281,295 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	}
 }
 
+// Scaling a three-member cluster to zero keeps only the last member's data
+// claim: the members and Pods are gone, the claim still exists and is owned
+// by the EtcdCluster (marked retained-data), and status.retainedDataClaim
+// names it. Scaling back to one recreates the original member on that claim:
+// etcd restores from the WAL, the cluster ID is unchanged and a key written
+// before the stop is still readable.
+func TestScaleToZeroRetainsAndResumesDataOnKind(t *testing.T) {
+	if os.Getenv("E2E_SKIP") != "" {
+		t.Skip("E2E_SKIP is set")
+	}
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(etcdv1alpha1.AddToScheme(scheme))
+	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating the client: %v", err)
+	}
+	ctx := context.Background()
+	namespace := "etcd-e2e-zero"
+	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "zero", Namespace: namespace},
+		Spec:       e2eClusterSpec("3.7.0-0", 3),
+	}
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatalf("creating the EtcdCluster: %v", err)
+	}
+	waitReady(t, c, cluster, 3, "3.7.0-0", 8*time.Minute)
+
+	before := &etcdv1alpha1.EtcdCluster{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), before); err != nil {
+		t.Fatalf("reading the EtcdCluster: %v", err)
+	}
+	if before.Status.ClusterID == "" || len(before.Status.Endpoints) != 3 {
+		t.Fatalf("the cluster should carry its cluster ID and 3 endpoints, got %+v", before.Status)
+	}
+	clusterID := before.Status.ClusterID
+	const key = "scale-to-zero-key"
+	const value = "written-before-scaling-to-zero"
+	etcdctl(t, c, namespace, cluster.Name+"-admin", before.Status.Endpoints[0], "put", key, value)
+
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) { ec.Spec.Replicas = 0 })
+	zeroed := waitClusterReadyCondition(t, c, cluster, metav1.ConditionFalse,
+		etcdv1alpha1.ReasonEtcdScaledToZero, 8*time.Minute)
+	retainedName := zeroed.Status.RetainedDataClaim
+	if retainedName == "" {
+		t.Fatalf("status.retainedDataClaim should name the retained claim, got %q", retainedName)
+	}
+	retainedMember, ok := strings.CutPrefix(retainedName, "data-")
+	if !ok || retainedMember == "" {
+		t.Fatalf("status.retainedDataClaim should be data-<member>, got %q", retainedName)
+	}
+	if zeroed.Status.ClusterID != clusterID {
+		t.Errorf("scaling to zero should keep the latched cluster ID %q, got %q", clusterID, zeroed.Status.ClusterID)
+	}
+	if len(zeroed.Status.Members) != 0 || len(zeroed.Status.Endpoints) != 0 {
+		t.Errorf("the scaled-to-zero cluster should report no members and no endpoints, got %+v", zeroed.Status)
+	}
+	var remaining etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &remaining, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the EtcdMembers: %v", err)
+	}
+	if len(remaining.Items) != 0 {
+		t.Errorf("every EtcdMember should be gone when scaled to zero, got %d", len(remaining.Items))
+	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the member Pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Errorf("every member Pod should be gone when scaled to zero, got %d", len(pods.Items))
+	}
+	var claims corev1.PersistentVolumeClaimList
+	if err := c.List(ctx, &claims, client.InNamespace(namespace)); err != nil {
+		t.Fatalf("listing the claims: %v", err)
+	}
+	if len(claims.Items) != 1 || claims.Items[0].Name != retainedName {
+		names := make([]string, 0, len(claims.Items))
+		for _, claim := range claims.Items {
+			names = append(names, claim.Name)
+		}
+		t.Fatalf("only the retained data claim %s should be left, got %v", retainedName, names)
+	}
+	claim := &claims.Items[0]
+	if !metav1.IsControlledBy(claim, zeroed) {
+		t.Errorf("the retained claim should be owned by the EtcdCluster, got %+v", metav1.GetControllerOf(claim))
+	}
+	if owner := metav1.GetControllerOf(claim); owner == nil || owner.Kind != "EtcdCluster" || owner.Name != cluster.Name {
+		t.Errorf("the retained claim's controller should be the EtcdCluster %s, got %+v", cluster.Name, owner)
+	}
+	if claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel] != "true" {
+		t.Errorf("the retained claim should carry %s=true, got labels %v",
+			etcdv1alpha1.EtcdRetainedDataLabel, claim.Labels)
+	}
+	retainedUID := claim.UID
+
+	// Scaling back to one resumes the original member on the retained claim:
+	// the cluster ID is unchanged and the key written before the stop is
+	// still readable.
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) { ec.Spec.Replicas = 1 })
+	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
+	resumed := &etcdv1alpha1.EtcdCluster{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), resumed); err != nil {
+		t.Fatalf("reading the resumed EtcdCluster: %v", err)
+	}
+	if resumed.Status.ClusterID != clusterID {
+		t.Errorf("the resumed cluster should keep its cluster ID %q, got %q", clusterID, resumed.Status.ClusterID)
+	}
+	var members etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &members, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the resumed EtcdMembers: %v", err)
+	}
+	if len(members.Items) != 1 || members.Items[0].Name != retainedMember {
+		names := make([]string, 0, len(members.Items))
+		for _, member := range members.Items {
+			names = append(names, member.Name)
+		}
+		t.Fatalf("the resumed member should be %s, got %v", retainedMember, names)
+	}
+	resumedMember := &members.Items[0]
+	returnedClaim := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: retainedName}, returnedClaim); err != nil {
+		t.Fatalf("the retained claim should still be the same claim after the resume: %v", err)
+	}
+	if returnedClaim.UID != retainedUID {
+		t.Errorf("the resumed member should reuse the retained claim, UID changed from %s to %s",
+			retainedUID, returnedClaim.UID)
+	}
+	waitRetainedClaimReturned(t, c, cluster, retainedName, resumedMember.Name, 2*time.Minute)
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), resumed); err != nil {
+		t.Fatalf("reading the EtcdCluster: %v", err)
+	}
+	if resumed.Status.RetainedDataClaim != "" {
+		t.Errorf("status.retainedDataClaim should clear after the resume, got %q", resumed.Status.RetainedDataClaim)
+	}
+	if len(resumed.Status.Endpoints) != 1 {
+		t.Fatalf("the resumed cluster should have one endpoint, got %v", resumed.Status.Endpoints)
+	}
+	got := etcdctl(t, c, namespace, cluster.Name+"-admin", resumed.Status.Endpoints[0], "get", key, "--print-value-only")
+	if got != value {
+		t.Errorf("the key %s written before scaling to zero should read back %q, got %q", key, value, got)
+	}
+}
+
+// When the retained data claim is deleted before scaling back up, the
+// operator refuses to resume the cluster: it reports Ready=False with
+// RetainedDataUnavailable, creates no member or Pod, and keeps the latched
+// cluster ID. Setting the accept-empty annotation discards the retained
+// record and lets a new empty cluster form with a new cluster ID.
+func TestScaleToZeroRefusesMissingRetainedDataUntilAcceptedOnKind(t *testing.T) {
+	if os.Getenv("E2E_SKIP") != "" {
+		t.Skip("E2E_SKIP is set")
+	}
+	scheme := runtime.NewScheme()
+	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
+	utilruntime.Must(etcdv1alpha1.AddToScheme(scheme))
+	c, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("creating the client: %v", err)
+	}
+	ctx := context.Background()
+	namespace := "etcd-e2e-zero-refuse"
+	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	cluster := &etcdv1alpha1.EtcdCluster{
+		ObjectMeta: metav1.ObjectMeta{Name: "refuse", Namespace: namespace},
+		Spec:       e2eClusterSpec("3.7.0-0", 1),
+	}
+	if err := c.Create(ctx, cluster); err != nil {
+		t.Fatalf("creating the EtcdCluster: %v", err)
+	}
+	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
+	before := &etcdv1alpha1.EtcdCluster{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), before); err != nil {
+		t.Fatalf("reading the EtcdCluster: %v", err)
+	}
+	clusterID := before.Status.ClusterID
+	if clusterID == "" {
+		t.Fatal("the cluster should have latched its cluster ID")
+	}
+	const key = "deleted-claim-key"
+	const value = "written-before-scaling-to-zero"
+	etcdctl(t, c, namespace, cluster.Name+"-admin", before.Status.Endpoints[0], "put", key, value)
+
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) { ec.Spec.Replicas = 0 })
+	zeroed := waitClusterReadyCondition(t, c, cluster, metav1.ConditionFalse,
+		etcdv1alpha1.ReasonEtcdScaledToZero, 8*time.Minute)
+	retainedName := zeroed.Status.RetainedDataClaim
+	if retainedName == "" {
+		t.Fatalf("status.retainedDataClaim should name the retained claim, got %q", retainedName)
+	}
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: retainedName}, claim); err != nil {
+		t.Fatalf("reading the retained claim %s: %v", retainedName, err)
+	}
+	if !metav1.IsControlledBy(claim, zeroed) {
+		t.Errorf("the retained claim should be owned by the EtcdCluster, got %+v", metav1.GetControllerOf(claim))
+	}
+	retainedUID := claim.UID
+	if err := c.Delete(ctx, claim); err != nil {
+		t.Fatalf("deleting the retained claim: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Minute)
+	for {
+		err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: retainedName}, &corev1.PersistentVolumeClaim{})
+		if apierrors.IsNotFound(err) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("reading the deleted retained claim: %v", err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the retained claim %s should be gone", retainedName)
+		}
+		time.Sleep(2 * time.Second)
+	}
+
+	// Scaling back up refuses: no empty cluster is created over the missing
+	// data.
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) { ec.Spec.Replicas = 1 })
+	refused := waitClusterReadyCondition(t, c, cluster, metav1.ConditionFalse,
+		etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, 5*time.Minute)
+	if refused.Status.ClusterID != clusterID {
+		t.Errorf("the refused cluster should keep the latched cluster ID %q, got %q",
+			clusterID, refused.Status.ClusterID)
+	}
+	if refused.Status.RetainedDataClaim != retainedName {
+		t.Errorf("the refused cluster should keep status.retainedDataClaim %q, got %q",
+			retainedName, refused.Status.RetainedDataClaim)
+	}
+	time.Sleep(15 * time.Second)
+	var members etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &members, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the EtcdMembers: %v", err)
+	}
+	if len(members.Items) != 0 {
+		t.Errorf("refusing unusable retained data should create no member, got %d", len(members.Items))
+	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the member Pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Errorf("refusing unusable retained data should create no Pod, got %d", len(pods.Items))
+	}
+
+	// With the explicit acceptance the cluster forms anew: a fresh data claim
+	// is created and the key written before scaling to zero is gone. (The
+	// fresh bootstrap can report the same cluster ID: etcd derives member
+	// and cluster IDs from the member name, peer URL and cluster token, which
+	// are the same for this single-member cluster.)
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
+		if ec.Annotations == nil {
+			ec.Annotations = map[string]string{}
+		}
+		ec.Annotations[etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation] = "true"
+	})
+	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
+	accepted := &etcdv1alpha1.EtcdCluster{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), accepted); err != nil {
+		t.Fatalf("reading the EtcdCluster after accepting an empty cluster: %v", err)
+	}
+	if accepted.Status.ClusterID == "" {
+		t.Errorf("the cluster formed after accepting empty should latch its cluster ID")
+	}
+	if accepted.Status.RetainedDataClaim != "" {
+		t.Errorf("status.retainedDataClaim should clear after accepting empty, got %q",
+			accepted.Status.RetainedDataClaim)
+	}
+	freshClaim := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: retainedName}, freshClaim); err != nil {
+		t.Fatalf("the new cluster should create a fresh data claim %s: %v", retainedName, err)
+	}
+	if freshClaim.UID == retainedUID {
+		t.Errorf("the new cluster should not reuse the deleted retained claim, UID stayed %s", retainedUID)
+	}
+	if len(accepted.Status.Endpoints) != 1 {
+		t.Fatalf("the new cluster should have one endpoint, got %v", accepted.Status.Endpoints)
+	}
+	if got := etcdctl(t, c, namespace, cluster.Name+"-admin", accepted.Status.Endpoints[0],
+		"get", key, "--print-value-only"); got != "" {
+		t.Errorf("the cluster formed after accepting empty should not hold the old key %s, got %q", key, got)
+	}
+}
+
 // A member a user created by hand names its cluster by the
 // etcd.crochee.io/cluster label alone: the operator adopts it, hands it the
 // template the cluster renders, adds it as a learner and promotes it, and
@@ -441,6 +731,102 @@ func TestEtcdSnapshotToPVCSucceedsAndKeepsDataOnDeletion(t *testing.T) {
 		t.Errorf("deleting the EtcdSnapshot without prune should not delete its claim, got %+v", claim)
 	}
 	runSnapshotReader(t, c, namespace, claimName, snapName+"-reader-after")
+}
+
+// etcdctl runs etcdctl in the etcd image against endpoint with the admin
+// certificate and returns its standard output without trailing whitespace.
+func etcdctl(t *testing.T, c client.Client, namespace, adminSecret, endpoint string, args ...string) string {
+	t.Helper()
+	ctx := context.Background()
+	podName := fmt.Sprintf("%s-etcdctl-%d", adminSecret, time.Now().UnixNano())
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: namespace},
+		Spec: corev1.PodSpec{
+			RestartPolicy: corev1.RestartPolicyNever,
+			Volumes: []corev1.Volume{{
+				Name: "credentials",
+				VolumeSource: corev1.VolumeSource{
+					Secret: &corev1.SecretVolumeSource{SecretName: adminSecret},
+				},
+			}},
+			Containers: []corev1.Container{{
+				Name:    "etcdctl",
+				Image:   "registry.k8s.io/etcd:3.7.0-0",
+				Command: []string{"/usr/local/bin/etcdctl"},
+				Args: append([]string{
+					"--endpoints=" + endpoint,
+					"--cacert=/etc/etcd/ca.crt",
+					"--cert=/etc/etcd/tls.crt",
+					"--key=/etc/etcd/tls.key",
+				}, args...),
+				VolumeMounts: []corev1.VolumeMount{{
+					Name: "credentials", MountPath: "/etc/etcd", ReadOnly: true,
+				}},
+			}},
+		},
+	}
+	if err := c.Create(ctx, pod); err != nil {
+		t.Fatalf("creating the etcdctl Pod: %v", err)
+	}
+	clientset, err := kubernetes.NewForConfig(ctrl.GetConfigOrDie())
+	if err != nil {
+		t.Fatalf("creating the clientset: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Minute)
+	stored := &corev1.Pod{}
+	var logs string
+	for {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(pod), stored); err != nil {
+			t.Fatalf("reading the etcdctl Pod: %v", err)
+		}
+		if stored.Status.Phase == corev1.PodSucceeded || stored.Status.Phase == corev1.PodFailed {
+			raw, err := clientset.CoreV1().Pods(namespace).GetLogs(podName, &corev1.PodLogOptions{}).Do(ctx).Raw()
+			if err != nil {
+				t.Fatalf("reading the logs of the etcdctl Pod: %v", err)
+			}
+			logs = strings.TrimSpace(string(raw))
+			if stored.Status.Phase == corev1.PodFailed {
+				t.Fatalf("etcdctl %v failed: %s", args, logs)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the etcdctl Pod did not finish; status %+v", stored.Status)
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if err := c.Delete(ctx, pod); err != nil && !apierrors.IsNotFound(err) {
+		t.Fatalf("deleting the etcdctl Pod: %v", err)
+	}
+	return logs
+}
+
+// waitRetainedClaimReturned waits until the retained claim is owned by the
+// member that resumed it again and no longer carries the retention marker.
+func waitRetainedClaimReturned(t *testing.T, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
+	claimName, memberName string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	ctx := context.Background()
+	for {
+		member := &etcdv1alpha1.EtcdMember{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: memberName}, member); err != nil {
+			t.Fatalf("reading the resumed EtcdMember %s: %v", memberName, err)
+		}
+		claim := &corev1.PersistentVolumeClaim{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: claimName}, claim); err != nil {
+			t.Fatalf("reading the retained claim %s: %v", claimName, err)
+		}
+		_, marked := claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel]
+		if metav1.IsControlledBy(claim, member) && !marked {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the retained claim %s should be returned to %s; owner %+v labels %v",
+				claimName, memberName, metav1.GetControllerOf(claim), claim.Labels)
+		}
+		time.Sleep(2 * time.Second)
+	}
 }
 
 // waitSnapshotSucceeded waits for snapshot to reach Succeeded and returns it.
