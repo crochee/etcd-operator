@@ -65,10 +65,17 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   hold a finalizer on an `EtcdCluster` to keep it serving while a consumer
   still uses it.
 - Pod template: `EtcdCluster.spec.podTemplate` is the user's input; the
-  operator overlays only what the protocol requires (image, command line,
-  certificate and data mounts, labels). Each `EtcdMember` carries the
-  effective template of its Pod in `spec.podTemplate` and starts its Pod from
-  that template and no other (see `docs/adr/0008-user-pod-template-and-claim-templates.md`).
+  operator overlays only what the protocol requires (image, the etcd command,
+  certificate and data mounts, labels), and merges the `etcd` container's
+  `args` over the operator's flags: the operator's flags are the base, a
+  same-named user flag wins, other user flags follow, and `EtcdProtectedArgs`
+  are refused with `ProtectedFlag` instead of overridden. A member never Ready
+  on its current template is reported as `MemberNeverReady` and is neither
+  recreated nor replaced (see
+  `docs/adr/0008-user-pod-template-and-claim-templates.md` and
+  `docs/adr/0013-etcd-args-from-pod-template.md`). Each `EtcdMember` carries
+  the effective template of its Pod in `spec.podTemplate` and starts its Pod
+  from that template and no other.
 - Snapshots: `EtcdSnapshot` snapshots one member through a Job running the
   operator image's `snapshot-save` agent against that member's client URL;
   one snapshot runs at a time per cluster; `EtcdCluster.spec.backup` schedules

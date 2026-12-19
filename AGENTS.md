@@ -11,9 +11,12 @@ etcd clusters that behave the way etcd's protocol requires:
   template per member, named `<template>-<member>`; the template named `data`
   is mounted at the etcd data directory), `podTemplate` (the user's Pod
   template; it must hold a container named `etcd`, and the operator overlays
-  what the etcd protocol requires: image, command line, certificate volumes
-  and mounts, labels, no service account token), CA (self-signed or a
-  cert-manager Issuer), `paused`, an optional S3 snapshot for bootstrap
+  what the etcd protocol requires: image, the etcd command, certificate
+  volumes and mounts, labels, no service account token; the `etcd` container's
+  `args` are merged over the operator's flags — same-named user flags win,
+  other user flags follow, and `EtcdProtectedArgs` are refused), CA
+  (self-signed or a cert-manager Issuer), `paused`, an optional S3 snapshot
+  for bootstrap
   restore, and an optional backup schedule (`spec.backup`: `every`, `retention`,
   `destination`) that takes per-member snapshots. The operator creates one **`EtcdMember`** per ordinal, named
   `<cluster>-<ordinal>`, owned by the cluster; each member's Pod (same name),
@@ -104,8 +107,11 @@ operator with `--etcd-operator=external`.
 
 1. A pass over an `EtcdCluster` reads the object and its `EtcdMember`s and
    overlays what the etcd protocol requires on the user's
-   `cluster.spec.podTemplate` (image, command line, certificate volumes and
-   mounts, labels, no service account token); the overlay is refused when the
+   `cluster.spec.podTemplate` (image, the etcd command, certificate volumes
+   and mounts, labels, no service account token) and merges the `etcd`
+   container's `args` over the operator's flags (same-named user flags win,
+   other user flags follow; `EtcdProtectedArgs` are refused with
+   `ProtectedFlag`); the overlay is refused when the
    template has no container named `etcd`. The effective template is what a
    member's `spec.podTemplate` carries and what `MemberPod` builds the Pod
    from: the template plus the member's identity, its claims and its restore
@@ -123,7 +129,9 @@ operator with `--etcd-operator=external`.
    the cluster is going) → CORRUPT alarm → NOSPACE alarm → promote a caught-up
    learner → add an unlisted member as a learner (all listed voters answering,
    claim first, one learner) → repair unready members (recreate ladder with
-   `recreateCount`, replace on data loss or at 3) → remove ghosts → readiness
+   `recreateCount`, replace on data loss or at 3; a member never Ready on its
+   current template is neither recreated nor replaced and reports
+   `MemberNeverReady`) → remove ghosts → readiness
    gate → scale up (next missing ordinal: PVC before
    `MemberAddAsLearner`, Pod after it is listed; seed bootstrap uses
    `--initial-cluster-state=new`) → scale down (highest ordinal that keeps

@@ -107,6 +107,138 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 		}
 	}
 
+	// The etcd args written in the Pod template reach every member Pod and
+	// become part of the template hash, so changing them rolls the members.
+	const extraArg = "--log-level=debug"
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
+		ec.Spec.PodTemplate.Spec.Containers[0].Args = []string{extraArg}
+	})
+	waitMemberPodsCarryArgs(t, c, namespace, cluster.Name, 3, []string{extraArg}, nil, 10*time.Minute)
+	waitReady(t, c, cluster, 3, "3.7.1-0", 10*time.Minute)
+	assertMemberPodsCarryArgs(t, c, namespace, cluster.Name, 3, []string{extraArg}, nil)
+
+	// Record the identity of every member and its data claim before the bad
+	// flag: none of them may be replaced while the member does not come up.
+	membersBefore := map[string]string{}
+	claimsBefore := map[string]string{}
+	var before etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &before, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the EtcdMembers: %v", err)
+	}
+	for _, member := range before.Items {
+		membersBefore[member.Name] = string(member.UID)
+		claimName := "data-" + member.Name
+		claim := &corev1.PersistentVolumeClaim{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: claimName}, claim); err != nil {
+			t.Fatalf("reading the data claim %s of %s: %v", claimName, member.Name, err)
+		}
+		claimsBefore[claimName] = string(claim.UID)
+	}
+
+	// A misspelled flag stops the etcd of the member that gets it from
+	// coming up. Past the ready timeout the member is neither recreated nor
+	// replaced: its EtcdMember, Pod and data claim stay, and the cluster
+	// reports MemberNeverReady.
+	const badArg = "--no-such-etcd-flag=1"
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
+		ec.Spec.PodTemplate.Spec.Containers[0].Args = []string{extraArg, badArg}
+	})
+	failingPod, stuckMember := waitForPodWithEtcdArg(t, c, namespace, cluster.Name, badArg, 5*time.Minute)
+	neverReady := waitClusterReadyCondition(t, c, cluster, metav1.ConditionFalse,
+		etcdv1alpha1.ReasonEtcdMemberNeverReady, 10*time.Minute)
+	for _, condition := range neverReady.Status.Conditions {
+		if condition.Type == etcdv1alpha1.ConditionReady && !strings.Contains(condition.Message, stuckMember) {
+			t.Errorf("the %s condition should name %s, got %q",
+				etcdv1alpha1.ReasonEtcdMemberNeverReady, stuckMember, condition.Message)
+		}
+	}
+	stuck := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: stuckMember}, stuck); err != nil {
+		t.Fatalf("reading the never-ready EtcdMember %s: %v", stuckMember, err)
+	}
+	if string(stuck.UID) != membersBefore[stuckMember] {
+		t.Errorf("the never-ready member should not be replaced, UID changed from %s to %s",
+			membersBefore[stuckMember], stuck.UID)
+	}
+	if !stuck.DeletionTimestamp.IsZero() || stuck.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
+		t.Errorf("the never-ready member should not be deleted or replaced, got phase %q deleting %v",
+			stuck.Status.Phase, !stuck.DeletionTimestamp.IsZero())
+	}
+	if stuck.Status.RecreateCount != 0 {
+		t.Errorf("the never-ready member should not enter the recreate ladder, got recreateCount %d",
+			stuck.Status.RecreateCount)
+	}
+	claimName := "data-" + stuckMember
+	claim := &corev1.PersistentVolumeClaim{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: claimName}, claim); err != nil {
+		t.Fatalf("the data claim %s of the never-ready member should still exist: %v", claimName, err)
+	}
+	if string(claim.UID) != claimsBefore[claimName] {
+		t.Errorf("the data claim %s should be the same one, UID changed from %s to %s",
+			claimName, claimsBefore[claimName], claim.UID)
+	}
+	if !claim.DeletionTimestamp.IsZero() {
+		t.Errorf("the data claim %s should not be deleted, got %+v", claimName, claim)
+	}
+	pod := &corev1.Pod{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: stuckMember}, pod); err != nil {
+		t.Fatalf("reading the Pod of the never-ready member: %v", err)
+	}
+	if string(pod.UID) != string(failingPod.UID) {
+		t.Errorf("the Pod of the never-ready member should not be recreated, UID changed from %s to %s",
+			failingPod.UID, pod.UID)
+	}
+	if !slices.Contains(etcdArgsOf(pod), badArg) {
+		t.Errorf("the Pod of the never-ready member should still carry %s, got %v", badArg, etcdArgsOf(pod))
+	}
+	var allMembers etcdv1alpha1.EtcdMemberList
+	if err := c.List(ctx, &allMembers, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		t.Fatalf("listing the EtcdMembers: %v", err)
+	}
+	if len(allMembers.Items) != 3 {
+		t.Errorf("the cluster should still have 3 members, got %d", len(allMembers.Items))
+	}
+	for _, member := range allMembers.Items {
+		if string(member.UID) != membersBefore[member.Name] {
+			t.Errorf("member %s should not be replaced, UID changed from %s to %s",
+				member.Name, membersBefore[member.Name], member.UID)
+		}
+	}
+
+	// Fixing the flag rolls the never-ready member onto the working template
+	// and the cluster becomes Ready again, with the same member and claims.
+	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
+		ec.Spec.PodTemplate.Spec.Containers[0].Args = []string{extraArg}
+	})
+	waitMemberPodsCarryArgs(t, c, namespace, cluster.Name, 3, []string{extraArg}, []string{badArg}, 10*time.Minute)
+	waitReady(t, c, cluster, 3, "3.7.1-0", 10*time.Minute)
+	assertMemberPodsCarryArgs(t, c, namespace, cluster.Name, 3, []string{extraArg}, []string{badArg})
+	for _, member := range allMembers.Items {
+		claimName := "data-" + member.Name
+		claim := &corev1.PersistentVolumeClaim{}
+		if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: claimName}, claim); err != nil {
+			t.Errorf("the data claim %s of %s should survive the recovery: %v", claimName, member.Name, err)
+			continue
+		}
+		if string(claim.UID) != claimsBefore[claimName] {
+			t.Errorf("the data claim %s should be the same one after recovery, UID changed from %s to %s",
+				claimName, claimsBefore[claimName], claim.UID)
+		}
+	}
+	recovered := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: stuckMember}, recovered); err != nil {
+		t.Fatalf("reading the recovered EtcdMember %s: %v", stuckMember, err)
+	}
+	if string(recovered.UID) != membersBefore[stuckMember] {
+		t.Errorf("the recovered member should keep its identity, UID changed from %s to %s",
+			membersBefore[stuckMember], recovered.UID)
+	}
+	if recovered.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReady {
+		t.Errorf("the recovered member should be Ready, got phase %q", recovered.Status.Phase)
+	}
+
 	// Paused suppresses changes.
 	update(t, c, cluster, func(ec *etcdv1alpha1.EtcdCluster) {
 		ec.Spec.Paused = true
@@ -405,6 +537,143 @@ func waitPodGone(t *testing.T, c client.Client, pod *corev1.Pod, timeout time.Du
 		}
 		time.Sleep(2 * time.Second)
 	}
+}
+
+// waitForPodWithEtcdArg waits for one member Pod of the cluster to carry arg
+// in the args of its etcd container and returns the Pod and its name.
+func waitForPodWithEtcdArg(t *testing.T, c client.Client, namespace, clusterName, arg string, timeout time.Duration) (*corev1.Pod, string) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
+	for {
+		var pods corev1.PodList
+		if err := c.List(ctx, &pods, client.InNamespace(namespace),
+			client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: clusterName}); err != nil {
+			t.Fatalf("listing the member Pods: %v", err)
+		}
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if !pod.DeletionTimestamp.IsZero() {
+				continue
+			}
+			if slices.Contains(etcdArgsOf(pod), arg) {
+				return pod.DeepCopy(), pod.Name
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no member Pod carried %s; pods %+v", arg, pods.Items)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// waitClusterReadyCondition waits for the cluster's Ready condition to carry
+// status and reason and returns the stored cluster.
+func waitClusterReadyCondition(t *testing.T, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
+	status metav1.ConditionStatus, reason string, timeout time.Duration) *etcdv1alpha1.EtcdCluster {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	stored := &etcdv1alpha1.EtcdCluster{}
+	for {
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(cluster), stored); err != nil {
+			t.Fatalf("reading the EtcdCluster: %v", err)
+		}
+		for _, condition := range stored.Status.Conditions {
+			if condition.Type == etcdv1alpha1.ConditionReady && condition.Status == status && condition.Reason == reason {
+				return stored.DeepCopy()
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("EtcdCluster did not report Ready=%s reason %s within %s; status %+v",
+				status, reason, timeout, stored.Status)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// waitMemberPodsCarryArgs waits until every member Pod of the cluster carries
+// each want arg in its etcd container and none of unwanted.
+func waitMemberPodsCarryArgs(t *testing.T, c client.Client, namespace, clusterName string,
+	replicas int, want, unwanted []string, timeout time.Duration) {
+	t.Helper()
+	ctx := context.Background()
+	deadline := time.Now().Add(timeout)
+	for {
+		var pods corev1.PodList
+		if err := c.List(ctx, &pods, client.InNamespace(namespace),
+			client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: clusterName}); err != nil {
+			t.Fatalf("listing the member Pods: %v", err)
+		}
+		carrying := len(pods.Items) == replicas
+		for i := range pods.Items {
+			pod := &pods.Items[i]
+			if !pod.DeletionTimestamp.IsZero() {
+				carrying = false
+				continue
+			}
+			args := etcdArgsOf(pod)
+			for _, arg := range want {
+				if !slices.Contains(args, arg) {
+					carrying = false
+				}
+			}
+			for _, arg := range unwanted {
+				if slices.Contains(args, arg) {
+					carrying = false
+				}
+			}
+		}
+		if carrying {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("the member Pods did not all carry %v without %v; pods %+v", want, unwanted, pods.Items)
+		}
+		time.Sleep(3 * time.Second)
+	}
+}
+
+// assertMemberPodsCarryArgs checks that each member Pod's etcd container
+// keeps the operator's flags first, carries every want arg and none of
+// unwanted.
+func assertMemberPodsCarryArgs(t *testing.T, c client.Client, namespace, clusterName string,
+	replicas int, want, unwanted []string) {
+	t.Helper()
+	var pods corev1.PodList
+	if err := c.List(context.Background(), &pods, client.InNamespace(namespace),
+		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: clusterName}); err != nil {
+		t.Fatalf("listing the member Pods: %v", err)
+	}
+	if len(pods.Items) != replicas {
+		t.Fatalf("the cluster should have %d member Pods, got %d", replicas, len(pods.Items))
+	}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		args := etcdArgsOf(pod)
+		if len(args) < 2 || args[0] != "--name" || args[1] != "$(POD_NAME)" {
+			t.Errorf("the Pod of %s should carry the operator's flags first, got %v", pod.Name, args)
+		}
+		for _, arg := range want {
+			if !slices.Contains(args, arg) {
+				t.Errorf("the Pod of %s should carry %s, got %v", pod.Name, arg, args)
+			}
+		}
+		for _, arg := range unwanted {
+			if slices.Contains(args, arg) {
+				t.Errorf("the Pod of %s should not carry %s, got %v", pod.Name, arg, args)
+			}
+		}
+	}
+}
+
+// etcdArgsOf returns the args of the etcd container of a member Pod.
+func etcdArgsOf(pod *corev1.Pod) []string {
+	for _, container := range pod.Spec.Containers {
+		if container.Name == "etcd" {
+			return container.Args
+		}
+	}
+	return nil
 }
 
 // e2eClusterSpec is the spec of the clusters of the e2e: the etcd image
