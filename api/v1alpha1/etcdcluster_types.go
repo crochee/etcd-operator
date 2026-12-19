@@ -64,6 +64,14 @@ const EtcdMemberRestartHashAnnotation = "etcd.crochee.io/restart-hash"
 // Pod that does not carry the same token.
 const EtcdMemberRestartAnnotation = "etcd.crochee.io/restart-token"
 
+// EtcdMemberReadyTemplateHashAnnotation is the hash of the Pod template the
+// member was last observed answering the etcd protocol under, as its member
+// spec named it then. A member whose annotation names another hash, or none,
+// has not been Ready once since its template last changed: its Pod does not
+// come up on the template it was given, so the operator neither recreates nor
+// replaces the member.
+const EtcdMemberReadyTemplateHashAnnotation = "etcd.crochee.io/ready-template-hash"
+
 // EtcdPodRestartTokenAnnotation is on the Pod of a member: the value of the
 // restart annotation of its EtcdMember when the Pod was started.
 const EtcdPodRestartTokenAnnotation = "etcd.crochee.io/restart-token"
@@ -230,6 +238,12 @@ const (
 	// ReasonEtcdSnapshotRestoreFailed: the seed member failed to restore the
 	// configured snapshot; the message names the Pod and the failure.
 	ReasonEtcdSnapshotRestoreFailed = "SnapshotRestoreFailed"
+	// ReasonEtcdMemberNeverReady: a member has not answered the etcd
+	// protocol once since the Pod template in its spec was last set: its Pod
+	// does not come up on the template it was given, so the operator neither
+	// recreates nor replaces it. The message names the member; fixing the
+	// template moves it on.
+	ReasonEtcdMemberNeverReady = "MemberNeverReady"
 
 	// Reasons of QuorumAtRisk.
 	//
