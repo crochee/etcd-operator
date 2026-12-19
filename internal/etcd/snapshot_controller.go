@@ -293,12 +293,20 @@ func (r *EtcdSnapshotReconciler) convergeJob(ctx context.Context, snap *etcdv1al
 	return ownedJob(snap, stored)
 }
 
-// ownedJob refuses a Job named after the snapshot that the snapshot does not
-// own.
+// snapshotJobLabels are the labels of the Job and the Pod of a snapshot:
+// no cluster label, because the member headless Services select on it and
+// would add the snapshot Pod to the etcd endpoints.
+func snapshotJobLabels(snap *etcdv1alpha1.EtcdSnapshot) map[string]string {
+	return map[string]string{
+		etcdv1alpha1.EtcdMemberLabel: snap.Spec.Member,
+		snapshotNameLabel:            snap.Name,
+	}
+}
+
 func ownedJob(snap *etcdv1alpha1.EtcdSnapshot, job *batchv1.Job) (*batchv1.Job, error) {
 	controller := metav1.GetControllerOf(job)
 	if controller == nil || controller.UID != snap.UID ||
-		job.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
+		job.Labels[snapshotNameLabel] != snap.Name ||
 		job.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member {
 		return nil, fmt.Errorf("job %s/%s exists and is not owned by EtcdSnapshot %s", job.Namespace, job.Name, snap.Name)
 	}
@@ -570,7 +578,7 @@ func (r *EtcdSnapshotReconciler) jobPod(ctx context.Context, job *batchv1.Job) (
 func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdCluster,
 	image string, scheme *runtime.Scheme) (*batchv1.Job, error) {
 	args := []string{
-		"--endpoint=" + SnapshotEndpoint(cluster, snap.Spec.Member),
+		"--endpoint=" + ClientURL(cluster, snap.Spec.Member),
 		"--ca-cert=" + snapshotCACertDir + "/ca.crt",
 		"--client-cert=" + snapshotAdminDir + "/tls.crt",
 		"--client-key=" + snapshotAdminDir + "/tls.key",
@@ -630,7 +638,7 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 	default:
 		return nil, fmt.Errorf("etcd snapshot %s has no destination", snap.Name)
 	}
-	labels := snapshotLabels(cluster.Name, snap.Spec.Member)
+	labels := snapshotJobLabels(snap)
 	job := &batchv1.Job{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      snap.Name,
@@ -641,7 +649,7 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 			BackoffLimit: ptr.To(int32(0)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels: snapshotLabels(cluster.Name, snap.Spec.Member),
+					Labels: snapshotJobLabels(snap),
 				},
 				Spec: corev1.PodSpec{
 					RestartPolicy:                corev1.RestartPolicyNever,
@@ -672,13 +680,6 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 		return nil, fmt.Errorf("the snapshot Job %s: %w", job.Name, err)
 	}
 	return job, nil
-}
-
-func snapshotLabels(cluster, member string) map[string]string {
-	return map[string]string{
-		etcdv1alpha1.EtcdClusterLabel: cluster,
-		etcdv1alpha1.EtcdMemberLabel:  member,
-	}
 }
 
 // snapshotNameLabel names the EtcdSnapshot of a rendered object (its Job is
