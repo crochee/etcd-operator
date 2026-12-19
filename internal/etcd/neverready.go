@@ -140,3 +140,37 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
 		"%s has not come up on the Pod template it was given; its Pod is restarted on the template it has now", member.Name), nil
 }
+
+// neverReadyMemberCheck runs the never-ready guard for one member that is not
+// Ready on the Pod template in its spec: it hands the member another template
+// when the cluster asks for one, and past the ready timeout reports
+// MemberNeverReady instead of recreating or replacing it.
+func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, stage, error) {
+	if done, s, err := p.rollNeverReady(ctx, member); done || err != nil {
+		return done, s, err
+	}
+	if p.now.Sub(unreadySince(member, p.now)) < p.r.memberReadyTimeout() {
+		return false, stage{}, nil
+	}
+	return true, failed(etcdv1alpha1.ReasonEtcdMemberNeverReady,
+		"%s has not been Ready once on the Pod template it was given; it is neither recreated nor replaced", member.Name), nil
+}
+
+// neverReadyWithoutLiveEtcd runs the never-ready guard when live etcd does
+// not answer or lists nothing yet: past the ready timeout a member that never
+// answered on its current template reports MemberNeverReady instead of being
+// left forming or unavailable forever.
+func (p *pass) neverReadyWithoutLiveEtcd(ctx context.Context) (bool, stage, error) {
+	for _, member := range p.members {
+		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
+			continue
+		}
+		if !neverReadyOnTemplate(p.cluster, member) {
+			continue
+		}
+		if done, s, err := p.neverReadyMemberCheck(ctx, member); done || err != nil {
+			return done, s, err
+		}
+	}
+	return false, stage{}, nil
+}

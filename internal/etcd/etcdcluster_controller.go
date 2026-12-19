@@ -182,6 +182,9 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		}
 		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
 	}
+	if err := validateMemberTemplates(&cluster, members); err != nil {
+		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
+	}
 	p := &pass{
 		r:        r,
 		cluster:  &cluster,

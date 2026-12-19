@@ -218,3 +218,57 @@ func TestNeverReadyMemberWithAnUnstartingPodIsReported(t *testing.T) {
 		}
 	}
 }
+
+// A one-member cluster whose Pod never comes up on a bad template reports
+// MemberNeverReady past the ready timeout on the forming and unreachable
+// paths too, instead of Unavailable or forming forever.
+func TestNeverReadyBeyondFormingOrUnreachableEtcdIsReported(t *testing.T) {
+	t.Run("forming seed", func(t *testing.T) {
+		h := newHarness(t)
+		cluster := h.createCluster("east", `{"version": "3.7.0", "replicas": 1,
+			"podTemplate": {"spec": {"containers": [{"name": "etcd", "args": ["--no-such-flag=true"]}]}}}`)
+		h.reconcile(cluster) // creates the seed member
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		h.reconcile(cluster) // records the not-ready transition time
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		if members := h.members(cluster); len(members) != 1 || members[0].Name != "east-0" {
+			t.Fatalf("the cluster should have the seed member east-0, got %v", memberNames(members))
+		}
+		h.advance(6 * time.Minute)
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		condition := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != etcdv1alpha1.ReasonEtcdMemberNeverReady {
+			t.Fatalf("Ready should be False with %s, got %+v", etcdv1alpha1.ReasonEtcdMemberNeverReady, condition)
+		}
+		if !strings.Contains(condition.Message, "east-0") {
+			t.Errorf("the condition should name the member, got %q", condition.Message)
+		}
+	})
+
+	t.Run("etcd unreachable", func(t *testing.T) {
+		h := newHarness(t)
+		cluster, _ := h.readyCluster("east", 1)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--no-such-flag=true"}
+		cluster = h.reupdate(cluster)
+		h.reconcile(cluster) // rolls the seed onto the bad template
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		h.setMemberReady(cluster, "east-0", false)
+		h.reconcile(cluster) // records the not-ready transition time
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		h.protocol.mu.Lock()
+		h.protocol.failures["Members"] = errUnreachable
+		h.protocol.mu.Unlock()
+		h.advance(6 * time.Minute)
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		condition := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+		if condition == nil || condition.Status != metav1.ConditionFalse || condition.Reason != etcdv1alpha1.ReasonEtcdMemberNeverReady {
+			t.Fatalf("Ready should be False with %s, got %+v", etcdv1alpha1.ReasonEtcdMemberNeverReady, condition)
+		}
+		if !strings.Contains(condition.Message, "east-0") {
+			t.Errorf("the condition should name the member, got %q", condition.Message)
+		}
+	})
+}

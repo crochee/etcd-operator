@@ -43,7 +43,7 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	}
 	ctx := context.Background()
 	namespace := "etcd-e2e"
-	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	ensureNamespace(t, ctx, c, namespace)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "e2e", Namespace: namespace},
 		Spec:       e2eClusterSpec("3.7.0-0", 3),
@@ -300,7 +300,7 @@ func TestScaleToZeroRetainsAndResumesDataOnKind(t *testing.T) {
 	}
 	ctx := context.Background()
 	namespace := "etcd-e2e-zero"
-	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	ensureNamespace(t, ctx, c, namespace)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "zero", Namespace: namespace},
 		Spec:       e2eClusterSpec("3.7.0-0", 3),
@@ -446,7 +446,7 @@ func TestScaleToZeroRefusesMissingRetainedDataUntilAcceptedOnKind(t *testing.T) 
 	}
 	ctx := context.Background()
 	namespace := "etcd-e2e-zero-refuse"
-	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	ensureNamespace(t, ctx, c, namespace)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "refuse", Namespace: namespace},
 		Spec:       e2eClusterSpec("3.7.0-0", 1),
@@ -587,7 +587,7 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	}
 	ctx := context.Background()
 	namespace := "etcd-e2e-manual"
-	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	ensureNamespace(t, ctx, c, namespace)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "manual", Namespace: namespace},
 		Spec:       e2eClusterSpec("3.7.0-0", 1),
@@ -656,7 +656,7 @@ func TestEtcdSnapshotToPVCSucceedsAndKeepsDataOnDeletion(t *testing.T) {
 	}
 	ctx := context.Background()
 	namespace := "etcd-e2e-snapshot"
-	_ = c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: namespace}})
+	ensureNamespace(t, ctx, c, namespace)
 	cluster := &etcdv1alpha1.EtcdCluster{
 		ObjectMeta: metav1.ObjectMeta{Name: "backup", Namespace: namespace},
 		Spec:       e2eClusterSpec("3.7.0-0", 1),
@@ -1049,6 +1049,19 @@ func assertMemberPodsCarryArgs(t *testing.T, c client.Client, namespace, cluster
 				t.Errorf("the Pod of %s should not carry %s, got %v", pod.Name, arg, args)
 			}
 		}
+	}
+}
+
+// ensureNamespace creates the fixed-name Namespace of a test, tolerating one a
+// previous e2e run left behind.
+func ensureNamespace(t *testing.T, ctx context.Context, c client.Client, name string) {
+	t.Helper()
+	switch err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); {
+	case err == nil:
+	case apierrors.IsAlreadyExists(err):
+		// A previous e2e run may have left the namespace behind.
+	default:
+		t.Fatalf("creating the Namespace %s: %v", name, err)
 	}
 }
 

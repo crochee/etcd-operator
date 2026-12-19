@@ -13,3 +13,7 @@
 - [ ] `GLOSSARY.md` 与 `AGENTS.md` 里描述 `etcdmembers` 列的地方同步
 - [ ] 票据里记录待确认项：`kcm`（不在本仓库）是否读 `.status.leader`
 - [ ] `go test -race -shuffle=on ./...` 通过；`crapper .` 与 `dryer .` 通过
+
+## Comments
+
+- 待确认（本仓库外）：独立仓库 `kcm` 是否读取 `.status.leader`，需在 `kcm` 仓库确认；本仓库内无法确认。
