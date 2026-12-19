@@ -142,20 +142,16 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			p.listed = slices.DeleteFunc(p.listed, func(listed Member) bool { return listed.ID == entry.ID })
 			p.status.Members = statusMembers(p.cluster, p.members, p.listed)
 			entry = nil
-		} else if !p.live && entry != nil {
-			// Unreachable etcd while a member is terminating: wait for etcd
-			// rather than leave a ghost behind.
-			message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.liveErr, member.Name)
-			if err := p.patchTerminatingStatus(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
-				return true, stage{}, err
-			}
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s", message), nil
 		}
 		if !p.live && p.secrets != nil && entry == nil {
-			// etcd is unreachable and the old status does not claim the member
-			// is listed: wait for live state before releasing anything.
+			// etcd is unreachable and the old status claims the member is
+			// listed: wait for live state before releasing anything, and
+			// report why — the member's removal waits on quorum.
 			if _, listedBefore := memberOf(p.cluster.Status.Members, member.Name); listedBefore {
-				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; waiting before %s leaves", p.liveErr, member.Name)
+				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.liveErr, member.Name)
+				if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
+					return true, stage{}, err
+				}
 				return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s", message), nil
 			}
 		}
@@ -186,10 +182,10 @@ func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.
 	desired.ObservedGeneration = member.Generation
 	desired.Phase = etcdv1alpha1.EtcdMemberPhaseTerminating
 	desired.PeerURL = PeerURL(p.cluster, member.Name)
+	desired.Ready = false
 	if entry != nil {
 		desired.MemberID = strconv.FormatUint(entry.ID, 10)
 		desired.State = stateOf(entry.Learner)
-		desired.Ready = false
 		desired.Leader = entry.Leader
 	}
 	now := metav1.NewTime(p.now)

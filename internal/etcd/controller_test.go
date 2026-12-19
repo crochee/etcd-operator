@@ -374,6 +374,43 @@ func TestTerminatingMemberRefusedWhenQuorumWouldBreak(t *testing.T) {
 	}
 }
 
+// A terminating member whose etcd cluster cannot list its membership (quorum
+// lost) must say why it is held back: QuorumAtRisk on the member, not the
+// stale MembershipPending it had before.
+func TestTerminatingMemberReportsQuorumAtRiskWhileMembershipCannotBeListed(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	victim := memberByName(t, members, "east-1").DeepCopy()
+	if err := h.client.Delete(context.Background(), victim); err != nil {
+		t.Fatalf("deleting the EtcdMember: %v", err)
+	}
+	h.setMemberReady(cluster, "east-1", false)
+	h.setMemberReady(cluster, "east-2", false)
+	h.protocol.mu.Lock()
+	h.protocol.failures["Members"] = errUnreachable
+	h.protocol.mu.Unlock()
+	h.reconcile(cluster)
+	stored := h.storedMember(victim)
+	if stored.Status.Phase != etcdv1alpha1.EtcdMemberPhaseTerminating {
+		t.Errorf("the terminating member should report phase Terminating, got %q", stored.Status.Phase)
+	}
+	if stored.Status.Ready {
+		t.Errorf("a terminating member should not report Ready")
+	}
+	var quorum *metav1.Condition
+	for i := range stored.Status.Conditions {
+		if stored.Status.Conditions[i].Type == etcdv1alpha1.ConditionQuorumAtRisk {
+			quorum = &stored.Status.Conditions[i]
+		}
+	}
+	if quorum == nil || quorum.Status != metav1.ConditionTrue || quorum.Reason != etcdv1alpha1.ReasonEtcdQuorumAtRisk {
+		t.Errorf("the terminating member should report QuorumAtRisk=True (QuorumAtRisk), got %+v", quorum)
+	}
+	if h.callCount("Remove") != 0 {
+		t.Errorf("no member should be removed while membership cannot be listed, got %d Remove calls", h.callCount("Remove"))
+	}
+}
+
 // setLeader makes the listed member called name the leader in the fake.
 func (h *harness) setLeader(cluster *etcdv1alpha1.EtcdCluster, name string) {
 	h.t.Helper()
