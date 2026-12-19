@@ -324,6 +324,12 @@ func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1a
 	}
 	for i := range claims.Items {
 		claim := &claims.Items[i]
+		// The data claim of a member stopped to scale to zero carries the
+		// retention marker: it is owned by the EtcdCluster and holds the
+		// data across the stop.
+		if claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel] == "true" {
+			continue
+		}
 		if claim.DeletionTimestamp.IsZero() {
 			if err := c.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
 				return false, fmt.Errorf("deleting the claim of EtcdMember %s: %w", member.Name, err)

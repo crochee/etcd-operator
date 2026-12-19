@@ -82,6 +82,7 @@ const (
 	eventMemberRestarted = "MemberRestarted"
 	eventMemberRecreated = "MemberRecreated"
 	eventMemberReplaced  = "MemberReplaced"
+	eventDataRetained    = "DataRetained"
 	eventAuthEnabled     = "AuthEnabled"
 	eventReady           = "MembersReady"
 	eventAlarmDetected   = "AlarmDetected"
@@ -167,6 +168,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		CA:                 cluster.Status.CA.DeepCopy(),
 		Maintenance:        cluster.Status.Maintenance.DeepCopy(),
 		Members:            slices.Clone(cluster.Status.Members),
+		RetainedDataClaim:  cluster.Status.RetainedDataClaim,
 	}
 	// The template every member is built from is the user's Pod template
 	// with what the etcd protocol requires overlaid; each member carries the

@@ -69,8 +69,12 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	}
 	p.refresh(ctx)
 
-	// No member yet: the first one is the seed and forms the cluster alone.
+	// No member yet: the first one is the seed and forms the cluster alone,
+	// unless the cluster is scaled to zero.
 	if len(p.members) == 0 {
+		if p.cluster.Spec.Replicas == 0 {
+			return p.finish(ctx, p.scaledToZeroStage(), nil)
+		}
 		member, err := p.createMember(ctx, 0)
 		if err != nil {
 			return ctrl.Result{}, err
@@ -398,6 +402,18 @@ func (p *pass) unreachableStage() stage {
 		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", p.liveErr)
 	}
 	return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol")
+}
+
+// scaledToZeroStage is the stage of a cluster scaled to zero: no member runs,
+// and the data claim of its last member, when one was retained, is named in
+// status.retainedDataClaim.
+func (p *pass) scaledToZeroStage() stage {
+	message := "scaled to 0 members: no member runs"
+	if p.status.RetainedDataClaim != "" {
+		message = fmt.Sprintf("scaled to 0 members: no member runs; the data claim %s is retained", p.status.RetainedDataClaim)
+	}
+	return stage{phase: etcdv1alpha1.EtcdClusterPhasePending, reason: etcdv1alpha1.ReasonEtcdScaledToZero,
+		message: message, requeue: settledRequeue}
 }
 
 // formingStage is the stage while nothing is listed yet: the seed is forming
