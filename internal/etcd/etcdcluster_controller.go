@@ -117,8 +117,9 @@ type Options struct {
 	// MaxRecreates is how many Pod recreates a member gets before it is
 	// replaced. Zero takes defaultMaxRecreates.
 	MaxRecreates int32
-	// SnapshotAgentImage is the image of the snapshot restore agent, the
-	// operator image itself: required only by a cluster with spec.snapshot.
+	// SnapshotAgentImage is the image of the snapshot agent, the operator
+	// image itself: required by a cluster with spec.snapshot and by an
+	// EtcdSnapshot.
 	SnapshotAgentImage string
 	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
 	// zero takes defaultMaxConcurrentReconciles.

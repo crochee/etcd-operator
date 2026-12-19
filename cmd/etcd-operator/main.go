@@ -65,7 +65,7 @@ func main() {
 	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
 		"How many EtcdClusters reconcile in parallel; one cluster serializes its own passes.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
-		"Image holding the snapshot restore agent (this image), required only by an EtcdCluster with spec.snapshot.")
+		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	zapOpts := zap.Options{Development: false}
 	zapOpts.BindFlags(fs)
 	flag.Parse()

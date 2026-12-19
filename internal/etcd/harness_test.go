@@ -9,6 +9,7 @@ import (
 	"time"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -27,15 +28,16 @@ import (
 // the part of kubelet and etcd too: pods start, members answer, leaders are
 // elected and deleted pods finish terminating.
 type harness struct {
-	t                *testing.T
-	client           client.Client
-	counter          *writeCounter
-	recorder         *events.FakeRecorder
-	protocol         *fakeProtocol
-	reconciler       *EtcdClusterReconciler
-	memberReconciler *EtcdMemberReconciler
-	now              time.Time
-	nextID           uint64
+	t                  *testing.T
+	client             client.Client
+	counter            *writeCounter
+	recorder           *events.FakeRecorder
+	protocol           *fakeProtocol
+	reconciler         *EtcdClusterReconciler
+	memberReconciler   *EtcdMemberReconciler
+	snapshotReconciler *EtcdSnapshotReconciler
+	now                time.Time
+	nextID             uint64
 }
 
 func newHarness(t *testing.T) *harness {
@@ -54,6 +56,7 @@ func newHarness(t *testing.T) *harness {
 	}
 	h.reconciler = &EtcdClusterReconciler{Options: options}
 	h.memberReconciler = &EtcdMemberReconciler{Options: options}
+	h.snapshotReconciler = &EtcdSnapshotReconciler{Options: options}
 	return h
 }
 
@@ -408,6 +411,27 @@ func (h *harness) readyCluster(name string, replicas int) (*etcdv1alpha1.EtcdClu
 	return h.settle(cluster)
 }
 
+// reconcileSnapshot runs one pass of the EtcdSnapshot reconciler for snapshot.
+func (h *harness) reconcileSnapshot(snapshot *etcdv1alpha1.EtcdSnapshot) ctrl.Result {
+	h.t.Helper()
+	result, err := h.snapshotReconciler.Reconcile(context.Background(),
+		ctrl.Request{NamespacedName: client.ObjectKeyFromObject(snapshot)})
+	if err != nil {
+		h.t.Fatalf("reconciling EtcdSnapshot %s/%s: %v", snapshot.Namespace, snapshot.Name, err)
+	}
+	return result
+}
+
+// storedSnapshot reads the EtcdSnapshot called snapshot's name.
+func (h *harness) storedSnapshot(snapshot *etcdv1alpha1.EtcdSnapshot) *etcdv1alpha1.EtcdSnapshot {
+	h.t.Helper()
+	stored := &etcdv1alpha1.EtcdSnapshot{}
+	if err := h.client.Get(context.Background(), client.ObjectKeyFromObject(snapshot), stored); err != nil {
+		h.t.Fatalf("reading EtcdSnapshot %s: %v", snapshot.Name, err)
+	}
+	return stored
+}
+
 // reupdate stores cluster again after a test changed its spec.
 func (h *harness) reupdate(cluster *etcdv1alpha1.EtcdCluster) *etcdv1alpha1.EtcdCluster {
 	h.t.Helper()
@@ -476,6 +500,7 @@ func (h *harness) versionsOf(namespace string) map[string]string {
 		list client.ObjectList
 	}{
 		{"EtcdCluster", &etcdv1alpha1.EtcdClusterList{}}, {"EtcdMember", &etcdv1alpha1.EtcdMemberList{}},
+		{"EtcdSnapshot", &etcdv1alpha1.EtcdSnapshotList{}}, {"Job", &batchv1.JobList{}},
 		{"Service", &corev1.ServiceList{}}, {"ConfigMap", &corev1.ConfigMapList{}},
 		{"PersistentVolumeClaim", &corev1.PersistentVolumeClaimList{}}, {"Pod", &corev1.PodList{}},
 		{"Secret", &corev1.SecretList{}}, {"Issuer", &certmanagerv1.IssuerList{}},
