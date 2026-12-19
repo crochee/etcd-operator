@@ -458,7 +458,7 @@ func statusVoters(status etcdv1alpha1.EtcdClusterStatus) []Member {
 		if member.State != etcdv1alpha1.EtcdMemberVoter {
 			continue
 		}
-		voters = append(voters, Member{Name: member.Name, Ready: member.Ready, Leader: member.Leader})
+		voters = append(voters, Member{Name: member.Name, Ready: member.Ready})
 	}
 	return voters
 }

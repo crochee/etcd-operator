@@ -29,9 +29,6 @@ spec:
     - jsonPath: .status.ready
       name: Ready
       type: string
-    - jsonPath: .status.leader
-      name: Leader
-      type: string
     - jsonPath: .status.memberID
       name: Member ID
       type: string
@@ -8996,11 +8993,6 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
-              leader:
-                description: |-
-                  Leader reports whether the member has the leadership of the etcd cluster.
-                  It is stored even when false.
-                type: boolean
               memberID:
                 description: |-
                   MemberID is the ID etcd gave the member, as its decimal string: absent

@@ -21,7 +21,7 @@ etcd clusters that behave the way etcd's protocol requires:
   (`<member>-peer`, `<member>-server`) are owned by the `EtcdMember`; the CA,
   the admin certificate and the trust bundle stay cluster-level.
 - **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
-  `recreateCount`, `memberID`, `state` (learner/voter), `ready`, `leader`,
+  `recreateCount`, `memberID`, `state` (learner/voter), `ready`,
   `peerURL` and conditions, and, in `spec.podTemplate`, the current template
   of its Pod (what the member distributes to its Pod). The operator creates
   `EtcdMember`s and is their only writer: users do not edit them. A user may create an `EtcdMember` by hand (no controller ownerRef to the cluster, carrying the `etcd.crochee.io/cluster` label) to join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
@@ -159,7 +159,7 @@ operator with `--etcd-operator=external`.
    facts: Ready, Phase, Version, Endpoints (the member client URLs) and Admin
    Secret. `kubectl get etcd` is the short name of `etcdclusters`.
    `kubectl get etcdmembers` is for technicians: Cluster, Phase, State,
-   Ready, Leader, Member ID, Age. Alarms are remediated with progress
+   Ready, Member ID, Age. Alarms are remediated with progress
    persisted in `status.maintenance` (`alarm`, `compactedRevision`,
    `defragmented`).
 5. Snapshot bootstrap: if `spec.snapshot.s3` is set and `status.clusterID` is
