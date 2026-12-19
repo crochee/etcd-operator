@@ -85,7 +85,7 @@ func (r *EtcdMemberReconciler) cleanUp(ctx context.Context, member *etcdv1alpha1
 	if !slices.Contains(member.Finalizers, etcdv1alpha1.EtcdMemberFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	gone, err := deleteMemberData(ctx, r.Client, member)
+	gone, err := deleteMemberData(ctx, r.Client, r.PKI, member)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -302,7 +302,7 @@ func memberIsSeed(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMe
 
 // deleteMemberData deletes the Pod and the claims of a member whose identity
 // is gone, and reports whether both are gone.
-func deleteMemberData(ctx context.Context, c client.Client, member *etcdv1alpha1.EtcdMember) (bool, error) {
+func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1alpha1.EtcdMember) (bool, error) {
 	gone := true
 	pod := &corev1.Pod{}
 	switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
@@ -333,29 +333,30 @@ func deleteMemberData(ctx context.Context, c client.Client, member *etcdv1alpha1
 	}
 	// The certificates and Secrets of the member go with it: a member
 	// replaced at the same ordinal must not find a Certificate owned by the
-	// member it replaces.
+	// member it replaces. They are read through the direct client: the cache
+	// of the manager does not watch the PKI types.
 	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix} {
 		certificate := &certmanagerv1.Certificate{}
-		switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, certificate); {
+		switch err := pki.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, certificate); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return false, fmt.Errorf("reading the Certificate %s of EtcdMember %s: %w", name, member.Name, err)
 		default:
 			if certificate.DeletionTimestamp.IsZero() {
-				if err := c.Delete(ctx, certificate); err != nil && !apierrors.IsNotFound(err) {
+				if err := pki.Delete(ctx, certificate); err != nil && !apierrors.IsNotFound(err) {
 					return false, fmt.Errorf("deleting the Certificate %s of EtcdMember %s: %w", name, member.Name, err)
 				}
 			}
 			gone = false
 		}
 		secret := &corev1.Secret{}
-		switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, secret); {
+		switch err := pki.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, secret); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return false, fmt.Errorf("reading the Secret %s of EtcdMember %s: %w", name, member.Name, err)
 		default:
 			if secret.DeletionTimestamp.IsZero() {
-				if err := c.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+				if err := pki.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
 					return false, fmt.Errorf("deleting the Secret %s of EtcdMember %s: %w", name, member.Name, err)
 				}
 			}

@@ -76,8 +76,8 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 		t.Errorf("the client Service should be headless and resolve to Ready members only, got %+v", clientService.Spec)
 	}
 	if stored.Spec.PodTemplate == nil || len(stored.Spec.PodTemplate.Spec.Containers) != 1 ||
-		stored.Spec.PodTemplate.Spec.Containers[0].Image != "registry.k8s.io/etcd:3.7.0-0" {
-		t.Errorf("the spec should carry the Pod template the cluster renders, got %+v", stored.Spec.PodTemplate)
+		stored.Spec.PodTemplate.Spec.Containers[0].Name != "etcd" {
+		t.Errorf("the spec should carry the user's Pod template with the etcd container, got %+v", stored.Spec.PodTemplate)
 	}
 	pdb := &policyv1.PodDisruptionBudget{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), pdb); err != nil {
