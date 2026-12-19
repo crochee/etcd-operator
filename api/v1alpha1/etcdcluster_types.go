@@ -537,10 +537,6 @@ type EtcdClusterMember struct {
 	// Ready reports whether the member answers the etcd protocol.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
-
-	// Leader reports whether the member has the leadership of the etcd cluster.
-	// +optional
-	Leader bool `json:"leader,omitempty"`
 }
 
 // EtcdCAStatus reports the Issuer that signs the certificates of an
@@ -733,11 +729,6 @@ type EtcdMemberStatus struct {
 	// +optional
 	Ready bool `json:"ready"`
 
-	// Leader reports whether the member has the leadership of the etcd cluster.
-	// It is stored even when false.
-	// +optional
-	Leader bool `json:"leader"`
-
 	// PeerURL is where the other members reach this one.
 	// +optional
 	PeerURL string `json:"peerURL,omitempty"`
@@ -758,7 +749,6 @@ type EtcdMemberStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=".status.state"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.ready"
-// +kubebuilder:printcolumn:name="Leader",type=string,JSONPath=".status.leader"
 // +kubebuilder:printcolumn:name="Member ID",type=string,JSONPath=".status.memberID"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 

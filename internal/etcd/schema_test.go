@@ -73,6 +73,15 @@ func TestEtcdClusterCRDShape(t *testing.T) {
 	if !strings.Contains(string(raw), "self.replicas == 0 || self.replicas % 2 == 1") {
 		t.Error("replicas must be checked to be 0 or odd")
 	}
+	// Leadership is transient, a fact of the protocol, not a property of a
+	// member: the members of the status never carry it.
+	membersSchema := version.Schema.OpenAPIV3Schema.Properties["status"].Properties["members"]
+	if membersSchema.Items == nil || membersSchema.Items.Schema == nil {
+		t.Fatal("the status members of an EtcdCluster must be an array of member schemas")
+	}
+	if _, found := membersSchema.Items.Schema.Properties["leader"]; found {
+		t.Error("the members of an EtcdCluster status must not carry a leader field")
+	}
 }
 
 func TestEtcdMemberCRDShape(t *testing.T) {
@@ -99,12 +108,16 @@ func TestEtcdMemberCRDShape(t *testing.T) {
 		{Name: "Phase", Type: "string", JSONPath: ".status.phase"},
 		{Name: "State", Type: "string", JSONPath: ".status.state"},
 		{Name: "Ready", Type: "string", JSONPath: ".status.ready"},
-		{Name: "Leader", Type: "string", JSONPath: ".status.leader"},
 		{Name: "Member ID", Type: "string", JSONPath: ".status.memberID"},
 		{Name: "Age", Type: "date", JSONPath: ".metadata.creationTimestamp"},
 	}
 	if diff := cmp.Diff(wantColumns, version.AdditionalPrinterColumns); diff != "" {
 		t.Errorf("columns of `kubectl get etcdmembers`, diff (-want +got):\n%s", diff)
+	}
+	// Leadership is transient, a fact of the protocol, not a property of a
+	// member: the status of an EtcdMember never carries it.
+	if _, found := version.Schema.OpenAPIV3Schema.Properties["status"].Properties["leader"]; found {
+		t.Error("the status of an EtcdMember must not carry a leader field")
 	}
 }
 
@@ -419,7 +432,7 @@ func TestEtcdMemberNamesItsClusterByItsLabel(t *testing.T) {
 		t.Fatalf("setting the status of the EtcdMember: %v", err)
 	}
 	columns := columnsOf(t, namespace, "etcdmembers", member.Name)
-	if diff := cmp.Diff([]any{"east", "Provisioning", "Learner", "false", "false", "18281111111111111111"}, columns[:6]); diff != "" {
+	if diff := cmp.Diff([]any{"east", "Provisioning", "Learner", "false", "18281111111111111111"}, columns[:5]); diff != "" {
 		t.Errorf("the row of the EtcdMember, diff (-want +got):\n%s", diff)
 	}
 }

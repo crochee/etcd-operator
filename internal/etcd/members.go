@@ -179,7 +179,6 @@ func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.
 	if entry != nil {
 		desired.MemberID = strconv.FormatUint(entry.ID, 10)
 		desired.State = stateOf(entry.Learner)
-		desired.Leader = entry.Leader
 	}
 	now := metav1.NewTime(p.now)
 	desired.Conditions = []metav1.Condition{
@@ -347,7 +346,7 @@ func membersFromStatus(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1
 		}
 		members = append(members, Member{
 			Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name),
-			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready, Leader: entry.Leader,
+			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready,
 		})
 	}
 	return members
@@ -1187,7 +1186,6 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 			desired := member.Status.DeepCopy()
 			desired.ObservedGeneration = member.Generation
 			desired.Ready = false
-			desired.Leader = false
 			now := metav1.NewTime(p.now)
 			desired.Conditions = []metav1.Condition{{
 				Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: etcdv1alpha1.ReasonEtcdObjectConflict,
@@ -1210,16 +1208,13 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 				desired.MemberID = entry.MemberID
 				desired.State = entry.State
 				desired.Ready = entry.Ready && entry.State == etcdv1alpha1.EtcdMemberVoter
-				desired.Leader = entry.Leader
 			} else {
 				desired.MemberID = ""
 				desired.State = ""
 				desired.Ready = false
-				desired.Leader = false
 			}
 		} else {
 			desired.Ready = false
-			desired.Leader = false
 		}
 		reason, message := p.memberCondition(member, listed)
 		readyStatus := metav1.ConditionFalse
@@ -1381,7 +1376,6 @@ func statusMembers(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.Et
 			MemberID: strconv.FormatUint(member.ID, 10),
 			State:    stateOf(member.Learner),
 			Ready:    member.Ready,
-			Leader:   member.Leader,
 		})
 	}
 	slices.SortFunc(status, func(a, b etcdv1alpha1.EtcdClusterMember) int { return strings.Compare(a.Name, b.Name) })

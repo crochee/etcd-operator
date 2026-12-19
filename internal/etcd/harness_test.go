@@ -477,6 +477,14 @@ func (h *harness) raiseAlarm(alarm Alarm) {
 	h.protocol.alarms = append(h.protocol.alarms, alarm)
 }
 
+// callOrder returns the methods the fake protocol saw, in order.
+func (h *harness) callOrder() []string {
+	h.t.Helper()
+	h.protocol.mu.Lock()
+	defer h.protocol.mu.Unlock()
+	return slices.Clone(h.protocol.calls)
+}
+
 // callCount returns how many times the fake protocol saw the method called.
 func (h *harness) callCount(method string) int {
 	h.protocol.mu.Lock()
