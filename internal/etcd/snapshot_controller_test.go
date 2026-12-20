@@ -521,7 +521,7 @@ func TestSnapshotLongNameCreatesJob(t *testing.T) {
 		t.Errorf("the Job should be owned by the long-named EtcdSnapshot, got %+v", owner)
 	}
 	if job.Labels[etcdv1alpha1.EtcdMemberLabel] != snapshot.Spec.Member ||
-		job.Labels[snapshotNameLabel] == "" || len(job.Labels[snapshotNameLabel]) > 63 {
+		job.Labels[etcdv1alpha1.EtcdSnapshotLabel] == "" || len(job.Labels[etcdv1alpha1.EtcdSnapshotLabel]) > 63 {
 		t.Errorf("the Job should carry a valid member and snapshot label, got %v", job.Labels)
 	}
 	if err := h.client.Get(context.Background(),
@@ -1248,6 +1248,81 @@ func TestSnapshotPrunePVCDeletesClaimBeforeFinalizer(t *testing.T) {
 	h.reconcileSnapshot(snapshot)
 	if h.counter.writes != 0 {
 		t.Errorf("reconciling a deleted snapshot should write nothing, made %d writes", h.counter.writes)
+	}
+}
+
+// Pruning a snapshot deletes its Job and waits for the Job's Pod to be gone
+// before it touches the claim, so a running agent never races the prune and
+// a mounted claim can finish terminating.
+func TestSnapshotPruneStopsTheJobBeforeDeletingClaim(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, members := h.readyCluster("east", 1)
+	name := objectName(t)
+	snapshot := createPVCSnapshot(t, h, name, cluster, members[0].Name, "1Gi", "fast")
+	h.reconcileSnapshot(snapshot)
+	job := jobOf(t, h, cluster.Namespace, name)
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      job.Name + "-pod",
+			Namespace: cluster.Namespace,
+			Labels: map[string]string{
+				"job-name":           job.Name,
+				batchv1.JobNameLabel: job.Name,
+			},
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "snapshot", Image: testSnapshotAgentImage}},
+		},
+	}
+	if err := h.client.Create(ctx, pod); err != nil {
+		t.Fatalf("creating the Pod of Job %s: %v", job.Name, err)
+	}
+	stored := h.storedSnapshot(snapshot)
+	stored.Annotations = map[string]string{etcdv1alpha1.EtcdSnapshotPruneAnnotation: "true"}
+	if err := h.client.Update(ctx, stored); err != nil {
+		t.Fatalf("annotating the EtcdSnapshot for prune: %v", err)
+	}
+	if err := h.client.Delete(ctx, stored); err != nil {
+		t.Fatalf("deleting the EtcdSnapshot: %v", err)
+	}
+
+	result := h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a prune waiting for the Job Pod to go should requeue")
+	}
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(job), &batchv1.Job{}); !apierrors.IsNotFound(err) {
+		t.Errorf("pruning should delete the Job first, got %v", err)
+	}
+	claim := snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	if !claim.DeletionTimestamp.IsZero() {
+		t.Error("pruning should not touch the claim while the Job Pod still exists")
+	}
+
+	// The Pod is gone: the claim is deleted, and releasing it as PVC
+	// protection does without the Pod lets the finalizer go.
+	if err := h.client.Delete(ctx, pod); err != nil {
+		t.Fatalf("deleting the Pod of Job %s: %v", job.Name, err)
+	}
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter == 0 {
+		t.Error("a prune waiting for the claim to go should requeue")
+	}
+	claim = snapshotClaimOf(t, h, cluster.Namespace, name+"-data")
+	if claim.DeletionTimestamp.IsZero() {
+		t.Error("pruning should delete the claim once the Job Pod is gone")
+	}
+	claim.Finalizers = nil
+	if err := h.client.Update(ctx, claim); err != nil {
+		t.Fatalf("releasing the claim: %v", err)
+	}
+	result = h.reconcileSnapshot(snapshot)
+	if result.RequeueAfter != 0 {
+		t.Errorf("a pruned snapshot should not requeue once its claim is gone, got %v", result.RequeueAfter)
+	}
+	err := h.client.Get(ctx, client.ObjectKeyFromObject(snapshot), &etcdv1alpha1.EtcdSnapshot{})
+	if !apierrors.IsNotFound(err) {
+		t.Errorf("the snapshot should be gone once its claim is gone, got %v", err)
 	}
 }
 

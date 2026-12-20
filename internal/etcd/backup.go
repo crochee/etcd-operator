@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,9 +30,11 @@ func (p *pass) reconcileBackup(ctx context.Context) (time.Duration, error) {
 		return 0, err
 	}
 	every := backup.Every.Duration
-	if err := p.createDueSnapshots(ctx, &snapshots, backup.Destination, every); err != nil {
+	created, err := p.createDueSnapshots(ctx, snapshots, backup.Destination, every)
+	if err != nil {
 		return 0, err
 	}
+	snapshots = append(snapshots, created...)
 	if err := p.pruneSnapshots(ctx, snapshots, int(*backup.Retention)); err != nil {
 		return 0, err
 	}
@@ -41,21 +42,23 @@ func (p *pass) reconcileBackup(ctx context.Context) (time.Duration, error) {
 }
 
 // createDueSnapshots creates the snapshot of every due member for the tick of
-// this pass, skipping the names that already exist. A failure for one member
-// does not stop the others; all failures are returned together.
-func (p *pass) createDueSnapshots(ctx context.Context, snapshots *[]etcdv1alpha1.EtcdSnapshot,
-	destination *etcdv1alpha1.EtcdSnapshotDestination, every time.Duration) error {
+// this pass, skipping the names that already exist, and returns the ones it
+// created. A failure for one member does not stop the others; all failures
+// are returned together.
+func (p *pass) createDueSnapshots(ctx context.Context, snapshots []etcdv1alpha1.EtcdSnapshot,
+	destination *etcdv1alpha1.EtcdSnapshotDestination, every time.Duration) ([]etcdv1alpha1.EtcdSnapshot, error) {
 	tick := p.now.Unix()
-	names := make(map[string]bool, len(*snapshots))
-	for i := range *snapshots {
-		names[(*snapshots)[i].Name] = true
+	names := make(map[string]bool, len(snapshots))
+	for i := range snapshots {
+		names[snapshots[i].Name] = true
 	}
+	var created []etcdv1alpha1.EtcdSnapshot
 	var errs []error
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() {
 			continue
 		}
-		latest := newestScheduledSnapshotOfMember(*snapshots, member.Name)
+		latest := newestScheduledSnapshotOfMember(snapshots, member.Name)
 		if latest != nil && p.now.Before(latest.CreationTimestamp.Add(every)) {
 			continue
 		}
@@ -78,9 +81,9 @@ func (p *pass) createDueSnapshots(ctx context.Context, snapshots *[]etcdv1alpha1
 			continue
 		}
 		names[name] = true
-		*snapshots = append(*snapshots, *snapshot)
+		created = append(created, *snapshot)
 	}
-	return errors.Join(errs...)
+	return created, errors.Join(errs...)
 }
 
 // nextBackupWait returns how long until the earliest member's next due time
@@ -142,11 +145,10 @@ func newestScheduledSnapshotOfMember(snapshots []etcdv1alpha1.EtcdSnapshot, memb
 	var latest *etcdv1alpha1.EtcdSnapshot
 	for i := range snapshots {
 		snapshot := &snapshots[i]
-		if snapshot.Spec.Member != member || snapshot.Labels[etcdv1alpha1.EtcdSnapshotScheduledLabel] != "true" {
+		if snapshot.Spec.Member != member || !scheduledSnapshot(snapshot) {
 			continue
 		}
-		if latest == nil || latest.CreationTimestamp.Before(&snapshot.CreationTimestamp) ||
-			(snapshot.CreationTimestamp.Equal(&latest.CreationTimestamp) && snapshot.Name > latest.Name) {
+		if latest == nil || newerSnapshot(snapshot, latest) {
 			latest = snapshot
 		}
 	}
@@ -168,37 +170,24 @@ func (p *pass) clusterSnapshots(ctx context.Context) ([]etcdv1alpha1.EtcdSnapsho
 	return snapshots, nil
 }
 
-// pruneSnapshots keeps the newest retention scheduled snapshots of each
-// member, marking every older one for pruning before deleting it. Snapshots
-// a user created by hand are never pruned, and a snapshot already being
-// deleted is left to the snapshot controller.
+// pruneSnapshots prunes, per member, the scheduled snapshots the retention
+// rule selects: see pruneCandidates. Snapshots a user created by hand and
+// snapshots already being deleted are never touched.
 func (p *pass) pruneSnapshots(ctx context.Context, snapshots []etcdv1alpha1.EtcdSnapshot, retention int) error {
-	byMember := map[string][]*etcdv1alpha1.EtcdSnapshot{}
+	members := map[string]bool{}
 	for i := range snapshots {
-		snapshot := &snapshots[i]
-		if snapshot.Labels[etcdv1alpha1.EtcdSnapshotScheduledLabel] != "true" || !snapshot.DeletionTimestamp.IsZero() {
-			continue
+		if scheduledSnapshot(&snapshots[i]) {
+			members[snapshots[i].Spec.Member] = true
 		}
-		byMember[snapshot.Spec.Member] = append(byMember[snapshot.Spec.Member], snapshot)
 	}
-	members := make([]string, 0, len(byMember))
-	for member := range byMember {
-		members = append(members, member)
+	names := make([]string, 0, len(members))
+	for member := range members {
+		names = append(names, member)
 	}
-	slices.Sort(members)
-	for _, member := range members {
-		group := byMember[member]
-		slices.SortFunc(group, func(a, b *etcdv1alpha1.EtcdSnapshot) int {
-			if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-				if a.CreationTimestamp.Before(&b.CreationTimestamp) {
-					return 1
-				}
-				return -1
-			}
-			return strings.Compare(b.Name, a.Name)
-		})
-		for i := retention; i < len(group); i++ {
-			if err := p.pruneSnapshot(ctx, group[i]); err != nil {
+	slices.Sort(names)
+	for _, member := range names {
+		for _, snapshot := range pruneCandidates(snapshots, member, retention) {
+			if err := p.pruneSnapshot(ctx, snapshot); err != nil {
 				return err
 			}
 		}

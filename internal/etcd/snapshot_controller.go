@@ -93,6 +93,13 @@ func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			return ctrl.Result{}, nil
 		}
 		if snap.Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" {
+			stopped, err := r.stopSnapshotJob(ctx, &snap)
+			if err != nil {
+				return ctrl.Result{}, fmt.Errorf("stopping the Job of EtcdSnapshot %s: %w", snap.Name, err)
+			}
+			if !stopped {
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
 			gone, err := r.pruneSnapshotData(ctx, &snap)
 			if err != nil {
 				return ctrl.Result{}, fmt.Errorf("pruning the data of EtcdSnapshot %s: %w", snap.Name, err)
@@ -255,8 +262,7 @@ func (r *EtcdSnapshotReconciler) earlierSnapshot(ctx context.Context,
 		if other.Name == snap.Name || other.Spec.Cluster != snap.Spec.Cluster || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
-		if other.Status.Phase == etcdv1alpha1.EtcdSnapshotPhaseSucceeded ||
-			other.Status.Phase == etcdv1alpha1.EtcdSnapshotPhaseFailed {
+		if snapshotFinished(other) {
 			continue
 		}
 		if !snapshotComesBefore(other, snap) {
@@ -311,15 +317,15 @@ func (r *EtcdSnapshotReconciler) convergeJob(ctx context.Context, snap *etcdv1al
 // would add the snapshot Pod to the etcd endpoints.
 func snapshotJobLabels(snap *etcdv1alpha1.EtcdSnapshot) map[string]string {
 	return map[string]string{
-		etcdv1alpha1.EtcdMemberLabel: snap.Spec.Member,
-		snapshotNameLabel:            snapshotLabelValue(snap.Name),
+		etcdv1alpha1.EtcdMemberLabel:   snap.Spec.Member,
+		etcdv1alpha1.EtcdSnapshotLabel: snapshotLabelValue(snap.Name),
 	}
 }
 
 func ownedJob(snap *etcdv1alpha1.EtcdSnapshot, job *batchv1.Job) (*batchv1.Job, error) {
 	controller := metav1.GetControllerOf(job)
 	if controller == nil || controller.UID != snap.UID ||
-		job.Labels[snapshotNameLabel] != snapshotLabelValue(snap.Name) ||
+		job.Labels[etcdv1alpha1.EtcdSnapshotLabel] != snapshotLabelValue(snap.Name) ||
 		job.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member {
 		return nil, fmt.Errorf("%w: job %s/%s exists and is not owned by EtcdSnapshot %s",
 			errSnapshotForeignObject, job.Namespace, job.Name, snap.Name)
@@ -369,11 +375,46 @@ func ownedClaim(snap *etcdv1alpha1.EtcdSnapshot, claim *corev1.PersistentVolumeC
 	}
 	if claim.Labels[etcdv1alpha1.EtcdClusterLabel] != snap.Spec.Cluster ||
 		claim.Labels[etcdv1alpha1.EtcdMemberLabel] != snap.Spec.Member ||
-		claim.Labels[snapshotNameLabel] != snapshotLabelValue(snap.Name) {
+		claim.Labels[etcdv1alpha1.EtcdSnapshotLabel] != snapshotLabelValue(snap.Name) {
 		return fmt.Errorf("%w: claim %s/%s exists and is not owned by EtcdSnapshot %s",
 			errSnapshotForeignObject, claim.Namespace, claim.Name, snap.Name)
 	}
 	return nil
+}
+
+// stopSnapshotJob deletes the Job of a snapshot being pruned and reports
+// whether it and its Pods are gone. Pruning must not race an agent that is
+// still writing: an in-flight streaming PUT would leave an orphan object,
+// and a claim a Pod still mounts cannot finish deleting.
+func (r *EtcdSnapshotReconciler) stopSnapshotJob(ctx context.Context, snap *etcdv1alpha1.EtcdSnapshot) (bool, error) {
+	jobName := snapshotJobName(snap.Name)
+	job := &batchv1.Job{}
+	err := r.Client.Get(ctx, client.ObjectKey{Namespace: snap.Namespace, Name: jobName}, job)
+	switch {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return false, fmt.Errorf("reading the Job of EtcdSnapshot %s: %w", snap.Name, err)
+	default:
+		if _, ownErr := ownedJob(snap, job); ownErr != nil {
+			if errors.Is(ownErr, errSnapshotForeignObject) {
+				// Another object's Job: leave it alone and prune the data.
+				return true, nil
+			}
+			return false, ownErr
+		}
+		if job.DeletionTimestamp.IsZero() {
+			propagation := client.PropagationPolicy(metav1.DeletePropagationBackground)
+			if err := r.Client.Delete(ctx, job, propagation); err != nil && !apierrors.IsNotFound(err) {
+				return false, fmt.Errorf("deleting the Job %s of EtcdSnapshot %s: %w", jobName, snap.Name, err)
+			}
+		}
+	}
+	pods := &corev1.PodList{}
+	if err := r.Client.List(ctx, pods, client.InNamespace(snap.Namespace),
+		client.MatchingLabels{batchv1.JobNameLabel: jobName}); err != nil {
+		return false, fmt.Errorf("listing the Pods of EtcdSnapshot %s: %w", snap.Name, err)
+	}
+	return len(pods.Items) == 0, nil
 }
 
 // pruneSnapshotData deletes the data of a snapshot that is being deleted with
@@ -697,11 +738,6 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 	return job, nil
 }
 
-// snapshotNameLabel names the EtcdSnapshot of a rendered object (its Job is
-// owned by one, its claim is not: the claim's data outlives the deletion of
-// the snapshot).
-const snapshotNameLabel = "etcd.crochee.io/snapshot"
-
 // SnapshotClaim returns the claim that holds the snapshot: <snapshot>-data,
 // of the size and storage class of the PVC destination. The EtcdSnapshot is
 // not its controller: deleting the snapshot without the prune annotation
@@ -716,9 +752,9 @@ func SnapshotClaim(snap *etcdv1alpha1.EtcdSnapshot) (*corev1.PersistentVolumeCla
 			Name:      SnapshotClaimName(snap.Name),
 			Namespace: snap.Namespace,
 			Labels: map[string]string{
-				etcdv1alpha1.EtcdClusterLabel: snap.Spec.Cluster,
-				etcdv1alpha1.EtcdMemberLabel:  snap.Spec.Member,
-				snapshotNameLabel:             snapshotLabelValue(snap.Name),
+				etcdv1alpha1.EtcdClusterLabel:  snap.Spec.Cluster,
+				etcdv1alpha1.EtcdMemberLabel:   snap.Spec.Member,
+				etcdv1alpha1.EtcdSnapshotLabel: snapshotLabelValue(snap.Name),
 			},
 		},
 		Spec: corev1.PersistentVolumeClaimSpec{

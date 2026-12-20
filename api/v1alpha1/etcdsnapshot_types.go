@@ -11,6 +11,12 @@ import (
 // user created by hand is never pruned.
 const EtcdSnapshotScheduledLabel = "etcd.crochee.io/scheduled"
 
+// EtcdSnapshotLabel marks the objects the operator renders for an
+// EtcdSnapshot — its Job, the Pod of that Job and its claim: its value is the
+// snapshot's name, or the derived Job name when the name is too long for a
+// label value. The EtcdSnapshot itself is named by metadata.name.
+const EtcdSnapshotLabel = "etcd.crochee.io/snapshot"
+
 // EtcdSnapshotFinalizer holds the deletion of an EtcdSnapshot until the data
 // it names is dealt with: an EtcdSnapshot deleted with the prune annotation
 // loses its S3 object or its claim first, and one deleted without it only

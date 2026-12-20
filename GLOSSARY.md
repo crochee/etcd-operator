@@ -101,11 +101,11 @@ _Avoid_: initial member, seed（单独使用）
 _Avoid_: snapshot seeding, learner snapshot
 
 **EtcdSnapshot**:
-`etcd.crochee.io` API 中的一个自定义资源，代表**一个成员的一份运行期快照**：`EtcdSnapshotReconciler` 为它建一个 Job，Job 跑 operator 镜像的 `snapshot-save` 子命令，从该成员自己的 client URL 流式读出快照并写到目标（`spec.destination` 恰好一个 `s3` 或 `pvc`，创建后不可变）；PVC 目标由 operator 新建 `<snapshot>-data`（带 cluster/member/snapshot 标签、不设 ownerRef，数据比 CR 活得久；不等 `Bound` 就建 Job），S3 目标流式 SigV4 PUT。同集群同一时刻只有一个快照在跑（其余 `Pending` + `AnotherSnapshotRunning`）。`status.location`（`s3://…` 或 `pvc://<claim>/snapshot.db`）记录留存位置；`EtcdSnapshotPhase` 为 `Pending`、`Running`、`Succeeded`、`Failed`（失败终态，不重试）。finalizer `etcd.crochee.io/snapshot-data` 在删除时生效：带 `etcd.crochee.io/prune=true` 时先删数据再放行，否则只放行 finalizer、数据保留；`etcd.crochee.io/scheduled=true` 标记备份调度生成的快照，按成员保留最近 `retention` 个。
+`etcd.crochee.io` API 中的一个自定义资源，代表**一个成员的一份运行期快照**：`EtcdSnapshotReconciler` 为它建一个 Job，Job 跑 operator 镜像的 `snapshot-save` 子命令，从该成员自己的 client URL 流式读出快照并写到目标（`spec.destination` 恰好一个 `s3` 或 `pvc`，创建后不可变）；PVC 目标由 operator 新建 `<snapshot>-data`（带 cluster/member/snapshot 标签、不设 ownerRef，数据比 CR 活得久；不等 `Bound` 就建 Job），S3 目标流式 SigV4 PUT。同集群同一时刻只有一个快照在跑（其余 `Pending` + `AnotherSnapshotRunning`）。`status.location`（`s3://…` 或 `pvc://<claim>/snapshot.db`）记录留存位置；`EtcdSnapshotPhase` 为 `Pending`、`Running`、`Succeeded`、`Failed`（失败终态，不重试）。finalizer `etcd.crochee.io/snapshot-data` 在删除时生效：带 `etcd.crochee.io/prune=true` 时先删该快照的 Job 并等其 Pod 消失，再删数据（S3 对象或 claim），最后放行，否则只放行 finalizer、数据保留；`etcd.crochee.io/scheduled=true` 标记备份调度生成的快照，按成员保留最近 `retention` 个。
 _Avoid_: backup CR（泛称时）, etcd backup job
 
 **Backup schedule**:
-`EtcdCluster.spec.backup`（`every`、`retention`、`destination`，三者全有或全无）：`EtcdClusterReconciler` 在未 `paused`、未删除时到期为每个成员建一个 `scheduled=true` 的 `EtcdSnapshot`（名字 `<cluster>-<member>-<tick unix 秒>`），并按成员保留最近 `retention` 个，超出的先打 `etcd.crochee.io/prune=true` 再删除；手工 CR 不被剪。
+`EtcdCluster.spec.backup`（`every`、`retention`、`destination`，三者全有或全无）：`EtcdClusterReconciler` 在未 `paused`、未删除时到期为每个成员建一个 `scheduled=true` 的 `EtcdSnapshot`（名字 `<cluster>-<member>-<tick unix 秒>`），并按成员保留最近 `retention` 个 `Succeeded` 快照：超出的 `Succeeded` 和已有更新 scheduled 快照的 `Failed` 快照先打 `etcd.crochee.io/prune=true` 再删除（每个成员最新那份 scheduled 快照即使 `Failed` 也保留到下一个 tick：下一次到期时间由它的创建时间推算）；`Pending`、`Running` 等未完成（含尚未观测）的快照不剪也不计入预算；手工 CR 不被剪。
 _Avoid_: cron, snapshot policy
 
 **ClusterID latch**:

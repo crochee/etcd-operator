@@ -50,14 +50,20 @@ operator 不在进程里执行 `etcdctl`，也挂不了 PVC。新增 `EtcdSnapsh
   一个 `etcd.crochee.io/scheduled=true` 的 `EtcdSnapshot`，名字
   `<cluster>-<member>-<tick 的 unix 秒>`（已存在则跳过），ownerRef 指向集群；pass 结束把
   `RequeueAfter` 收敛到下一个 due。
-- **按成员保留与剪枝**：每个成员只数 scheduled 快照，按创建时间倒序保留最近 `retention` 个；
-  超出的先 patch `etcd.crochee.io/prune=true` 再删除。手工建的 CR 永不被剪。
+- **按成员保留与剪枝**：每个成员只为 `Succeeded` 的 scheduled 快照计数，按创建时间倒序保留最近
+  `retention` 个；超出的 `Succeeded` 与已有更新 scheduled 快照的 `Failed` 快照先 patch
+  `etcd.crochee.io/prune=true` 再删除。每个成员最新一份 scheduled 快照即使 `Failed` 也保留到
+  下一个 tick：到期时间由「最新 scheduled 快照创建时间 + `every`」推算，剪掉它会让该成员立即
+  再次到期、按 requeue 节奏反复重试。`Pending`、`Running` 等未完成（含尚未观测）的快照不剪、
+  不占预算：删一个还在写的快照会丢掉备份，PVC 目标上还会让挂载中的 claim 删不掉（Job 拥有者
+  finalizer 等 claim 消失、claim 等 Pod 停、Pod 等 Job 删，死锁）。手工建的 CR 永不被剪。
 - **finalizer 顺序与用户删除保留数据**：finalizer `etcd.crochee.io/snapshot-data` 在外部数据
-  存在前加；删除中若带 `etcd.crochee.io/prune=true`，先删 S3 对象或删 PVC（claim 仍在终止就
-  保留 finalizer 并 requeue），确认数据没了才放行 finalizer；用户手工删除不带该 annotation
-  时只释放 finalizer，**不碰数据**，`status.location` 是留存定位信息。删除 `EtcdCluster` 时
-  它拥有的 scheduled `EtcdSnapshot` 与 Job 随 ownerRef 级联回收，S3 对象保留；PVC 不设
-  ownerRef，数据只由显式 prune 或 retention 回收。
+  存在前加；删除中若带 `etcd.crochee.io/prune=true`，先删该快照的 Job 并等它的 Pod 都消失
+  （Pod 还在写时删数据会与流式 PUT 竞态留下孤儿对象，挂载中的 claim 也删不掉），再删 S3 对象
+  或删 PVC（claim 仍在终止就保留 finalizer 并 requeue），确认数据没了才放行 finalizer；用户
+  手工删除不带该 annotation 时只释放 finalizer，**不碰数据**，`status.location` 是留存定位
+  信息。删除 `EtcdCluster` 时它拥有的 scheduled `EtcdSnapshot` 与 Job 随 ownerRef 级联回收，
+  S3 对象保留；PVC 不设 ownerRef，数据只由显式 prune 或 retention 回收。
 - **恢复路径不变**：仍只有 bootstrap 的 `spec.snapshot.s3`；本特性不提供从 `EtcdSnapshot` 恢复。
 
 ## Considered Options

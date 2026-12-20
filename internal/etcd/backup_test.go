@@ -96,6 +96,17 @@ func createBackupSnapshot(t *testing.T, h *harness, cluster *etcdv1alpha1.EtcdCl
 	return h.storedSnapshot(snapshot)
 }
 
+// setSnapshotPhase stores phase in the status of snapshot.
+func setSnapshotPhase(t *testing.T, h *harness, snapshot *etcdv1alpha1.EtcdSnapshot,
+	phase etcdv1alpha1.EtcdSnapshotPhase) {
+	t.Helper()
+	stored := h.storedSnapshot(snapshot)
+	stored.Status.Phase = phase
+	if err := h.client.Status().Update(context.Background(), stored); err != nil {
+		t.Fatalf("setting the phase of EtcdSnapshot %s: %v", snapshot.Name, err)
+	}
+}
+
 // latestScheduledCreation returns the creation time of the newest scheduled
 // snapshot of the cluster.
 func latestScheduledCreation(t *testing.T, h *harness, cluster *etcdv1alpha1.EtcdCluster) time.Time {
@@ -286,13 +297,15 @@ func TestBackupRetentionPrunesOldestScheduledSnapshotsPerMember(t *testing.T) {
 	var east0 []string
 	for i := 1; i <= 4; i++ {
 		name := fmt.Sprintf("%s-0-%d", cluster.Name, i)
-		createBackupSnapshot(t, h, cluster, name, "east-0", true, true)
+		snapshot := createBackupSnapshot(t, h, cluster, name, "east-0", true, true)
+		setSnapshotPhase(t, h, snapshot, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
 		east0 = append(east0, name)
 	}
 	var east9 []string
 	for i := 1; i <= 2; i++ {
 		name := fmt.Sprintf("%s-9-%d", cluster.Name, i)
-		createBackupSnapshot(t, h, cluster, name, "east-9", true, true)
+		snapshot := createBackupSnapshot(t, h, cluster, name, "east-9", true, true)
+		setSnapshotPhase(t, h, snapshot, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
 		east9 = append(east9, name)
 	}
 	manualName := cluster.Name + "-manual"
@@ -331,6 +344,89 @@ func TestBackupRetentionPrunesOldestScheduledSnapshotsPerMember(t *testing.T) {
 			t.Errorf("snapshot %s of another member should be kept by its own retention, got deletionTimestamp %v annotations %v",
 				name, snapshot.DeletionTimestamp, snapshot.Annotations)
 		}
+	}
+}
+
+// Retention only counts Succeeded scheduled snapshots: a Failed one is pruned
+// right away, and a snapshot still in flight is neither pruned nor counted.
+func TestBackupRetentionPrunesOnlyFinishedSnapshots(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 1))
+
+	// Names order snapshots created in the same second: the higher name is newer.
+	succeededOld := createBackupSnapshot(t, h, cluster, "east-0-a-succeeded", "east-0", true, true)
+	succeededNew := createBackupSnapshot(t, h, cluster, "east-0-b-succeeded", "east-0", true, true)
+	running := createBackupSnapshot(t, h, cluster, "east-0-c-running", "east-0", true, true)
+	failed := createBackupSnapshot(t, h, cluster, "east-0-d-failed", "east-0", true, true)
+	pending := createBackupSnapshot(t, h, cluster, "east-0-e-pending", "east-0", true, true)
+	setSnapshotPhase(t, h, succeededOld, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
+	setSnapshotPhase(t, h, succeededNew, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
+	setSnapshotPhase(t, h, running, etcdv1alpha1.EtcdSnapshotPhaseRunning)
+	setSnapshotPhase(t, h, failed, etcdv1alpha1.EtcdSnapshotPhaseFailed)
+	setSnapshotPhase(t, h, pending, etcdv1alpha1.EtcdSnapshotPhasePending)
+
+	h.now = latestScheduledCreation(t, h, cluster)
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+
+	stored := map[string]etcdv1alpha1.EtcdSnapshot{}
+	for _, snapshot := range snapshotsOf(t, h, cluster) {
+		stored[snapshot.Name] = snapshot
+	}
+	for _, name := range []string{succeededOld.Name, failed.Name} {
+		snapshot := stored[name]
+		if snapshot.Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] != "true" || snapshot.DeletionTimestamp.IsZero() {
+			t.Errorf("snapshot %s should be marked for pruning and deleted, got annotations %v deletionTimestamp %v",
+				name, snapshot.Annotations, snapshot.DeletionTimestamp)
+		}
+	}
+	for _, name := range []string{succeededNew.Name, running.Name, pending.Name} {
+		snapshot := stored[name]
+		if snapshot.Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" || !snapshot.DeletionTimestamp.IsZero() {
+			t.Errorf("snapshot %s should be kept, got annotations %v deletionTimestamp %v",
+				name, snapshot.Annotations, snapshot.DeletionTimestamp)
+		}
+	}
+}
+
+// A Failed snapshot does not count toward retention, but the newest scheduled
+// snapshot of a member stays until a newer tick exists: the schedule derives
+// its next due time from it, so pruning it at once would make the member due
+// again immediately.
+func TestBackupScheduleKeepsTheNewestFailedSnapshotUntilNextTick(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 1))
+	h.now = time.Now().UTC()
+	h.reconcile(cluster)
+	snapshots := snapshotsOf(t, h, cluster)
+	if len(snapshots) != 1 {
+		t.Fatalf("a due backup should create one snapshot, got %v", snapshotNames(snapshots))
+	}
+	failed := snapshots[0]
+	setSnapshotPhase(t, h, &failed, etcdv1alpha1.EtcdSnapshotPhaseFailed)
+	latest := latestScheduledCreation(t, h, cluster)
+
+	h.now = latest.Add(30 * time.Minute)
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	remaining := snapshotsOf(t, h, cluster)
+	if len(remaining) != 1 || remaining[0].Name != failed.Name {
+		t.Fatalf("the newest Failed snapshot should stay until the next tick, got %v", snapshotNames(remaining))
+	}
+	if remaining[0].Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" || !remaining[0].DeletionTimestamp.IsZero() {
+		t.Errorf("the newest Failed snapshot should not be pruned, got annotations %v deletionTimestamp %v",
+			remaining[0].Annotations, remaining[0].DeletionTimestamp)
+	}
+
+	h.now = latest.Add(time.Hour)
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	after := snapshotsOf(t, h, cluster)
+	if len(after) != 1 || after[0].Name == failed.Name {
+		t.Fatalf("the next tick should replace the old Failed snapshot with a new one, got %v", snapshotNames(after))
+	}
+	if after[0].Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" || !after[0].DeletionTimestamp.IsZero() {
+		t.Errorf("the new in-flight snapshot should not be pruned, got annotations %v deletionTimestamp %v",
+			after[0].Annotations, after[0].DeletionTimestamp)
 	}
 }
 
