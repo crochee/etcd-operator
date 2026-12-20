@@ -397,3 +397,131 @@ func TestMemberRemovalRemovesListedViewByMemberID(t *testing.T) {
 		t.Errorf("the status view should drop east-1 by member ID, got %v", status)
 	}
 }
+
+// A stop takes the member out without touching etcd: the EtcdMember is marked
+// removed, deleted with foreground propagation, and dropped from both
+// membership views.
+func TestMemberRemovalStopNeverCallsEtcdMarksDeletesAndUpdatesViews(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeProtocol()
+	survivor := Member{ID: 101, Name: "east-0", PeerURL: "https://east-0:2380", ClientURL: "https://east-0:2379", Ready: true}
+	victim := Member{ID: 102, Name: "east-1", PeerURL: "https://east-1:2380", ClientURL: "https://east-1:2379", Ready: true}
+	fake.members = []Member{survivor, victim}
+	listed := slices.Clone(fake.members)
+	status := []etcdv1alpha1.EtcdClusterMember{
+		{Name: "east-0", MemberID: "101", State: etcdv1alpha1.EtcdMemberVoter, Ready: true},
+		{Name: "east-1", MemberID: "102", State: etcdv1alpha1.EtcdMemberVoter, Ready: true},
+	}
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: "etcd-system"}}
+	c, order, deletes := removalClient(t, member)
+	stored := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), stored); err != nil {
+		t.Fatalf("reading the EtcdMember: %v", err)
+	}
+
+	m := removalFor(t, fake, c, &listed, &status, order)
+	if err := m.Stop(ctx, removalTargetOfMember(stored, &listed[1])); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if len(fake.dials) != 0 || len(fake.calls) != 0 {
+		t.Errorf("a stop should not dial or call etcd, got dials %v and calls %v", fake.dials, fake.calls)
+	}
+	if want := []string{"patch", "delete"}; !slices.Equal(*order, want) {
+		t.Errorf("stop order: want %v, got %v", want, *order)
+	}
+	if len(*deletes) != 1 {
+		t.Fatalf("the member should be deleted once, got %v", *deletes)
+	}
+	if (*deletes)[0].annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
+		t.Errorf("the member should be marked removed before deletion, got annotations %v", (*deletes)[0].annotations)
+	}
+	if (*deletes)[0].propagation != metav1.DeletePropagationForeground {
+		t.Errorf("the member should be deleted with foreground propagation, got %q", (*deletes)[0].propagation)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), &etcdv1alpha1.EtcdMember{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the EtcdMember should be deleted, got %v", err)
+	}
+	if len(listed) != 1 || listed[0].ID != 101 {
+		t.Errorf("the listed view should drop member 102, got %v", listed)
+	}
+	if len(status) != 1 || status[0].Name != "east-0" {
+		t.Errorf("the status view should drop east-1, got %v", status)
+	}
+}
+
+// An EtcdMember already being deleted is marked removed by a stop but not
+// deleted again: its finalizer and the member controller finish the cleanup.
+func TestMemberRemovalStopAlreadyDeletingIsNotDeleted(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeProtocol()
+	listed := []Member{}
+	status := []etcdv1alpha1.EtcdClusterMember{
+		{Name: "east-1", MemberID: "102", State: etcdv1alpha1.EtcdMemberVoter, Ready: false},
+	}
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{
+		Name: "east-1", Namespace: "etcd-system", Finalizers: []string{etcdv1alpha1.EtcdMemberFinalizer},
+	}}
+	c, order, deletes := removalClient(t, member)
+	if err := c.Delete(ctx, member); err != nil {
+		t.Fatalf("starting the member deletion: %v", err)
+	}
+	stored := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), stored); err != nil {
+		t.Fatalf("reading the terminating EtcdMember: %v", err)
+	}
+	*order, *deletes = nil, nil
+
+	m := removalFor(t, fake, c, &listed, &status, order)
+	if err := m.Stop(ctx, removalTargetOfMember(stored, nil)); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if len(fake.dials) != 0 || len(fake.calls) != 0 {
+		t.Errorf("a stop should not dial or call etcd, got dials %v and calls %v", fake.dials, fake.calls)
+	}
+	if want := []string{"patch"}; !slices.Equal(*order, want) {
+		t.Errorf("a deleting member should only be marked, want %v, got %v", want, *order)
+	}
+	if len(*deletes) != 0 {
+		t.Errorf("a deleting member must not be deleted again, got %v", *deletes)
+	}
+	got := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), got); err != nil {
+		t.Fatalf("the deleting member should remain: %v", err)
+	}
+	if got.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
+		t.Error("the deleting member should be marked removed")
+	}
+	if len(status) != 0 {
+		t.Errorf("the status view should drop the member, got %v", status)
+	}
+}
+
+// A stop without membership views (the EtcdCluster deletion path has no pass
+// views) still marks and deletes the member and tolerates the nil views.
+func TestMemberRemovalStopToleratesNilViews(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeProtocol()
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: "etcd-system"}}
+	c, order, deletes := removalClient(t, member)
+	stored := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), stored); err != nil {
+		t.Fatalf("reading the EtcdMember: %v", err)
+	}
+
+	m := removalFor(t, fake, c, nil, nil, order)
+	if err := m.Stop(ctx, removalTargetOfMember(stored, nil)); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if len(fake.dials) != 0 || len(fake.calls) != 0 {
+		t.Errorf("a stop should not dial or call etcd, got dials %v and calls %v", fake.dials, fake.calls)
+	}
+	if want := []string{"patch", "delete"}; !slices.Equal(*order, want) {
+		t.Errorf("stop order: want %v, got %v", want, *order)
+	}
+	if len(*deletes) != 1 || (*deletes)[0].propagation != metav1.DeletePropagationForeground {
+		t.Errorf("the member should be foreground-deleted, got %v", *deletes)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), &etcdv1alpha1.EtcdMember{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the EtcdMember should be deleted, got %v", err)
+	}
+}
