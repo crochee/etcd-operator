@@ -36,6 +36,7 @@ type pass struct {
 	block *upgradeBlock
 
 	protocol      Protocol
+	endpoints     []string
 	listed        []Member
 	live          bool
 	liveErr       error
@@ -328,6 +329,7 @@ func (p *pass) refresh(ctx context.Context) {
 		}
 		endpoints = append(endpoints, ClientURL(p.cluster, member.Name))
 	}
+	p.endpoints = endpoints
 	if len(endpoints) == 0 {
 		return
 	}
@@ -553,28 +555,7 @@ func (p *pass) ensurePDB(ctx context.Context) error {
 }
 
 // moveLeader transfers leadership away from victim, best-effort, before the
-// member is removed or restarted: a failed transfer is left to the Raft
-// election that follows.
+// member is removed or restarted.
 func (p *pass) moveLeader(ctx context.Context, listed []Member, victim Member) {
-	if !victim.Leader || victim.ClientURL == "" {
-		return
-	}
-	target, ok := leaderCandidate(listed, victim.ID)
-	if !ok {
-		return
-	}
-	protocol, err := p.r.Dial(ctx, []string{victim.ClientURL}, p.identity)
-	if err != nil {
-		ctrl.LoggerFrom(ctx).V(1).Info("could not dial the leader to move leadership", "member", victim.Name, "error", err)
-		return
-	}
-	defer func() {
-		// Closing failure leaves nothing a retry fixes.
-		_ = protocol.Close()
-	}()
-	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-	defer cancel()
-	if err := protocol.MoveLeader(protocolCtx, target.ID); err != nil {
-		ctrl.LoggerFrom(ctx).V(1).Info("moving leadership failed; an election follows", "from", victim.Name, "to", target.Name, "error", err)
-	}
+	moveLeader(ctx, p.r.Dial, p.identity, listed, victim)
 }

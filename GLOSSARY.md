@@ -64,6 +64,10 @@ _Avoid_: quorum check（泛称时）
 缩容选中的成员：ordinal 最高且移除后仍不破 quorum 的那个；若它是 leader，先 best-effort `MoveLeader` 到最低 ordinal 的健康 voter。目标为 0 的最后一步不走普通 victim：最后一个受管成员先保留其 data claim 再以停止代替 `MemberRemove`（见 **Scale to zero**）。
 _Avoid_: victim（泛称时）
 
+**Member removal**:
+把成员从集群里移出的过程：先做 **Quorum precheck**，被移除者是 leader 时先 best-effort `MoveLeader`，再对 etcd 做 `MemberRemove`，然后给 `EtcdMember` 打已移出标记，最后以 foreground 删除它，由成员控制器删除 Pod 与 claim 并释放 finalizer；数据永远在成员离开 etcd 之后才删。缩容到 0 的最后成员、删除 `EtcdCluster` 与 **Accept-empty confirmation** 不走协议 `MemberRemove`，直接标记并停止（见 **Scale to zero**）；etcd 里没有被 `EtcdMember` 代表的成员（ghost）同样按此移除但无 CR 可删。
+_Avoid_: member deletion, member stop（泛称时）, removal protocol（泛称时）
+
 **Scale to zero**:
 把 `spec.replicas` 设为 0 的缩容：`replicas: 0` 合法（0 或奇数 0/1/3/5/7），没有成员运行；最后一个 operator 管理的成员先把自己的 `data` claim 改挂给 `EtcdCluster` 并打保留标记，下一轮不经协议 `MemberRemove` 直接停止（etcd 拒绝移除最后一个 voter），成员控制器清理它的 Pod 与其余 claim、跳过保留 claim；集群报 `Ready=False`、reason `ScaledToZero`，`status.retainedDataClaim` 记下保留的 claim。再扩容时按原成员名在保留 claim 上起 Pod（WAL 原样恢复旧 cluster ID 与数据，不调 `MemberAddAsLearner`），其余 ordinal 走 learner 先行；手工成员不被删除、不触发保留，3→1 等普通缩容不保留。
 _Avoid_: shutdown, stop cluster（泛称时）
