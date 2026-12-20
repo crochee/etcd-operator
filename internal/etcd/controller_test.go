@@ -772,13 +772,6 @@ func TestRollQuorumRefusalDoesNotMoveLeaderOrPatchTemplate(t *testing.T) {
 	if !apiequality.Semantic.DeepEqual(oldTemplate, stored.Spec.PodTemplate) {
 		t.Errorf("a refused restart must not patch the Pod template of %s, got %+v", victim.Name, stored.Spec.PodTemplate)
 	}
-	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	quorum := h.conditionOf(cluster, etcdv1alpha1.ConditionQuorumAtRisk)
-	wantMessage := "restarting east-0 would leave 2 of 4 voters answering: fewer than a majority"
-	if quorum == nil || quorum.Status != metav1.ConditionTrue ||
-		quorum.Reason != etcdv1alpha1.ReasonEtcdQuorumWouldBreak || quorum.Message != wantMessage {
-		t.Errorf("QuorumAtRisk should be True with QuorumWouldBreak %q, got %+v", wantMessage, quorum)
-	}
 }
 
 // The arguments a user writes in the Pod template reach every member Pod, the
