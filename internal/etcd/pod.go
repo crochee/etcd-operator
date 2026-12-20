@@ -1,9 +1,6 @@
 package etcd
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -55,13 +52,12 @@ const (
 )
 
 // PodSpec is what MemberPod adds to the Pod template of its EtcdMember: the
-// member's place in the cluster, the hash of what the Pod was made from, the
-// role the Pod is labelled with, and the restore seed, when the member is the
-// seed of a cluster bootstrapped from a snapshot.
+// member's place in the cluster, the role the Pod is labelled with, and the
+// restore seed, when the member is the seed of a cluster bootstrapped from a
+// snapshot.
 type PodSpec struct {
 	Bootstrap bool
 	Members   []Member
-	Hash      string
 	Role      string       // EtcdRoleVoter or EtcdRoleLearner
 	Restore   *SeedRestore // non-nil only for the seed at bootstrap restore
 }
@@ -128,37 +124,6 @@ func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemp
 	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, certificateMounts())
 	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, certificateVolumes(cluster))
 	return out, nil
-}
-
-// memberTemplate returns the Pod template of a member: the template its spec
-// carries with what the etcd protocol requires overlaid, the etcd args of the
-// cluster's Pod template under the member's own args, and the certificate
-// volumes of the member pointing at the member's own Secrets.
-func memberTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
-	template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
-	clusterArgs, err := clusterTemplateArgs(cluster)
-	if err != nil {
-		return nil, err
-	}
-	out, err := overlayTemplate(cluster, template, clusterArgs)
-	if err != nil {
-		return nil, err
-	}
-	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, memberCertificateVolumes(cluster, member.Name))
-	return out, nil
-}
-
-// clusterTemplateArgs returns the etcd container arguments the user wrote in
-// the Pod template of the cluster.
-func clusterTemplateArgs(cluster *etcdv1alpha1.EtcdCluster) ([]string, error) {
-	if cluster.Spec.PodTemplate == nil {
-		return nil, fmt.Errorf("the Pod template of EtcdCluster %s is missing", cluster.Name)
-	}
-	etcd, ok := etcdContainerIn(&cluster.Spec.PodTemplate.Spec)
-	if !ok {
-		return nil, fmt.Errorf("the Pod template of EtcdCluster %s has no container named %s", cluster.Name, etcdContainerName)
-	}
-	return slices.Clone(etcd.Args), nil
 }
 
 // ensureVolumes lays the required volumes over the template's: a required
@@ -331,7 +296,7 @@ func validateMemberTemplates(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv
 			member.Spec.PodTemplate == nil {
 			continue
 		}
-		_, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
+		_, err := effectiveMemberTemplate(cluster, member, member.Spec.PodTemplate)
 		if err == nil {
 			continue
 		}
@@ -539,26 +504,23 @@ func initialCluster(cluster *etcdv1alpha1.EtcdCluster, member string, members []
 	return strings.Join(pairs, ",")
 }
 
-// MemberPod returns the Pod of a member: the Pod template the member carries
-// in its own spec, with the member's identity and its claim, annotated with
-// the hash of what it was made from. bootstrap says whether the member forms
-// the cluster; members is what etcd lists as it starts. A seed restoring from
-// a snapshot gets the restore init containers ahead of its etcd container.
-func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
-	template, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
-	if err != nil {
-		return nil, fmt.Errorf("the Pod of member %s: %w", member.Name, err)
-	}
+// MemberPod returns the Pod of a member: the effective template of state,
+// with the member's identity and its claim, annotated with the Pod hash of
+// state. bootstrap says whether the member forms the cluster; members is what
+// etcd lists as it starts. A seed restoring from a snapshot gets the restore
+// init containers ahead of its etcd container.
+func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, state memberPodState,
+	spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
+	// The member is named and hosted as its name under the headless Service:
+	// that is where the others reach it.
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:        member.Name,
 			Namespace:   member.Namespace,
-			Labels:      maps.Clone(template.Labels),
-			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: spec.Hash},
+			Labels:      maps.Clone(state.Template.Labels),
+			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: state.PodHash},
 		},
-		// The member is named and hosted as its name under the headless Service:
-		// that is where the others reach it.
-		Spec: *template.Spec.DeepCopy(),
+		Spec: *state.Template.Spec.DeepCopy(),
 	}
 	if pod.Labels == nil {
 		pod.Labels = map[string]string{}
@@ -684,40 +646,4 @@ func MemberClaim(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMem
 		return nil, fmt.Errorf("the claim of member %s: %w", member.Name, err)
 	}
 	return claim, nil
-}
-
-// TemplateHash returns the hash a member Pod is annotated with: the sha256 of
-// the Pod template, as its JSON encoding, and of the data of every Secret the
-// Pod mounts, each accounted of by name and key in order and by the bytes
-// themselves. It is by the bytes and not by the resourceVersion of a Secret
-// that it counts, so that a Secret touched with nothing changed hashes the
-// same, and a renewed certificate does not.
-func TemplateHash(template *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret, trustBundle map[string]string) string {
-	h := sha256.New()
-	// feed writes to the hash; the write of a hash never fails.
-	feed := func(format string, args ...any) {
-		_, _ = fmt.Fprintf(h, format, args...) // a hash.Hash takes every write
-	}
-	encoded, err := json.Marshal(template)
-	if err != nil {
-		// encoding/json refuses a channel, a func or a cyclic value, none of
-		// which a PodTemplateSpec holds; should one ever appear, it must not
-		// hash as the empty template.
-		feed("unencodable template: %v", err)
-	} else {
-		feed("template=%d:%s", len(encoded), encoded)
-	}
-	for _, name := range slices.Sorted(maps.Keys(secrets)) {
-		feed("secret %s:", name)
-		data := secrets[name].Data
-		for _, key := range slices.Sorted(maps.Keys(data)) {
-			feed("%s=%d:%s", key, len(data[key]), data[key])
-		}
-	}
-	// The trust bundle is a ConfigMap the members mount the same way: a CA
-	// added to or removed from it rolls them, one at a time.
-	for _, key := range slices.Sorted(maps.Keys(trustBundle)) {
-		feed("configmap %s=%d:%s", key, len(trustBundle[key]), trustBundle[key])
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }

@@ -740,7 +740,6 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 // the template its user gave it and is restarted only when its own template,
 // the Secrets and the trust bundle no longer hash to what its Pod carries.
 func (p *pass) roll(ctx context.Context) (bool, stage, error) {
-	desired := templateVersion(p.template, p.cluster.Spec.Version)
 	stale := map[uint64]bool{}
 	inFlight := ""
 	for _, entry := range p.listed {
@@ -775,7 +774,7 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
-			if upgradeCompatible(desired, templateVersion(member.Spec.PodTemplate, p.cluster.Spec.Version)) {
+			if memberVersion(p.cluster, member, p.template).compatible {
 				stale[entry.ID] = true
 			}
 		}
@@ -1093,7 +1092,7 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 			pod := &corev1.Pod{}
 			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
 			case err == nil:
-				hash, hashErr := p.templateHash(ctx, member, p.template)
+				hash, hashErr := p.memberPodHash(ctx, member, p.template)
 				if hashErr != nil {
 					return true, stage{}, hashErr
 				}

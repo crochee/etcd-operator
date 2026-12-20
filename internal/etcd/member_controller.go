@@ -126,16 +126,15 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if !ok {
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
-	template, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
-	if err != nil {
-		// The cluster controller reports an invalid template on the cluster.
-		return ctrl.Result{}, nil
-	}
 	bundle, err := readTrustBundle(ctx, r.Client, cluster)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	hash := TemplateHash(template, secrets, bundle)
+	state, err := memberPodStateOf(cluster, member, member.Spec.PodTemplate, secrets, bundle)
+	if err != nil {
+		// The cluster controller reports an invalid template on the cluster.
+		return ctrl.Result{}, nil
+	}
 
 	// The claims first, one per claim template. A member etcd listed before
 	// (its status carries the member ID) that lost a claim lost its data: the
@@ -214,10 +213,10 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
-		if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
+		if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != state.PodHash {
 			// A stale Pod is restarted only when the cluster controller let
 			// this member reach the hash: a roll moves one member at a time.
-			if member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] != hash {
+			if member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] != state.PodHash {
 				return ctrl.Result{RequeueAfter: memberRequeue}, nil
 			}
 			if err := r.restartPod(ctx, member, pod, eventMemberRestarted,
@@ -241,7 +240,6 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	podSpec := PodSpec{
 		Bootstrap: bootstrap,
 		Members:   membersFromStatus(cluster, cluster.Status.Members),
-		Hash:      hash,
 		Role:      memberRole(cluster, member),
 	}
 	if bootstrap && cluster.Spec.Snapshot != nil && cluster.Status.ClusterID == "" {
@@ -264,7 +262,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		}
 		podSpec.Restore = restore
 	}
-	created, err := MemberPod(cluster, member, podSpec, r.Scheme)
+	created, err := MemberPod(cluster, member, state, podSpec, r.Scheme)
 	if err != nil {
 		return ctrl.Result{}, &permanentError{err: err}
 	}

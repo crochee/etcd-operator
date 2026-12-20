@@ -27,11 +27,11 @@ func memberPodTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alph
 	if member.Spec.PodTemplate == nil {
 		return "", false
 	}
-	built, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
+	built, err := effectiveMemberTemplate(cluster, member, member.Spec.PodTemplate)
 	if err != nil {
 		return "", false
 	}
-	return TemplateHash(built, nil, nil), true
+	return templateHash(built), true
 }
 
 // neverReadyOnTemplate reports whether the member has not answered the etcd
@@ -103,8 +103,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 		if apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) {
 			return false, stage{}, nil
 		}
-		if !upgradeCompatible(templateVersion(p.template, p.cluster.Spec.Version),
-			templateVersion(member.Spec.PodTemplate, p.cluster.Spec.Version)) {
+		if !memberVersion(p.cluster, member, p.template).compatible {
 			return false, stage{}, nil
 		}
 		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {

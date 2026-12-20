@@ -279,12 +279,12 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
-// templateHash returns what a Pod of member built from template is annotated
+// memberPodHash returns what a Pod of member built from template is annotated
 // with: the template with what the etcd protocol requires overlaid, the peer,
 // server and admin Secrets and the trust bundle.
-func (p *pass) templateHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
+func (p *pass) memberPodHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (string, error) {
-	built, err := memberTemplate(p.cluster, member, template)
+	built, err := effectiveMemberTemplate(p.cluster, member, template)
 	if err != nil {
 		return "", err
 	}
@@ -295,13 +295,13 @@ func (p *pass) templateHash(ctx context.Context, member *etcdv1alpha1.EtcdMember
 	if !ok {
 		return "", fmt.Errorf("the certificates of EtcdMember %s are not issued yet", member.Name)
 	}
-	return TemplateHash(built, secrets, p.trustBundle), nil
+	return podHash(built, secrets, p.trustBundle), nil
 }
 
 // memberHash returns what a Pod built from the template in the spec of member
 // is annotated with.
 func (p *pass) memberHash(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, error) {
-	return p.templateHash(ctx, member, member.Spec.PodTemplate)
+	return p.memberPodHash(ctx, member, member.Spec.PodTemplate)
 }
 
 // loadTrustBundle reads the trust bundle ConfigMap the members mount.
