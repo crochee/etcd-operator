@@ -259,14 +259,10 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	if !slices.Contains(cluster.Finalizers, etcdv1alpha1.EtcdClusterFinalizer) {
 		return ctrl.Result{}, nil
 	}
+	removal := &memberRemoval{client: r.Client}
 	for _, member := range members {
-		if err := markMemberRemoved(ctx, r.Client, member); err != nil {
+		if err := removal.Stop(ctx, removalTargetOfMember(member, nil)); err != nil {
 			return ctrl.Result{}, err
-		}
-		if member.DeletionTimestamp.IsZero() {
-			if err := deleteForeground(ctx, r.Client, member); err != nil {
-				return ctrl.Result{}, err
-			}
 		}
 	}
 	if len(members) > 0 {

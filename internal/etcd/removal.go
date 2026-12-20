@@ -118,17 +118,39 @@ func (m *memberRemoval) Remove(ctx context.Context, target removalTarget) (remov
 		}
 	}
 	if target.member != nil {
-		if err := markMemberRemoved(ctx, m.client, target.member); err != nil {
+		if err := m.markAndDelete(ctx, target.member); err != nil {
 			return removalResult{}, err
-		}
-		if target.member.DeletionTimestamp.IsZero() {
-			if err := deleteForeground(ctx, m.client, target.member); err != nil {
-				return removalResult{}, err
-			}
 		}
 	}
 	m.removeFromViews(target)
 	return removalResult{outcome: removalDone}, nil
+}
+
+// Stop takes target out of the cluster without asking etcd: the EtcdMember is
+// marked removed and, unless it is already being deleted, foreground-deleted;
+// both membership views drop it when they are supplied. It is the path of a
+// cluster scaled to zero, of an accepted empty cluster and of a deleting
+// EtcdCluster.
+func (m *memberRemoval) Stop(ctx context.Context, target removalTarget) error {
+	if target.member != nil {
+		if err := m.markAndDelete(ctx, target.member); err != nil {
+			return err
+		}
+	}
+	m.removeFromViews(target)
+	return nil
+}
+
+// markAndDelete marks an EtcdMember removed from etcd and, unless it is
+// already being deleted, foreground-deletes it.
+func (m *memberRemoval) markAndDelete(ctx context.Context, member *etcdv1alpha1.EtcdMember) error {
+	if err := markMemberRemoved(ctx, m.client, member); err != nil {
+		return err
+	}
+	if member.DeletionTimestamp.IsZero() {
+		return deleteForeground(ctx, m.client, member)
+	}
+	return nil
 }
 
 // moveLeader transfers leadership away from victim, best-effort, before the
@@ -180,8 +202,11 @@ func (m *memberRemoval) removeFromEtcd(ctx context.Context, memberID uint64) err
 // removeFromViews drops the target from both membership views: the listed
 // etcd members by member ID, and status.members by name or member ID.
 func (m *memberRemoval) removeFromViews(target removalTarget) {
-	if target.id != 0 {
+	if m.listed != nil && target.id != 0 {
 		*m.listed = slices.DeleteFunc(*m.listed, func(member Member) bool { return member.ID == target.id })
+	}
+	if m.status == nil {
+		return
 	}
 	id := ""
 	if target.id != 0 {

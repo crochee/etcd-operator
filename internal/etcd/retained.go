@@ -154,15 +154,8 @@ func (p *pass) acceptEmptyCluster(ctx context.Context) (ctrl.Result, error) {
 		if isManualMember(member) || foreignOwner(member, p.cluster) != nil {
 			continue
 		}
-		if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
-			if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		if member.DeletionTimestamp.IsZero() {
-			if err := deleteForeground(ctx, p.r.Client, member); err != nil {
-				return ctrl.Result{}, err
-			}
+		if err := p.removal().Stop(ctx, removalTargetOfMember(member, p.entry(member))); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	p.status.RetainedDataClaim = ""
@@ -262,15 +255,9 @@ func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		return true, stage{}, fmt.Errorf("reading the data claim %s of %s: %w", claimName, member.Name, err)
 	}
 	p.status.RetainedDataClaim = claimName
-	if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+	if err := p.removal().Stop(ctx, removalTargetOfMember(member, p.entry(member))); err != nil {
 		return true, stage{}, err
 	}
-	if err := deleteForeground(ctx, p.r.Client, member); err != nil {
-		return true, stage{}, err
-	}
-	p.status.Members = slices.DeleteFunc(p.status.Members, func(item etcdv1alpha1.EtcdClusterMember) bool {
-		return item.Name == member.Name
-	})
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
 		"stopped %s to scale down to 0 members; its data is kept on claim %s", member.Name, claimName)
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
