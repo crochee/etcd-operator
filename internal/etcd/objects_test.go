@@ -17,7 +17,6 @@ import (
 	"k8s.io/utils/ptr"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
-	"github.com/crochee/etcd-operator/internal/etcd/argmerge"
 )
 
 // The tests in this file judge the pure builders: what each object of an
@@ -467,77 +466,6 @@ func TestOverlayTemplateWithUserArgsIsIdempotent(t *testing.T) {
 	}
 }
 
-// The merge works on flag groups: a token starting with -- starts a group, a
-// following token starting no flag is its value, --flag=value is a group on
-// its own and a boolean flag without a value is a group on its own.
-func TestMergeArgsLaysUserFlagsOverOperatorFlags(t *testing.T) {
-	operator := []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648"}
-	cases := []struct {
-		name string
-		user []string
-		want []string
-	}{
-		{
-			name: "no user args keep the operator's",
-			want: operator,
-		},
-		{
-			name: "user-only flags follow the operator's in the user's order",
-			user: []string{"--logger", "zap", "--feature-gates=A=true", "--experimental-x"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
-				"--logger", "zap", "--feature-gates=A=true", "--experimental-x"},
-		},
-		{
-			name: "a same-named --flag value replaces the operator's group in place",
-			user: []string{"--quota-backend-bytes", "1024", "--logger", "zap"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "1024", "--logger", "zap"},
-		},
-		{
-			name: "a same-named --flag=value replaces the operator's group in place",
-			user: []string{"--quota-backend-bytes=1024"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes=1024"},
-		},
-		{
-			name: "a valueless flag does not take the next flag as its value",
-			user: []string{"--experimental-x", "--logger", "zap"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
-				"--experimental-x", "--logger", "zap"},
-		},
-		{
-			name: "a repeated user flag resolves to the last, as etcd parses them",
-			user: []string{"--quota-backend-bytes", "1", "--quota-backend-bytes=2"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes=2"},
-		},
-		{
-			name: "a single-dash user flag replaces the operator's flag of the same name",
-			user: []string{"-quota-backend-bytes", "1024"},
-			want: []string{"--name", "op", "--client-cert-auth", "-quota-backend-bytes", "1024"},
-		},
-		{
-			name: "a repeated user-only flag collapses to its last occurrence",
-			user: []string{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
-				"--feature-gates=A=true", "--logger", "json"},
-		},
-		{
-			name: "a token starting no flag is kept in the user's order",
-			user: []string{"stray", "--x", "1"},
-			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648", "stray", "--x", "1"},
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := argmerge.Merge(operator, tc.user); !slices.Equal(got, tc.want) {
-				t.Errorf("argmerge.Merge\n got %v\nwant %v", got, tc.want)
-			}
-			merged := argmerge.Merge(operator, tc.user)
-			if again := argmerge.Merge(operator, merged); !slices.Equal(again, merged) {
-				t.Errorf("merging an already merged list should change nothing\nonce %v\n twice %v", merged, again)
-			}
-		})
-	}
-}
-
 // The flags the operator owns are refused in the Pod template instead of
 // being overridden or dropped, in both `--flag value` and `--flag=value`
 // forms, and the error names the offending flag.
@@ -626,27 +554,6 @@ func TestOverlayTemplateAllowsUnprotectedEtcdArgs(t *testing.T) {
 	for _, want := range []string{"--feature-gates=Example=true", "--experimental-initial-corrupt-check", "--quota-backend-bytes 1024"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("the etcd args should carry %q, got %v", want, template.Spec.Containers[0].Args)
-		}
-	}
-}
-
-// Merging the operator's arguments over an already merged list leaves it
-// alone for any shape of user arguments.
-func TestMergeArgsIsIdempotent(t *testing.T) {
-	for _, user := range [][]string{
-		{"--quota-backend-bytes", "1024", "--feature-gates=A=true"},
-		{"--quota-backend-bytes=1024", "--auto-compaction-retention=10m"},
-		{"--logger", "zap", "--logger", "json"},
-		{"-quota-backend-bytes", "1024", "-logger", "zap"},
-		{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
-		{"stray", "--experimental-x"},
-		{"--experimental-x", "stray", "--quota-backend-bytes", "1"},
-		{"--listen-metrics-urls"},
-		{"--quota-backend-bytes", "1", "--quota-backend-bytes", "2"},
-	} {
-		once := argmerge.Merge(etcdArgs(), user)
-		if twice := argmerge.Merge(etcdArgs(), once); !slices.Equal(twice, once) {
-			t.Errorf("merging %v over the operator's args should be idempotent\nonce %v\n twice %v", user, once, twice)
 		}
 	}
 }

@@ -36,6 +36,36 @@ func TestOptionsValidate(t *testing.T) {
 	}
 }
 
+func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
+	smallest := options{
+		memberReadyTimeout:      time.Nanosecond,
+		maxRecreates:            1,
+		maxConcurrentReconciles: 1,
+	}
+	if err := smallest.validate(); err != nil {
+		t.Errorf("the smallest values are valid: %v", err)
+	}
+}
+
+func TestNamespaceFromFileLengthBoundaries(t *testing.T) {
+	dir := t.TempDir()
+	longest := strings.Repeat("n", maxNamespaceLength)
+	exact := filepath.Join(dir, "exact")
+	if err := os.WriteFile(exact, []byte(longest+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := namespaceFromFile(exact); got != longest {
+		t.Errorf("a namespace of %d characters should be read, got %q", maxNamespaceLength, got)
+	}
+	tooLong := filepath.Join(dir, "too-long")
+	if err := os.WriteFile(tooLong, []byte(longest+"n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := namespaceFromFile(tooLong); got != "default" {
+		t.Errorf("a namespace of %d characters should fall back to default, got %q", maxNamespaceLength+1, got)
+	}
+}
+
 func TestCacheOptionsForNamespace(t *testing.T) {
 	opts, err := cacheOptionsFor("")
 	if err != nil {

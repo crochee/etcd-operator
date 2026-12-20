@@ -11,6 +11,8 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"io/fs"
 	"math/big"
 	"net"
 	"net/http"
@@ -220,6 +222,58 @@ func assertOnlyFiles(t *testing.T, dir string, written ...string) {
 		if !expected[entry.Name()] {
 			t.Errorf("%s should not be in %s", entry.Name(), dir)
 		}
+	}
+}
+
+// A snapshot that stops half way leaves neither the file nor a temporary
+// file behind.
+func TestWriteSnapshotFileKeepsNothingOfAFailedSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "snapshot.db")
+	size, err := writeSnapshotFile(path, &failingReader{head: []byte("partial")})
+	if err == nil {
+		t.Fatal("a snapshot whose transfer failed must be an error")
+	}
+	if size != 0 {
+		t.Errorf("a failed snapshot has no size, got %d", size)
+	}
+	if !strings.Contains(err.Error(), "write snapshot file") {
+		t.Errorf("the error should name the failed write, got %v", err)
+	}
+	if strings.Contains(err.Error(), "close snapshot file") {
+		t.Errorf("the copy failed, not the close: %v", err)
+	}
+	if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
+		t.Errorf("the path should hold nothing, got %v", statErr)
+	}
+	entries, readErr := os.ReadDir(dir)
+	if readErr != nil {
+		t.Fatalf("reading the directory: %v", readErr)
+	}
+	if len(entries) != 0 {
+		t.Errorf("no temporary file should be left behind, got %v", entries)
+	}
+}
+
+// A transfer that fails half way is reported as a failed write of no size.
+func TestFillAndCloseReportsTheFailedWrite(t *testing.T) {
+	dir := t.TempDir()
+	file, err := os.CreateTemp(dir, "snapshot-*")
+	if err != nil {
+		t.Fatalf("creating the file: %v", err)
+	}
+	size, err := fillAndClose(file, file.Name(), &failingReader{head: []byte("partial")})
+	if err == nil {
+		t.Fatal("a transfer that failed must be an error")
+	}
+	if size != 0 {
+		t.Errorf("a failed transfer has no size, got %d", size)
+	}
+	if !strings.Contains(err.Error(), "write snapshot file") {
+		t.Errorf("the error should name the failed write, got %v", err)
+	}
+	if strings.Contains(err.Error(), "close snapshot file") {
+		t.Errorf("the copy failed, not the close: %v", err)
 	}
 }
 

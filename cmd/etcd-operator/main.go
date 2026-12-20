@@ -217,8 +217,10 @@ func namespaceFromFile(path string) string {
 		// Read-only file; a close failure changes nothing.
 		_ = file.Close()
 	}()
-	data, err := io.ReadAll(io.LimitReader(file, 128))
-	if err != nil || len(data) >= 128 {
+	// A namespace is at most 63 characters; reading one byte more than that,
+	// the newline a file may end with included, tells a longer one.
+	data, err := io.ReadAll(io.LimitReader(file, maxNamespaceLength+1))
+	if err != nil {
 		return "default"
 	}
 	namespace := strings.TrimSpace(string(data))
