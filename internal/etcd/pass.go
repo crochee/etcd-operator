@@ -36,6 +36,7 @@ type pass struct {
 	block *upgradeBlock
 
 	protocol      Protocol
+	endpoints     []string
 	listed        []Member
 	live          bool
 	liveErr       error
@@ -328,6 +329,7 @@ func (p *pass) refresh(ctx context.Context) {
 		}
 		endpoints = append(endpoints, ClientURL(p.cluster, member.Name))
 	}
+	p.endpoints = endpoints
 	if len(endpoints) == 0 {
 		return
 	}

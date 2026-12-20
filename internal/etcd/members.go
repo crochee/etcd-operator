@@ -123,28 +123,6 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			continue
 		}
 		entry := p.entry(member)
-		if p.live && entry != nil && p.secrets != nil {
-			if !removalKeepsQuorum(p.listed, *entry) {
-				voters, answering := afterRemoval(p.listed, *entry)
-				message := fmt.Sprintf("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, answering, voters)
-				if err := p.patchTerminatingStatus(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
-					return true, stage{}, err
-				}
-				return true, refused("%s", message), nil
-			}
-			p.moveLeader(ctx, p.listed, *entry)
-			protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-			err := p.protocol.Remove(protocolCtx, entry.ID)
-			cancel()
-			if err != nil {
-				return true, stage{}, fmt.Errorf("removing terminating member %s from etcd: %w", member.Name, err)
-			}
-			p.r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
-				"removed %s, member %d, from the configuration of EtcdCluster %s", member.Name, entry.ID, p.cluster.Name)
-			p.listed = slices.DeleteFunc(p.listed, func(listed Member) bool { return listed.ID == entry.ID })
-			p.status.Members = statusMembers(p.cluster, p.members, p.listed)
-			entry = nil
-		}
 		if !p.live && p.secrets != nil && entry == nil {
 			// etcd is unreachable and the old status claims the member is
 			// listed: wait for live state before releasing anything, and
@@ -157,8 +135,20 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 				continue
 			}
 		}
-		if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+		result, err := p.removal().Remove(ctx, removalTargetOfMember(member, entry))
+		if err != nil {
 			return true, stage{}, err
+		}
+		if result.outcome == removalRefused {
+			message := fmt.Sprintf("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters)
+			if err := p.patchTerminatingStatus(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
+				return true, stage{}, err
+			}
+			return true, refused("%s", message), nil
+		}
+		if entry != nil {
+			p.r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
+				"removed %s, member %d, from the configuration of EtcdCluster %s", member.Name, entry.ID, p.cluster.Name)
 		}
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 			"%s is removed from etcd; its Pod and claims are cleaned up", member.Name), nil
@@ -542,27 +532,14 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 			return true, stage{}, err
 		}
 	}
-	if p.live && entry != nil {
-		if !removalKeepsQuorum(p.listed, *entry) {
-			voters, answering := afterRemoval(p.listed, *entry)
-			return true, refused("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, answering, voters), nil
-		}
-		p.moveLeader(ctx, p.listed, *entry)
-		protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-		err := p.protocol.Remove(protocolCtx, entry.ID)
-		cancel()
-		if err != nil {
-			return true, stage{}, fmt.Errorf("removing %s from etcd: %w", member.Name, err)
-		}
-	}
-	if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
+	result, err := p.removal().Remove(ctx, removalTargetOfMember(member, entry))
+	if err != nil {
 		return true, stage{}, err
 	}
-	if err := deleteForeground(ctx, p.r.Client, member); err != nil {
-		return true, stage{}, err
+	if result.outcome == removalRefused {
+		return true, refused("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters), nil
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberReplaced, actionMember, "%s", message)
-	p.status.Members = slices.DeleteFunc(p.status.Members, func(item etcdv1alpha1.EtcdClusterMember) bool { return item.Name == member.Name })
 	return true, progressing(reason, "%s", message), nil
 }
 
@@ -572,21 +549,15 @@ func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
 		if etcdMemberOf(p.cluster, p.members, entry) != nil {
 			continue
 		}
-		if !removalKeepsQuorum(p.listed, entry) {
-			voters, answering := afterRemoval(p.listed, entry)
-			return true, refused("removing the ghost member %s would leave %d of %d voters answering: fewer than a majority",
-				entry.Name, answering, voters), nil
-		}
-		p.moveLeader(ctx, p.listed, entry)
-		protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-		err := p.protocol.Remove(protocolCtx, entry.ID)
-		cancel()
+		result, err := p.removal().Remove(ctx, removalTargetOfGhost(entry))
 		if err != nil {
-			return true, stage{}, fmt.Errorf("removing ghost member %s from etcd: %w", entry.Name, err)
+			return true, stage{}, err
+		}
+		if result.outcome == removalRefused {
+			return true, refused("removing the ghost member %s would leave %d of %d voters answering: fewer than a majority",
+				entry.Name, result.answering, result.voters), nil
 		}
 		id := strconv.FormatUint(entry.ID, 10)
-		p.status.Members = slices.DeleteFunc(p.status.Members, func(item etcdv1alpha1.EtcdClusterMember) bool { return item.MemberID == id })
-		p.listed = slices.DeleteFunc(p.listed, func(listed Member) bool { return listed.ID == entry.ID })
 		name := entry.Name
 		if name == "" {
 			name = id
@@ -654,22 +625,13 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 	if member == nil {
 		return false, stage{}, nil
 	}
-	p.moveLeader(ctx, p.listed, victim)
-	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-	err := p.protocol.Remove(protocolCtx, victim.ID)
-	cancel()
+	result, err := p.removal().Remove(ctx, removalTargetOfMember(member, &victim))
 	if err != nil {
-		return true, stage{}, fmt.Errorf("removing %s from etcd to scale down: %w", member.Name, err)
-	}
-	if err := markMemberRemoved(ctx, p.r.Client, member); err != nil {
 		return true, stage{}, err
 	}
-	if err := deleteForeground(ctx, p.r.Client, member); err != nil {
-		return true, stage{}, err
+	if result.outcome == removalRefused {
+		return true, refused("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters), nil
 	}
-	p.status.Members = slices.DeleteFunc(p.status.Members, func(item etcdv1alpha1.EtcdClusterMember) bool {
-		return item.Name == member.Name || item.MemberID == strconv.FormatUint(victim.ID, 10)
-	})
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
 		"removed %s to scale down to %d members", member.Name, p.cluster.Spec.Replicas)
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
