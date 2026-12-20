@@ -729,8 +729,8 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 }
 
 // roll restarts members whose Pod is out of date, followers first and the
-// leader last, one per pass, with a best-effort leader move and a quorum
-// precheck before the restart. A member the operator manages is out of date
+// leader last, one per pass, with a quorum precheck and then a best-effort
+// leader move before the restart. A member the operator manages is out of date
 // when its spec does not carry the template the cluster renders now, or when
 // its Pod was made from anything else than what its template, the Secrets
 // and the trust bundle hash to; the member's spec takes the desired template
@@ -794,12 +794,12 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 	if member == nil {
 		return false, stage{}, nil
 	}
-	p.moveLeader(ctx, p.listed, victim)
 	if !restartKeepsQuorum(p.listed, victim) {
 		voters, answering := afterRestart(p.listed, victim)
 		return true, refused("restarting %s would leave %d of %d voters answering: fewer than a majority",
 			member.Name, answering, voters), nil
 	}
+	p.moveLeader(ctx, p.listed, victim)
 	if !isManualMember(member) {
 		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
 			return true, stage{}, err
