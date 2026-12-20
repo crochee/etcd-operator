@@ -35,12 +35,13 @@ type pass struct {
 	// renders now, nil when they can.
 	block *upgradeBlock
 
-	protocol Protocol
-	listed   []Member
-	live     bool
-	liveErr  error
-	alarms   []Alarm
-	pods     map[string]*corev1.Pod
+	protocol      Protocol
+	listed        []Member
+	live          bool
+	liveErr       error
+	liveClusterID uint64
+	alarms        []Alarm
+	pods          map[string]*corev1.Pod
 }
 
 // run drives one unpaused pass over the cluster. The order of the steps is
@@ -50,6 +51,19 @@ type pass struct {
 func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if p.cluster.Spec.Paused {
 		return p.observeOnly(ctx)
+	}
+	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
+		message, err := p.retainedClaimUnavailable(ctx)
+		if err != nil {
+			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
+		}
+		if message != "" {
+			if acceptsEmptyCluster(p.cluster) {
+				return p.acceptEmptyCluster(ctx)
+			}
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+		}
 	}
 	if s, err := p.prepare(ctx); err != nil || s != nil {
 		if err != nil {
@@ -68,10 +82,38 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
 	p.refresh(ctx)
+	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
+		if message := p.retainedClusterIDMismatch(); message != "" {
+			if acceptsEmptyCluster(p.cluster) {
+				return p.acceptEmptyCluster(ctx)
+			}
+			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+		}
+	}
 
-	// No member yet: the first one is the seed and forms the cluster alone.
+	// No member yet: the first one is the seed and forms the cluster alone,
+	// unless the cluster is scaled to zero.
 	if len(p.members) == 0 {
-		member, err := p.createMember(ctx, 0)
+		if p.cluster.Spec.Replicas == 0 {
+			return p.finish(ctx, p.scaledToZeroStage(), nil)
+		}
+		if p.block != nil {
+			return p.finish(ctx, progressing(etcdv1alpha1.ReasonVersionIncompatible,
+				"not scaling to %d members: %s", p.cluster.Spec.Replicas, p.block.message()), nil)
+		}
+		if retained, ok := retainedMemberName(p.cluster); ok {
+			member, err := p.createMember(ctx, retained)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberCreated, actionMember,
+				"created %s to resume on its retained data claim %s", member.Name, p.status.RetainedDataClaim)
+			return p.finish(ctx, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+				"%s is resuming on its retained data claim %s; no member answers yet",
+				member.Name, p.status.RetainedDataClaim), nil)
+		}
+		member, err := p.createMember(ctx, MemberName(p.cluster, 0))
 		if err != nil {
 			return ctrl.Result{}, err
 		}
@@ -97,6 +139,11 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	// and ensurePods skip terminating members.
 	if done, s, err := p.reconcileTerminating(ctx); done {
 		return p.finish(ctx, s, err)
+	}
+	if !p.live || len(p.listed) == 0 {
+		if done, s, err := p.neverReadyWithoutLiveEtcd(ctx); done || err != nil {
+			return p.finish(ctx, s, err)
+		}
 	}
 	if !p.live {
 		return p.finish(ctx, p.unreachableStage(), nil)
@@ -308,12 +355,13 @@ func (p *pass) refresh(ctx context.Context) {
 			known[i] = Member{ID: id, Name: member.Name, ClientURL: ClientURL(p.cluster, member.Name)}
 		}
 		for i, probed := range protocol.MemberStatuses(protocolCtx, known) {
-			p.status.Members[i].Ready, p.status.Members[i].Leader = probed.Ready, probed.Leader
+			p.status.Members[i].Ready = probed.Ready
 		}
 		return
 	}
 	p.live = true
 	p.listed = listed
+	p.liveClusterID = clusterID
 	if clusterID != 0 && p.status.ClusterID == "" {
 		p.status.ClusterID = strconv.FormatUint(clusterID, 10)
 	}
@@ -398,6 +446,18 @@ func (p *pass) unreachableStage() stage {
 		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", p.liveErr)
 	}
 	return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol")
+}
+
+// scaledToZeroStage is the stage of a cluster scaled to zero: no member runs,
+// and the data claim of its last member, when one was retained, is named in
+// status.retainedDataClaim.
+func (p *pass) scaledToZeroStage() stage {
+	message := "scaled to 0 members: no member runs"
+	if p.status.RetainedDataClaim != "" {
+		message = fmt.Sprintf("scaled to 0 members: no member runs; the data claim %s is retained", p.status.RetainedDataClaim)
+	}
+	return stage{phase: etcdv1alpha1.EtcdClusterPhasePending, reason: etcdv1alpha1.ReasonEtcdScaledToZero,
+		message: message, requeue: settledRequeue}
 }
 
 // formingStage is the stage while nothing is listed yet: the seed is forming

@@ -5,15 +5,15 @@
 ## Language
 
 **EtcdCluster**:
-`etcd.crochee.io` API 中的一个自定义资源，代表一个独立的 etcd 集群：`spec.replicas` 个成员，每个成员对应一个 `EtcdMember`、一个 Pod 和一个 PVC。
+`etcd.crochee.io` API 中的一个自定义资源，代表一个独立的 etcd 集群：`spec.replicas`（0 或奇数：0、1、3、5、7）个成员，每个成员对应一个 `EtcdMember`、一个 Pod 和一个 PVC；`0` 表示集群缩容到 0（见 **Scale to zero**），不运行成员、保留最后一个成员的 data claim（见 **Retained data claim**）。
 _Avoid_: etcd statefulset, etcd group, 数据库集群
 
 **EtcdMember**:
-`EtcdCluster` 的一个成员，一个 CRD；名字固定为 `<cluster>-<ordinal>`（ordinal 从 0 开始），拥有自己的 Pod（同名）和 PVC（`<member>-data`）。删除它即要求在同一 ordinal 上用新身份替换它。
+`EtcdCluster` 的一个成员，一个 CRD；名字固定为 `<cluster>-<ordinal>`（ordinal 从 0 开始），拥有自己的 Pod（同名）和 PVC（`<member>-data`）。删除它即要求在同一 ordinal 上用新身份替换它；例外是缩容到 0 后恢复：原成员名在保留的 data claim 上重建（见 **Retained data claim**），该 claim 归 `EtcdCluster` 所有，成员清理跳过它。
 _Avoid_: replica, etcd Pod, ordinal（单独使用）
 
 **Member ordinal**:
-`<cluster>-<ordinal>` 里的序号；同一 ordinal 的旧 `EtcdMember` 完全删除（finalizer 完成 `MemberRemove`、Pod 与 PVC 消失）后才创建同名新成员，使 DNS 名与 PVC 名稳定。
+`<cluster>-<ordinal>` 里的序号；同一 ordinal 的旧 `EtcdMember` 完全删除（finalizer 完成 `MemberRemove`、Pod 与 PVC 消失）后才创建同名新成员，使 DNS 名与 PVC 名稳定。缩容到 0 再扩容时旧成员已停止并删除，同名新 `EtcdMember` 在原保留 data claim 上起 Pod。
 _Avoid_: slot, index
 
 **Admin credential**:
@@ -21,8 +21,16 @@ _Avoid_: slot, index
 _Avoid_: root password, admin key
 
 **Pod template**:
-`EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command/args、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），叠加是幂等的，成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
+`EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），并把用户写在 `etcd` 容器 `args` 里的参数合并进 operator 的启动参数：operator 的参数保持顺序与位置作底，与 operator 重名的用户 flag 取代 operator 那一组（用户值生效，`--flag value` 与 `--flag=value` 都识别），用户独有的 flag 按用户顺序追加在后；合并在已叠加的模板上再叠加也不变（幂等），受保护 flag 见 **Protected etcd args**。成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
+
+**Protected etcd args**:
+`api/v1alpha1.EtcdProtectedArgs` 显式列出的 etcd flag：成员身份、数据目录、监听与广播地址、initial cluster 与 TLS 设置（`--name`、`--data-dir`、`--listen-peer-urls`、`--initial-cluster`、`--cert-file` 等 17 个）。用户 Pod 模板的 `etcd` 容器 `args` 命中清单（`--flag value`、`--flag=value` 或无值写法）时模板被永久拒绝：集群 `Ready=False`、reason `ProtectedFlag`、message 点名 flag；不改成员模板、不删 Pod、不动数据，不静默丢弃也不覆盖，没有逃生口（已叠加生效模板自带的 operator 受保护 flag 除外，保证幂等）。清单之外的 flag（`--feature-gates`、`--experimental-*`、`--quota-backend-bytes` 等）一律放行，不按 etcd 版本做白名单校验。
+_Avoid_: reserved flags, locked flags
+
+**Never-ready member**:
+在其 spec 当前 Pod 模板下从未应答过 etcd 协议的成员：成员注解 `etcd.crochee.io/ready-template-hash` 不指向当前模板叠加后的 hash，或没有注解、模板无法渲染。这类成员不进 recreate 阶梯，超过就绪超时、达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据 claim 保持不动；超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后它取新模板并重启 Pod（手工成员重启自己的模板），恢复 Ready 并使 `recreateCount` 清零；数据丢失、CORRUPT 告警等其他替换路径不受影响。
+_Avoid_: stuck member, bad member
 
 **Manual member**:
 用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，带 `etcd.crochee.io/cluster` 标签指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
@@ -49,31 +57,43 @@ _Avoid_: learner voter, syncing member
 _Avoid_: voting member
 
 **Quorum precheck**:
-任何移除或重启 voter 前，用实时查询的 voter 数与应答数判断操作后是否仍有多数应答；不满足则拒绝并报 `QuorumWouldBreak`。
+任何移除或重启 voter 前，用实时查询的 voter 数与应答数判断操作后是否仍有多数应答；不满足则拒绝并报 `QuorumWouldBreak`。缩容到 0 移除最后一个受管 voter 时不用多数应答算术，改为要求实时 etcd 有应答且幸存者是健康 voter（见 **Scale to zero**）。
 _Avoid_: quorum check（泛称时）
 
 **Scale-down victim**:
-缩容选中的成员：ordinal 最高且移除后仍不破 quorum 的那个；若它是 leader，先 best-effort `MoveLeader` 到最低 ordinal 的健康 voter。
+缩容选中的成员：ordinal 最高且移除后仍不破 quorum 的那个；若它是 leader，先 best-effort `MoveLeader` 到最低 ordinal 的健康 voter。目标为 0 的最后一步不走普通 victim：最后一个受管成员先保留其 data claim 再以停止代替 `MemberRemove`（见 **Scale to zero**）。
 _Avoid_: victim（泛称时）
+
+**Scale to zero**:
+把 `spec.replicas` 设为 0 的缩容：`replicas: 0` 合法（0 或奇数 0/1/3/5/7），没有成员运行；最后一个 operator 管理的成员先把自己的 `data` claim 改挂给 `EtcdCluster` 并打保留标记，下一轮不经协议 `MemberRemove` 直接停止（etcd 拒绝移除最后一个 voter），成员控制器清理它的 Pod 与其余 claim、跳过保留 claim；集群报 `Ready=False`、reason `ScaledToZero`，`status.retainedDataClaim` 记下保留的 claim。再扩容时按原成员名在保留 claim 上起 Pod（WAL 原样恢复旧 cluster ID 与数据，不调 `MemberAddAsLearner`），其余 ordinal 走 learner 先行；手工成员不被删除、不触发保留，3→1 等普通缩容不保留。
+_Avoid_: shutdown, stop cluster（泛称时）
+
+**Retained data claim**:
+缩容到 0 时最后那个 operator 管理成员的 `data` claim（`data-<member>`）：controller ownerRef 从 `EtcdMember` 改挂到 `EtcdCluster`，带 `etcd.crochee.io/retained-data=true`，名字记在 `status.retainedDataClaim`；成员清理跳过它，删除 `EtcdCluster` 时随 ownerRef 被 GC。从 0 扩容时按 claim 名得到原成员名并复用它起 Pod，成员成为健康 voter 后 ownerRef 改回该成员并清除标记；保留 claim 不存在/删除中，或恢复后实时 cluster ID 与 `status.clusterID` 不符，则集群报 `RetainedDataUnavailable` 并拒绝扩容，直到 **Accept-empty confirmation**。
+_Avoid_: leftover PVC, orphan claim, saved volume
+
+**Accept-empty confirmation**:
+`EtcdCluster` 上的注解 `etcd.crochee.io/accept-empty-cluster=true`：在 **Retained data claim** 不可用导致扩容被拒后，用户显式确认接受空集群；算子清掉保留标记并删除该 claim，清空 `status.retainedDataClaim` 与 `status.clusterID`，再按 seed bootstrap 建新的空集群并重新锁存它的 cluster ID。
+_Avoid_: auto empty cluster, force recreate
 
 **Roll**:
 版本、证书或 Pod 模板变化时逐个重建成员 Pod：先 follower（按 ordinal 升序）后 leader，leader 前先 `MoveLeader`，每次重建前做 quorum precheck，一次只动一个。
 _Avoid_: upgrade rollout（单独使用）
 
 **RecreateCount**:
-成员 Pod 未 Ready 时被重建的次数，存在 `EtcdMember.status.recreateCount`，删除 Pod 前写入、成员 Ready 时清零；达到 3 次改为替换（`Phase: Replacing`）。
+成员 Pod 未 Ready 时被重建的次数，存在 `EtcdMember.status.recreateCount`，删除 Pod 前写入、成员 Ready 时清零；达到 3 次改为替换（`Phase: Replacing`）。当前模板下从未 Ready 的成员不进此阶梯（见 **Never-ready member**）。
 _Avoid_: restart count, retry count
 
 **Replacement**:
-把成员从 etcd 移除、等旧 Pod 与 PVC 消失后，在同一 ordinal 上以新身份（新 member ID）作为 learner 加入。数据丢失（PVC 消失）、CORRUPT 告警或连续三次重建失败会触发。
+把成员从 etcd 移除、等旧 Pod 与 PVC 消失后，在同一 ordinal 上以新身份（新 member ID）作为 learner 加入。数据丢失（PVC 消失）、CORRUPT 告警或连续三次重建失败会触发；当前模板下从未 Ready 的成员不会触发替换（见 **Never-ready member**）。缩容到 0 后恢复原成员不是替换：数据还在保留 claim 的 WAL 里，cluster ID 不变（见 **Retained data claim**）。
 _Avoid_: recreate（原地重建 Pod 时）, rejoin
 
 **Data loss**:
-成员 PVC 丢失或正在删除而 etcd 仍列出该成员；绝不让空数据目录以旧身份启动，直接替换。
+成员 PVC 丢失或正在删除而 etcd 仍列出该成员；绝不让空数据目录以旧身份启动，直接替换。缩容到 0 的 **Retained data claim** 是显式例外：原 data claim 与 WAL 还在，按原成员名原样恢复；claim 不见了或被删除属于保留数据不可用（见 **Accept-empty confirmation**），不是数据丢失替换。
 _Avoid_: missing PVC
 
 **Bootstrap seed**:
-cluster 的第一个成员（ordinal 0），以 `--initial-cluster-state=new` 独占形成单成员集群；其余成员一律以 `existing` 作为 learner 加入。
+cluster 的第一个成员（ordinal 0），以 `--initial-cluster-state=new` 独占形成单成员集群；其余成员一律以 `existing` 作为 learner 加入。从 0 恢复不是 seed bootstrap：原成员名在保留的 WAL 上以 `existing` 起 Pod，不调 `MemberAddAsLearner`（见 **Retained data claim**）。
 _Avoid_: initial member, seed（单独使用）
 
 **Snapshot restore**:
@@ -89,7 +109,7 @@ _Avoid_: backup CR（泛称时）, etcd backup job
 _Avoid_: cron, snapshot policy
 
 **ClusterID latch**:
-`status.clusterID`：首次从 etcd 应答中取得后永久锁存；只有它为空时才会渲染 snapshot restore initContainer。
+`status.clusterID`：首次从 etcd 应答中取得后永久锁存；只有它为空时才会渲染 snapshot restore initContainer。**Accept-empty confirmation** 会清空它，让新的空集群重新锁存自己的 cluster ID；从 0 恢复时实时 cluster ID 必须与它一致，否则报 `RetainedDataUnavailable`。
 _Avoid_: cluster id cache
 
 **Alarm remediation**:

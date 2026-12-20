@@ -240,8 +240,10 @@ spec:
                   PodTemplate is the Pod every member is built from, the user's input:
                   it has to hold a container named etcd. The operator overlays what the
                   etcd protocol requires: the image of the etcd container
-                  (<repository>:<version>), its command and flags, the certificate
-                  volumes and mounts and the claims of spec.volumeClaimTemplates; the
+                  (<repository>:<version>), its command, the certificate volumes and
+                  mounts and the claims of spec.volumeClaimTemplates; the flags in the
+                  etcd container's args are merged over the operator's (same-named user
+                  flags win, other user flags follow, EtcdProtectedArgs are refused). The
                   rest (resources, probes, affinity, other volumes and containers) is the
                   user's. Each EtcdMember hands the template in its own spec to its Pod.
                 properties:
@@ -9088,15 +9090,17 @@ spec:
               replicas:
                 default: 3
                 description: |-
-                  Replicas is the number of members of the etcd cluster. It must be odd
-                  for etcd to keep quorum. Growing it adds members one at a time, each
-                  as a learner promoted once it has caught up; shrinking it removes the
-                  highest ordinal that keeps quorum, one at a time. It sizes the members
-                  the operator creates: an EtcdMember a user created by hand does not
-                  count against it and is never removed to scale down.
+                  Replicas is the number of members of the etcd cluster. It must be 0 or
+                  odd for etcd to keep quorum. Growing it adds members one at a time,
+                  each as a learner promoted once it has caught up; shrinking it removes
+                  the highest ordinal that keeps quorum, one at a time. Zero stops the
+                  cluster: no member runs, and the data claim of the last member is kept
+                  and named by status.retainedDataClaim. It sizes the members the
+                  operator creates: an EtcdMember a user created by hand does not count
+                  against it and is never removed to scale down.
                 format: int32
                 maximum: 7
-                minimum: 1
+                minimum: 0
                 type: integer
               repository:
                 description: |-
@@ -9417,8 +9421,9 @@ spec:
             type: object
             x-kubernetes-validations:
             - fieldPath: .replicas
-              message: 'replicas must be an odd number: 1, 3, 5 or 7'
-              rule: '!has(self.replicas) || self.replicas % 2 == 1'
+              message: 'replicas must be 0 or an odd number: 0, 1, 3, 5 or 7'
+              rule: '!has(self.replicas) || self.replicas == 0 || self.replicas %
+                2 == 1'
             - fieldPath: .ca
               message: ca.issuerRef cannot be added or removed once the EtcdCluster
                 is created
@@ -9608,10 +9613,6 @@ spec:
                     EtcdClusterMember reports one member of the etcd cluster as the protocol
                     lists it.
                   properties:
-                    leader:
-                      description: Leader reports whether the member has the leadership
-                        of the etcd cluster.
-                      type: boolean
                     memberID:
                       description: |-
                         MemberID is the ID etcd gave the member, as its decimal string. It is
@@ -9651,6 +9652,14 @@ spec:
                 - Provisioning
                 - Ready
                 - Failed
+                type: string
+              retainedDataClaim:
+                description: |-
+                  RetainedDataClaim is the name of the data claim, data-<member>, the
+                  operator kept from the last member of an EtcdCluster scaled to zero:
+                  the claim is owned by the EtcdCluster and marked with
+                  EtcdRetainedDataLabel. The member is named by what follows data-.
+                  Absent while nothing is retained.
                 type: string
               version:
                 description: |-

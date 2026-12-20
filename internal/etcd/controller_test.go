@@ -327,11 +327,53 @@ func TestScaleDownRemovesHighestOrdinalAndMovesLeader(t *testing.T) {
 	if len(members) != 1 || members[0].Name != "east-0" {
 		t.Fatalf("scale-down should leave east-0, got %v", memberNames(members))
 	}
-	if h.callCount("MoveLeader") == 0 {
-		t.Error("the leader should have been moved before removal")
+	calls := h.callOrder()
+	if move, remove := slices.Index(calls, "MoveLeader"), slices.Index(calls, "Remove"); move < 0 || remove < 0 || move > remove {
+		t.Errorf("the leader should have been moved before removal, got calls %v", calls)
 	}
 	if h.callCount("Remove") != 2 {
 		t.Errorf("two members should be removed, got %d Remove calls", h.callCount("Remove"))
+	}
+}
+
+// Leadership is transient, a fact of the protocol, not an attribute of a
+// member: whatever etcd answers, neither the status of an EtcdMember nor the
+// members of the EtcdCluster status carry it.
+func TestStatusCarriesNoLeadership(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	h.reconcile(cluster)
+	ctx := context.Background()
+
+	storedCluster := unstructuredOf("EtcdCluster", cluster.Namespace, cluster.Name)
+	if err := h.client.Get(ctx, client.ObjectKeyFromObject(cluster), storedCluster); err != nil {
+		t.Fatalf("reading the EtcdCluster: %v", err)
+	}
+	status, _ := storedCluster.Object["status"].(map[string]any)
+	if _, found := status["leader"]; found {
+		t.Error("the status of an EtcdCluster must not carry a leader field")
+	}
+	listed, _ := status["members"].([]any)
+	if len(listed) != 3 {
+		t.Fatalf("the status of an EtcdCluster should list 3 members, got %v", status["members"])
+	}
+	for _, member := range listed {
+		entry, _ := member.(map[string]any)
+		if _, found := entry["leader"]; found {
+			t.Errorf("the members of an EtcdCluster status must not carry a leader field, got %v", entry)
+		}
+	}
+
+	for _, member := range h.members(cluster) {
+		storedMember := unstructuredOf("EtcdMember", member.Namespace, member.Name)
+		if err := h.client.Get(ctx, client.ObjectKeyFromObject(&member), storedMember); err != nil {
+			t.Fatalf("reading EtcdMember %s: %v", member.Name, err)
+		}
+		memberStatus, _ := storedMember.Object["status"].(map[string]any)
+		if _, found := memberStatus["leader"]; found {
+			t.Errorf("the status of EtcdMember %s must not carry a leader field, got %v", member.Name, memberStatus)
+		}
 	}
 }
 
@@ -528,6 +570,20 @@ func (h *harness) setLeader(cluster *etcdv1alpha1.EtcdCluster, name string) {
 	}
 }
 
+// leaderName returns the name of the member the fake etcd lists as leader.
+func (h *harness) leaderName() string {
+	h.t.Helper()
+	h.protocol.mu.Lock()
+	defer h.protocol.mu.Unlock()
+	for _, listed := range h.protocol.members {
+		if listed.Leader {
+			return listed.Name
+		}
+	}
+	h.t.Fatal("the fake etcd lists no leader")
+	return ""
+}
+
 func TestDataLossReplacesMemberAtSameOrdinal(t *testing.T) {
 	h := newHarness(t)
 	cluster, members := h.readyCluster("east", 3)
@@ -560,6 +616,30 @@ func TestDataLossReplacesMemberAtSameOrdinal(t *testing.T) {
 	}
 	if !h.allReady(cluster) {
 		t.Errorf("the cluster should settle Ready again, got %+v", cluster.Status)
+	}
+}
+
+// A replacement moves leadership away from the member before removing it,
+// exactly as a scale-down does: the leader is not taken out from under the
+// cluster.
+func TestReplacementMovesLeaderBeforeRemovingIt(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	victim := memberByName(t, members, "east-1")
+	claim := h.claim(victim)
+	if claim == nil {
+		t.Fatalf("member east-1 has no claim")
+	}
+	if err := h.client.Delete(context.Background(), claim); err != nil {
+		t.Fatalf("deleting the claim: %v", err)
+	}
+	h.protocol.calls = nil
+	h.reconcile(cluster)
+	calls := h.callOrder()
+	if move, remove := slices.Index(calls, "MoveLeader"), slices.Index(calls, "Remove"); move < 0 || remove < 0 || move > remove {
+		t.Errorf("the leader should have been moved before the replacement removed it, got calls %v", calls)
 	}
 }
 
@@ -612,6 +692,122 @@ func TestRollOnVersionChangeRestartsFollowersThenLeader(t *testing.T) {
 	}
 }
 
+// The arguments a user writes in the Pod template reach every member Pod, the
+// operator's first and the user's after with the user's value where a flag
+// is named twice; changing them rolls the members one at a time, followers
+// first and the leader last.
+func TestArgChangeRollsMembersOneByOneLeadersLast(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	h.setLeader(cluster, "east-1")
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+	}
+	cluster = h.reupdate(cluster)
+	h.counter.deletes = nil
+	cluster, members := h.settle(cluster)
+	for _, member := range members {
+		pod := h.pod(&member)
+		if pod == nil {
+			t.Fatalf("member %s has no Pod", member.Name)
+		}
+		args := pod.Spec.Containers[0].Args
+		joined := strings.Join(args, " ")
+		for _, want := range []string{" --quota-backend-bytes 1024 ", " --feature-gates=Example=true ", " --experimental-initial-corrupt-check"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("the Pod of %s should carry %q, got %v", member.Name, strings.TrimSpace(want), args)
+			}
+		}
+		if strings.Contains(joined, " --quota-backend-bytes 2147483648 ") {
+			t.Errorf("the user's --quota-backend-bytes should replace the operator's in the Pod of %s, got %v", member.Name, args)
+		}
+		if args[0] != "--name" || args[1] != "$(POD_NAME)" {
+			t.Errorf("the operator's args should stay first in the Pod of %s, got %v", member.Name, args)
+		}
+	}
+	var deleted []string
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			deleted = append(deleted, d.name)
+		}
+	}
+	if len(deleted) != 3 {
+		t.Fatalf("all 3 Pods should be restarted once, got %v", deleted)
+	}
+	if deleted[len(deleted)-1] != "east-1" {
+		t.Errorf("the leader east-1 should be restarted last, got order %v", deleted)
+	}
+	if h.callCount("MoveLeader") == 0 {
+		t.Error("leadership should be moved before restarting the leader")
+	}
+	// A settled pass with the merged args in every member's template writes
+	// nothing: overlaying what the members carry leaves it as it is.
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	if h.counter.writes != 0 {
+		t.Errorf("a settled pass with user args should write nothing, made %d writes", h.counter.writes)
+	}
+}
+
+// A template that tries to set a flag the operator owns is a permanent
+// failure: the cluster reports the stable reason naming the flag, and the
+// members, their Pods and their claims are left as they were.
+func TestProtectedArgInTemplateIsRefusedWithoutChangingMembersOrPods(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--experimental-initial-corrupt-check",
+		"--data-dir=/tmp/etcd",
+		"--feature-gates=Example=true",
+	}
+	cluster = h.reupdate(cluster)
+	before := h.versionsOf(cluster.Namespace)
+	pods := map[string][]string{}
+	for _, member := range h.members(cluster) {
+		pods[member.Name] = h.pod(&member).Spec.Containers[0].Args
+	}
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	ready := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != etcdv1alpha1.ReasonEtcdProtectedFlag {
+		t.Fatalf("Ready should be False with reason %s, got %+v", etcdv1alpha1.ReasonEtcdProtectedFlag, ready)
+	}
+	if !strings.Contains(ready.Message, "--data-dir") {
+		t.Errorf("the condition should name the offending flag --data-dir, got %q", ready.Message)
+	}
+	if cluster.Status.Phase != etcdv1alpha1.EtcdClusterPhaseFailed {
+		t.Errorf("the phase should be Failed for a permanent template error, got %q", cluster.Status.Phase)
+	}
+	after := h.versionsOf(cluster.Namespace)
+	for key, version := range before {
+		if key == "EtcdCluster/"+cluster.Name || strings.HasPrefix(key, "Secret/") ||
+			strings.HasPrefix(key, "Certificate/") || strings.HasPrefix(key, "Issuer/") ||
+			strings.HasPrefix(key, "Service/") || strings.HasPrefix(key, "ConfigMap/") ||
+			strings.HasPrefix(key, "PodDisruptionBudget/") || strings.HasPrefix(key, "Job/") ||
+			strings.HasPrefix(key, "EtcdSnapshot/") {
+			continue
+		}
+		if after[key] != version {
+			t.Errorf("%s changed resourceVersion from %s to %s under a refused template", key, version, after[key])
+		}
+	}
+	for name, want := range pods {
+		if got := h.pod(memberByName(t, h.members(cluster), name)).Spec.Containers[0].Args; !slices.Equal(got, want) {
+			t.Errorf("the Pod of %s should keep its args %v, got %v", name, want, got)
+		}
+	}
+	for _, member := range h.members(cluster) {
+		if member.Spec.PodTemplate.Spec.Containers[0].Args == nil {
+			t.Errorf("member %s should keep its template", member.Name)
+		}
+	}
+}
+
 func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 1)
@@ -648,6 +844,31 @@ func TestDeletionWaitsForOtherFinalizersThenTearsDown(t *testing.T) {
 		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	}
 	t.Error("the EtcdCluster should be gone after deletion")
+}
+
+// Flags outside the protected list still reach every member Pod.
+func TestUnprotectedArgInTemplateReachesMemberPods(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+	}
+	cluster = h.reupdate(cluster)
+	_, members := h.settle(cluster)
+	for _, member := range members {
+		pod := h.pod(&member)
+		if pod == nil {
+			t.Fatalf("member %s has no Pod", member.Name)
+		}
+		joined := strings.Join(pod.Spec.Containers[0].Args, " ")
+		for _, want := range []string{"--feature-gates=Example=true", "--experimental-initial-corrupt-check"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("the Pod of %s should carry %q, got %v", member.Name, want, pod.Spec.Containers[0].Args)
+			}
+		}
+	}
 }
 
 func TestPausedStopsMutationsButRefreshesStatus(t *testing.T) {
@@ -719,7 +940,7 @@ func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	if !slices.EqualFunc(before, cluster.Status.Members, func(a, b etcdv1alpha1.EtcdClusterMember) bool {
 		return a.Name == b.Name && a.MemberID == b.MemberID && a.State == b.State &&
-			a.Ready == b.Ready && a.Leader == b.Leader
+			a.Ready == b.Ready
 	}) {
 		t.Errorf("an unreachable etcd should keep the last observed members, before %+v got %+v", before, cluster.Status.Members)
 	}
@@ -735,15 +956,7 @@ func TestMembersErrorKeepsLastKnownMemberStatus(t *testing.T) {
 func TestMembersErrorStillProbesKnownMembers(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 3)
-	leader := ""
-	for _, member := range cluster.Status.Members {
-		if member.Leader {
-			leader = member.Name
-		}
-	}
-	if leader == "" {
-		t.Fatalf("no leader member in %+v", cluster.Status.Members)
-	}
+	leader := h.leaderName()
 	down := map[string]bool{}
 	for _, member := range cluster.Status.Members {
 		if member.Name != leader {
@@ -1077,6 +1290,106 @@ func TestManualMemberKeepsItsOwnTemplateAndSurvivesScaleDown(t *testing.T) {
 	wantEndpoints = []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-3")}
 	if !slices.Equal(cluster.Status.Endpoints, wantEndpoints) {
 		t.Errorf("status.endpoints after scale-down, want %v, got %v", wantEndpoints, cluster.Status.Endpoints)
+	}
+}
+
+// Cluster-level etcd args reach a manual member's Pod without rewriting the
+// manual member's own template, and changing the cluster args rolls the
+// manual member's Pod.
+func TestClusterArgsReachAndRollManualMember(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	ctx := context.Background()
+	own := cluster.Spec.PodTemplate.DeepCopy()
+	own.Spec.Containers[0].Args = []string{"--logger", "zap"}
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 4)
+	joined := h.storedMember(manual)
+	pod := h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod")
+	}
+	joinedArgs := " " + strings.Join(pod.Spec.Containers[0].Args, " ") + " "
+	if !strings.Contains(joinedArgs, " --logger zap ") {
+		t.Errorf("the manual member's Pod should carry its own arg, got %v", pod.Spec.Containers[0].Args)
+	}
+	beforeUID := pod.UID
+
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--log-level=debug",
+	}
+	cluster = h.reupdate(cluster)
+	h.settleMembers(cluster, 4)
+	joined = h.storedMember(manual)
+	if !apiequality.Semantic.DeepEqual(own, joined.Spec.PodTemplate) {
+		t.Errorf("the manual member's template should stay the user's own, got %+v", joined.Spec.PodTemplate)
+	}
+	pod = h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod after the cluster args change")
+	}
+	if pod.UID == beforeUID {
+		t.Error("changing the cluster args should roll the manual member's Pod")
+	}
+	joinedArgs = " " + strings.Join(pod.Spec.Containers[0].Args, " ") + " "
+	for _, want := range []string{" --quota-backend-bytes 1024 ", " --log-level=debug ", " --logger zap "} {
+		if !strings.Contains(joinedArgs, want) {
+			t.Errorf("the manual member's Pod should carry %q, got %v", strings.TrimSpace(want), pod.Spec.Containers[0].Args)
+		}
+	}
+	if strings.Contains(joinedArgs, "--quota-backend-bytes 2147483648") {
+		t.Errorf("the cluster's --quota-backend-bytes should replace the operator's, got %v", pod.Spec.Containers[0].Args)
+	}
+}
+
+// A protected flag in a member-level template is reported on the cluster with
+// the stable ProtectedFlag condition naming the flag, not swallowed by the
+// member controller.
+func TestProtectedArgInManualMemberTemplateIsReportedOnTheCluster(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	ctx := context.Background()
+	own := mustTemplate(t, cluster)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-1", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	joined := h.storedMember(manual)
+	pod := h.pod(joined)
+	if pod == nil {
+		t.Fatal("the manual member should have a Pod")
+	}
+	podUID := pod.UID
+
+	joined.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--data-dir=/tmp/etcd"}
+	if err := h.client.Update(ctx, joined); err != nil {
+		t.Fatalf("editing the manual member's template: %v", err)
+	}
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	ready := h.conditionOf(cluster, etcdv1alpha1.ConditionReady)
+	if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != etcdv1alpha1.ReasonEtcdProtectedFlag {
+		t.Fatalf("Ready should be False with reason %s, got %+v", etcdv1alpha1.ReasonEtcdProtectedFlag, ready)
+	}
+	if !strings.Contains(ready.Message, "--data-dir") {
+		t.Errorf("the condition should name the offending flag --data-dir, got %q", ready.Message)
+	}
+	if got := h.pod(h.storedMember(manual)); got == nil || got.UID != podUID {
+		t.Errorf("the manual member's Pod should be left as it was, got %+v", got)
 	}
 }
 

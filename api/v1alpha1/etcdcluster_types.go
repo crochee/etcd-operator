@@ -27,6 +27,20 @@ const (
 	EtcdRoleLearner = "learner"
 )
 
+// EtcdRetainedDataLabel marks the data claim of the last member of an
+// EtcdCluster scaled to zero: its value is "true", the claim is owned by the
+// EtcdCluster instead of the EtcdMember, and the member controller skips it
+// when it cleans up the member. It is the claim the operator keeps so that
+// scaling to zero does not lose the data.
+const EtcdRetainedDataLabel = "etcd.crochee.io/retained-data"
+
+// EtcdClusterAcceptEmptyAnnotation is the user's explicit acceptance of an
+// empty cluster when the retained data claim is gone or no longer holds the
+// latched etcd cluster: set it to "true" and the operator discards the
+// unusable retained data, seeds a new empty cluster and latches its new
+// cluster ID.
+const EtcdClusterAcceptEmptyAnnotation = "etcd.crochee.io/accept-empty-cluster"
+
 // EtcdTrustedCAConfigMapSuffix is what follows the name of an EtcdCluster in
 // the name of the ConfigMap holding the CA bundle its members mount, under
 // ca.crt, and its own CA under EtcdOwnCAKey.
@@ -64,6 +78,14 @@ const EtcdMemberRestartHashAnnotation = "etcd.crochee.io/restart-hash"
 // Pod that does not carry the same token.
 const EtcdMemberRestartAnnotation = "etcd.crochee.io/restart-token"
 
+// EtcdMemberReadyTemplateHashAnnotation is the hash of the Pod template the
+// member was last observed answering the etcd protocol under, as its member
+// spec named it then. A member whose annotation names another hash, or none,
+// has not been Ready once since its template last changed: its Pod does not
+// come up on the template it was given, so the operator neither recreates nor
+// replaces the member.
+const EtcdMemberReadyTemplateHashAnnotation = "etcd.crochee.io/ready-template-hash"
+
 // EtcdPodRestartTokenAnnotation is on the Pod of a member: the value of the
 // restart annotation of its EtcdMember when the Pod was started.
 const EtcdPodRestartTokenAnnotation = "etcd.crochee.io/restart-token"
@@ -86,6 +108,31 @@ const EtcdAdminUser = "etcd-admin"
 // may have. Its members are named <etcdcluster>-<ordinal>, and that is the
 // hostname of the member's Pod, at most 63 characters.
 const MaxEtcdClusterNameLength = 53
+
+// EtcdProtectedArgs are the etcd flags the operator must own: the member's
+// identity, its data directory, its listening and advertised addresses, its
+// initial cluster and its TLS settings. A Pod template whose etcd container
+// sets any of them is refused rather than silently overridden or dropped.
+// Every other flag passes through.
+var EtcdProtectedArgs = []string{
+	"--name",
+	"--data-dir",
+	"--listen-peer-urls",
+	"--listen-client-urls",
+	"--initial-advertise-peer-urls",
+	"--advertise-client-urls",
+	"--initial-cluster",
+	"--initial-cluster-token",
+	"--initial-cluster-state",
+	"--cert-file",
+	"--key-file",
+	"--trusted-ca-file",
+	"--peer-cert-file",
+	"--peer-key-file",
+	"--peer-trusted-ca-file",
+	"--client-cert-auth",
+	"--peer-client-cert-auth",
+}
 
 // EtcdClusterFinalizer holds the deletion of an EtcdCluster until none of its
 // EtcdMembers is left. While another finalizer holds the object, the operator
@@ -209,6 +256,10 @@ const (
 	// ReasonEtcdSnapshotRestorePending: the seed member is restoring the
 	// configured snapshot before the cluster forms.
 	ReasonEtcdSnapshotRestorePending = "SnapshotRestorePending"
+	// ReasonEtcdScaledToZero: spec.replicas is 0 and no member runs; the
+	// cluster is stopped on purpose. status.retainedDataClaim names the
+	// data claim kept for scaling back up, when one is retained.
+	ReasonEtcdScaledToZero = "ScaledToZero"
 
 	// Reasons Ready is False and no retry of the operator's moves it on.
 	//
@@ -227,9 +278,27 @@ const (
 	// for good, or the manifests cannot be built from the spec; the message
 	// names what and why.
 	ReasonEtcdProvisioningFailed = "ProvisioningFailed"
+	// ReasonEtcdProtectedFlag: the Pod template's etcd container sets a flag
+	// in EtcdProtectedArgs that the operator owns; the message names the
+	// flag. The members, Pods and claims are left as they are.
+	ReasonEtcdProtectedFlag = "ProtectedFlag"
 	// ReasonEtcdSnapshotRestoreFailed: the seed member failed to restore the
 	// configured snapshot; the message names the Pod and the failure.
 	ReasonEtcdSnapshotRestoreFailed = "SnapshotRestoreFailed"
+	// ReasonEtcdMemberNeverReady: a member has not answered the etcd
+	// protocol once since the Pod template in its spec was last set: its Pod
+	// does not come up on the template it was given, so the operator neither
+	// recreates nor replaces it. The message names the member; fixing the
+	// template moves it on.
+	ReasonEtcdMemberNeverReady = "MemberNeverReady"
+
+	// ReasonEtcdRetainedDataUnavailable: the data claim retained from the
+	// last member scaled to zero is gone or being deleted, or the member
+	// resuming it reports a different etcd cluster ID than the one latched
+	// in status.clusterID. The operator refuses to resume the cluster and
+	// leaves it as it is until the user accepts an empty cluster with
+	// EtcdClusterAcceptEmptyAnnotation.
+	ReasonEtcdRetainedDataUnavailable = "RetainedDataUnavailable"
 
 	// Reasons of QuorumAtRisk.
 	//
@@ -403,7 +472,7 @@ type EtcdClusterBackupSpec struct {
 // EtcdClusterSpec defines the desired state of an EtcdCluster.
 // The first rule judges a spec without replicas too, because the API server
 // checks every default, the default of replicas included, against the rules.
-// +kubebuilder:validation:XValidation:rule="!has(self.replicas) || self.replicas % 2 == 1",fieldPath=.replicas,message="replicas must be an odd number: 1, 3, 5 or 7"
+// +kubebuilder:validation:XValidation:rule="!has(self.replicas) || self.replicas == 0 || self.replicas % 2 == 1",fieldPath=.replicas,message="replicas must be 0 or an odd number: 0, 1, 3, 5 or 7"
 // +kubebuilder:validation:XValidation:rule="(has(oldSelf.ca) && has(oldSelf.ca.issuerRef)) == (has(self.ca) && has(self.ca.issuerRef))",fieldPath=.ca,message="ca.issuerRef cannot be added or removed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.issuerRef) || (has(oldSelf.ca) && has(oldSelf.ca.issuerRef) && oldSelf.ca.issuerRef == self.ca.issuerRef)",fieldPath=.ca,message="ca.issuerRef cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.rotateBefore) || duration(self.ca.rotateBefore) > duration('0s')",message="ca.rotateBefore must be positive"
@@ -425,17 +494,19 @@ type EtcdClusterSpec struct {
 	// +kubebuilder:validation:Pattern=`^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$`
 	Version string `json:"version"`
 
-	// Replicas is the number of members of the etcd cluster. It must be odd
-	// for etcd to keep quorum. Growing it adds members one at a time, each
-	// as a learner promoted once it has caught up; shrinking it removes the
-	// highest ordinal that keeps quorum, one at a time. It sizes the members
-	// the operator creates: an EtcdMember a user created by hand does not
-	// count against it and is never removed to scale down.
+	// Replicas is the number of members of the etcd cluster. It must be 0 or
+	// odd for etcd to keep quorum. Growing it adds members one at a time,
+	// each as a learner promoted once it has caught up; shrinking it removes
+	// the highest ordinal that keeps quorum, one at a time. Zero stops the
+	// cluster: no member runs, and the data claim of the last member is kept
+	// and named by status.retainedDataClaim. It sizes the members the
+	// operator creates: an EtcdMember a user created by hand does not count
+	// against it and is never removed to scale down.
 	// +kubebuilder:default=3
-	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=7
 	// +optional
-	Replicas int32 `json:"replicas,omitempty"`
+	Replicas int32 `json:"replicas"`
 
 	// VolumeClaimTemplates are the claims every member keeps its data on: one
 	// claim per template per member, named <name>-<member>. The one named
@@ -469,8 +540,10 @@ type EtcdClusterSpec struct {
 	// PodTemplate is the Pod every member is built from, the user's input:
 	// it has to hold a container named etcd. The operator overlays what the
 	// etcd protocol requires: the image of the etcd container
-	// (<repository>:<version>), its command and flags, the certificate
-	// volumes and mounts and the claims of spec.volumeClaimTemplates; the
+	// (<repository>:<version>), its command, the certificate volumes and
+	// mounts and the claims of spec.volumeClaimTemplates; the flags in the
+	// etcd container's args are merged over the operator's (same-named user
+	// flags win, other user flags follow, EtcdProtectedArgs are refused). The
 	// rest (resources, probes, affinity, other volumes and containers) is the
 	// user's. Each EtcdMember hands the template in its own spec to its Pod.
 	PodTemplate *corev1.PodTemplateSpec `json:"podTemplate"`
@@ -495,10 +568,6 @@ type EtcdClusterMember struct {
 	// Ready reports whether the member answers the etcd protocol.
 	// +optional
 	Ready bool `json:"ready,omitempty"`
-
-	// Leader reports whether the member has the leadership of the etcd cluster.
-	// +optional
-	Leader bool `json:"leader,omitempty"`
 }
 
 // EtcdCAStatus reports the Issuer that signs the certificates of an
@@ -578,6 +647,14 @@ type EtcdClusterStatus struct {
 	// +listMapKey=name
 	// +optional
 	Members []EtcdClusterMember `json:"members,omitempty"`
+
+	// RetainedDataClaim is the name of the data claim, data-<member>, the
+	// operator kept from the last member of an EtcdCluster scaled to zero:
+	// the claim is owned by the EtcdCluster and marked with
+	// EtcdRetainedDataLabel. The member is named by what follows data-.
+	// Absent while nothing is retained.
+	// +optional
+	RetainedDataClaim string `json:"retainedDataClaim,omitempty"`
 
 	// Maintenance reports the progress of the alarm remediation under way.
 	// +optional
@@ -683,11 +760,6 @@ type EtcdMemberStatus struct {
 	// +optional
 	Ready bool `json:"ready"`
 
-	// Leader reports whether the member has the leadership of the etcd cluster.
-	// It is stored even when false.
-	// +optional
-	Leader bool `json:"leader"`
-
 	// PeerURL is where the other members reach this one.
 	// +optional
 	PeerURL string `json:"peerURL,omitempty"`
@@ -708,7 +780,6 @@ type EtcdMemberStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"
 // +kubebuilder:printcolumn:name="State",type=string,JSONPath=".status.state"
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=".status.ready"
-// +kubebuilder:printcolumn:name="Leader",type=string,JSONPath=".status.leader"
 // +kubebuilder:printcolumn:name="Member ID",type=string,JSONPath=".status.memberID"
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=".metadata.creationTimestamp"
 

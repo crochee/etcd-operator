@@ -103,6 +103,9 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if cluster.Spec.Paused {
 		return ctrl.Result{}, nil
 	}
+	if retainedDataUnavailableReported(cluster) {
+		return ctrl.Result{RequeueAfter: memberRequeue}, nil
+	}
 	// The peer and server certificates of the member are its own: issued by
 	// the Issuer of the cluster into Secrets named after the member, owned by
 	// it, so that they go with the member.
@@ -139,6 +142,15 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	// cluster controller replaces it, never a fresh claim under the old
 	// identity.
 	if member.Status.MemberID == "" {
+		if resumingRetainedData(cluster, member) {
+			_, usable, err := lookupClaim(ctx, r.Client, member.Namespace, dataClaimName(member))
+			switch {
+			case err != nil:
+				return ctrl.Result{}, fmt.Errorf("reading the retained data claim of EtcdMember %s: %w", member.Name, err)
+			case !usable:
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
+		}
 		for _, claimTemplate := range cluster.Spec.VolumeClaimTemplates {
 			name := ClaimName(claimTemplate.Name, member.Name)
 			claim := &corev1.PersistentVolumeClaim{}
@@ -148,6 +160,11 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 				continue
 			case !apierrors.IsNotFound(err):
 				return ctrl.Result{}, fmt.Errorf("reading the claim %s of EtcdMember %s: %w", name, member.Name, err)
+			}
+			// The member resuming the retained data must use that claim: an
+			// empty data directory never starts under its old identity.
+			if claimTemplate.Name == dataVolume && resumingRetainedData(cluster, member) {
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
 			}
 			desired, err := MemberClaim(cluster, member, claimTemplate, r.Scheme)
 			if err != nil {
@@ -215,10 +232,10 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	}
 
 	// No Pod: start it from the template the member's spec carries. A member
-	// etcd does not list yet waits — only the seed of a forming cluster runs
-	// before etcd lists it.
+	// etcd does not list yet waits — only the seed of a forming cluster and
+	// the member resuming its retained data claim run before etcd lists it.
 	bootstrap := memberIsSeed(cluster, member)
-	if !bootstrap && member.Status.MemberID == "" {
+	if !bootstrap && !resumingRetainedData(cluster, member) && member.Status.MemberID == "" {
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
 	podSpec := PodSpec{
@@ -274,15 +291,15 @@ func (r *EtcdMemberReconciler) restartPod(ctx context.Context, member *etcdv1alp
 }
 
 // memberRole returns the role label of the Pod of a member: what etcd last
-// reported of it, the seed of the forming cluster as a voter and anyone else
-// not listed yet as a learner.
+// reported of it, the seed of the forming cluster and the member resuming its
+// retained data as a voter, and anyone else not listed yet as a learner.
 func memberRole(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) string {
 	switch {
 	case member.Status.State == etcdv1alpha1.EtcdMemberVoter:
 		return etcdv1alpha1.EtcdRoleVoter
 	case member.Status.State == etcdv1alpha1.EtcdMemberLearner:
 		return etcdv1alpha1.EtcdRoleLearner
-	case memberIsSeed(cluster, member):
+	case memberIsSeed(cluster, member), resumingRetainedData(cluster, member):
 		return etcdv1alpha1.EtcdRoleVoter
 	default:
 		return etcdv1alpha1.EtcdRoleLearner
@@ -324,6 +341,12 @@ func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1a
 	}
 	for i := range claims.Items {
 		claim := &claims.Items[i]
+		// The data claim of a member stopped to scale to zero carries the
+		// retention marker: it is owned by the EtcdCluster and holds the
+		// data across the stop.
+		if claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel] == "true" {
+			continue
+		}
 		if claim.DeletionTimestamp.IsZero() {
 			if err := c.Delete(ctx, claim); err != nil && !apierrors.IsNotFound(err) {
 				return false, fmt.Errorf("deleting the claim of EtcdMember %s: %w", member.Name, err)

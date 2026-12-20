@@ -37,10 +37,8 @@ func observedVersion(cluster *etcdv1alpha1.EtcdCluster, listed []Member) string 
 	return cluster.Spec.Version
 }
 
-// createMember creates the EtcdMember of the ordinal, named
-// <cluster>-<ordinal> and owned by the cluster.
-func (p *pass) createMember(ctx context.Context, ordinal int) (*etcdv1alpha1.EtcdMember, error) {
-	name := MemberName(p.cluster, ordinal)
+// createMember creates the EtcdMember called name and owned by the cluster.
+func (p *pass) createMember(ctx context.Context, name string) (*etcdv1alpha1.EtcdMember, error) {
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:       name,
@@ -180,7 +178,6 @@ func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.
 	if entry != nil {
 		desired.MemberID = strconv.FormatUint(entry.ID, 10)
 		desired.State = stateOf(entry.Learner)
-		desired.Leader = entry.Leader
 	}
 	now := metav1.NewTime(p.now)
 	desired.Conditions = []metav1.Condition{
@@ -252,12 +249,6 @@ func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMe
 	return nil
 }
 
-// dataClaimName returns the name of the claim of a member that etcd keeps
-// its data on: the template named data, claimed by the member.
-func dataClaimName(member *etcdv1alpha1.EtcdMember) string {
-	return ClaimName(dataVolume, member.Name)
-}
-
 // claimsPresent reports whether every claim of the member is there and none
 // is on its way out: one claim per claim template of the EtcdCluster.
 func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, error) {
@@ -272,7 +263,7 @@ func membersFromStatus(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1
 		}
 		members = append(members, Member{
 			Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name),
-			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready, Leader: entry.Leader,
+			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready,
 		})
 	}
 	return members
@@ -320,6 +311,9 @@ func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
 	}
 	if done, s := p.readinessGate(); done {
 		return true, s, nil
+	}
+	if done, s, err := p.restoreRetainedData(ctx); done || err != nil {
+		return true, s, err
 	}
 	if done, s, err := p.scaleDown(ctx); done || err != nil {
 		return done, s, err
@@ -471,7 +465,12 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 			fmt.Sprintf("removed %s, whose claim is %s, from the etcd cluster; a new member takes its place", member.Name, state))
 	}
 	// Recreate ladder: a member whose etcd does not answer past the timeout
-	// has its Pod recreated; at MaxRecreates it is replaced.
+	// has its Pod recreated; at MaxRecreates it is replaced. A member that
+	// has not answered once since the Pod template in its spec was last set
+	// never enters the ladder: its Pod does not come up on the template it
+	// was given, so recreating it cannot help and replacing it would delete
+	// its data. It is handed another template when the cluster asks for one,
+	// and reported otherwise.
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
 			continue
@@ -488,11 +487,17 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if !unready {
 			continue
 		}
-		pod := p.pods[member.Name]
-		if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		if neverReadyOnTemplate(p.cluster, member) {
+			if done, s, err := p.neverReadyMemberCheck(ctx, member); done || err != nil {
+				return done, s, err
+			}
 			continue
 		}
 		if p.now.Sub(unreadySince(member, p.now)) < p.r.memberReadyTimeout() {
+			continue
+		}
+		pod := p.pods[member.Name]
+		if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
 			continue
 		}
 		if member.Status.RecreateCount >= p.r.maxRecreates() {
@@ -617,21 +622,29 @@ func (p *pass) readinessGate() (bool, stage) {
 // scaleDown removes one member per pass when more members the operator
 // manages exist than spec.replicas asks for: the highest ordinal whose
 // removal keeps quorum, after a best-effort leader move. A member a user
-// created by hand is not counted and never removed.
+// created by hand is not counted and never removed. Scaling to zero stops
+// the last member without a protocol MemberRemove: etcd refuses to remove
+// its last voter, so the member's data claim is retained first and the
+// member is stopped in the next pass.
 func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 	active := 0
+	var managed []*etcdv1alpha1.EtcdMember
 	candidates := make([]Member, 0, len(p.listed))
 	for _, member := range p.members {
 		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
 			continue
 		}
 		active++
+		managed = append(managed, member)
 		if entry := p.entry(member); entry != nil {
 			candidates = append(candidates, *entry)
 		}
 	}
 	if active <= int(p.cluster.Spec.Replicas) {
 		return false, stage{}, nil
+	}
+	if p.cluster.Spec.Replicas == 0 && active == 1 && canStopLastMember(candidates, p.listed) {
+		return p.retainLastMember(ctx, managed[0])
 	}
 	victim, ok := scaleDownVictim(candidates, p.listed)
 	if !ok {
@@ -706,7 +719,7 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 			"waiting for %s to finish terminating before %s replaces it", old, MemberName(p.cluster, next)), nil
 	}
-	member, err := p.createMember(ctx, next)
+	member, err := p.createMember(ctx, MemberName(p.cluster, next))
 	if err != nil {
 		return true, stage{}, err
 	}
@@ -996,7 +1009,6 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 			desired := member.Status.DeepCopy()
 			desired.ObservedGeneration = member.Generation
 			desired.Ready = false
-			desired.Leader = false
 			now := metav1.NewTime(p.now)
 			desired.Conditions = []metav1.Condition{{
 				Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: etcdv1alpha1.ReasonEtcdObjectConflict,
@@ -1019,16 +1031,13 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 				desired.MemberID = entry.MemberID
 				desired.State = entry.State
 				desired.Ready = entry.Ready && entry.State == etcdv1alpha1.EtcdMemberVoter
-				desired.Leader = entry.Leader
 			} else {
 				desired.MemberID = ""
 				desired.State = ""
 				desired.Ready = false
-				desired.Leader = false
 			}
 		} else {
 			desired.Ready = false
-			desired.Leader = false
 		}
 		reason, message := p.memberCondition(member, listed)
 		readyStatus := metav1.ConditionFalse
@@ -1058,6 +1067,11 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
+		}
+		if p.live && listed && entry.Ready {
+			if err := p.recordReadyTemplate(ctx, member); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1190,7 +1204,6 @@ func statusMembers(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.Et
 			MemberID: strconv.FormatUint(member.ID, 10),
 			State:    stateOf(member.Learner),
 			Ready:    member.Ready,
-			Leader:   member.Leader,
 		})
 	}
 	slices.SortFunc(status, func(a, b etcdv1alpha1.EtcdClusterMember) int { return strings.Compare(a.Name, b.Name) })

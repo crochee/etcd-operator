@@ -378,6 +378,267 @@ func TestOverlayTemplateKeepsTheUserAndAddsTheProtocol(t *testing.T) {
 	}
 }
 
+// The arguments a user writes in the Pod template of the etcd container are
+// merged into the operator's command line: the operator's flags keep their
+// order and place, a user flag of the same name replaces the operator's
+// (whether written `--flag value` or `--flag=value`), and the user's own
+// flags follow the operator's in the user's order.
+func TestOverlayTemplateMergesTheUserEtcdArgs(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--auto-compaction-retention=10m",
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+		"--logger", "zap",
+	}
+	template := mustTemplate(t, cluster)
+	want := []string{
+		"--name", "$(POD_NAME)",
+		"--data-dir", "/var/lib/etcd",
+		"--listen-peer-urls", "https://0.0.0.0:2380",
+		"--initial-advertise-peer-urls", "$(PEER_URL)",
+		"--listen-client-urls", "https://0.0.0.0:2379",
+		"--advertise-client-urls", "$(CLIENT_URL)",
+		"--initial-cluster", "$(INITIAL_CLUSTER)",
+		"--initial-cluster-token", "$(INITIAL_CLUSTER_TOKEN)",
+		"--initial-cluster-state", "$(INITIAL_CLUSTER_STATE)",
+		"--client-cert-auth",
+		"--trusted-ca-file", "/etc/etcd/ca/ca.crt",
+		"--cert-file", "/etc/etcd/server/tls.crt",
+		"--key-file", "/etc/etcd/server/tls.key",
+		"--peer-client-cert-auth",
+		"--peer-trusted-ca-file", "/etc/etcd/ca/ca.crt",
+		"--peer-cert-file", "/etc/etcd/peer/tls.crt",
+		"--peer-key-file", "/etc/etcd/peer/tls.key",
+		"--auto-compaction-mode", "periodic",
+		"--auto-compaction-retention=10m",
+		"--quota-backend-bytes", "1024",
+		"--listen-metrics-urls", "http://0.0.0.0:2381",
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+		"--logger", "zap",
+	}
+	if got := template.Spec.Containers[0].Args; !slices.Equal(got, want) {
+		t.Errorf("the etcd args should be the operator's with the user's merged over them\n got %v\nwant %v", got, want)
+	}
+}
+
+// The overlay is idempotent: a template that already carries the merged args
+// (the effective template a member keeps in its spec) overlays to the same
+// args again, and so does the member's own template.
+func TestOverlayTemplateWithUserArgsIsIdempotent(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--auto-compaction-retention=10m",
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+		"--logger", "zap",
+	}
+	first := mustTemplate(t, cluster)
+	cluster.Spec.PodTemplate = first
+	second := mustTemplate(t, cluster)
+	if diff := cmp.Diff(first, second); diff != "" {
+		t.Errorf("overlaying an already overlaid template should change nothing, diff (-first +second):\n%s", diff)
+	}
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: first},
+	}
+	overlaid, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
+	if err != nil {
+		t.Fatalf("overlaying the member template: %v", err)
+	}
+	if diff := cmp.Diff(first.Spec.Containers[0].Args, overlaid.Spec.Containers[0].Args); diff != "" {
+		t.Errorf("the args of a member built from an already overlaid template should be the same, diff (-first +member):\n%s", diff)
+	}
+}
+
+// The merge works on flag groups: a token starting with -- starts a group, a
+// following token starting no flag is its value, --flag=value is a group on
+// its own and a boolean flag without a value is a group on its own.
+func TestMergeArgsLaysUserFlagsOverOperatorFlags(t *testing.T) {
+	operator := []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648"}
+	cases := []struct {
+		name string
+		user []string
+		want []string
+	}{
+		{
+			name: "no user args keep the operator's",
+			want: operator,
+		},
+		{
+			name: "user-only flags follow the operator's in the user's order",
+			user: []string{"--logger", "zap", "--feature-gates=A=true", "--experimental-x"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
+				"--logger", "zap", "--feature-gates=A=true", "--experimental-x"},
+		},
+		{
+			name: "a same-named --flag value replaces the operator's group in place",
+			user: []string{"--quota-backend-bytes", "1024", "--logger", "zap"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "1024", "--logger", "zap"},
+		},
+		{
+			name: "a same-named --flag=value replaces the operator's group in place",
+			user: []string{"--quota-backend-bytes=1024"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes=1024"},
+		},
+		{
+			name: "a valueless flag does not take the next flag as its value",
+			user: []string{"--experimental-x", "--logger", "zap"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
+				"--experimental-x", "--logger", "zap"},
+		},
+		{
+			name: "a repeated user flag resolves to the last, as etcd parses them",
+			user: []string{"--quota-backend-bytes", "1", "--quota-backend-bytes=2"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes=2"},
+		},
+		{
+			name: "a single-dash user flag replaces the operator's flag of the same name",
+			user: []string{"-quota-backend-bytes", "1024"},
+			want: []string{"--name", "op", "--client-cert-auth", "-quota-backend-bytes", "1024"},
+		},
+		{
+			name: "a repeated user-only flag collapses to its last occurrence",
+			user: []string{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648",
+				"--feature-gates=A=true", "--logger", "json"},
+		},
+		{
+			name: "a token starting no flag is kept in the user's order",
+			user: []string{"stray", "--x", "1"},
+			want: []string{"--name", "op", "--client-cert-auth", "--quota-backend-bytes", "2147483648", "stray", "--x", "1"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mergeArgs(operator, tc.user); !slices.Equal(got, tc.want) {
+				t.Errorf("mergeArgs\n got %v\nwant %v", got, tc.want)
+			}
+			merged := mergeArgs(operator, tc.user)
+			if again := mergeArgs(operator, merged); !slices.Equal(again, merged) {
+				t.Errorf("merging an already merged list should change nothing\nonce %v\n twice %v", merged, again)
+			}
+		})
+	}
+}
+
+// The flags the operator owns are refused in the Pod template instead of
+// being overridden or dropped, in both `--flag value` and `--flag=value`
+// forms, and the error names the offending flag.
+func TestOverlayTemplateRefusesProtectedEtcdArgs(t *testing.T) {
+	flags := []string{
+		"--name", "--data-dir", "--listen-peer-urls", "--listen-client-urls",
+		"--initial-advertise-peer-urls", "--advertise-client-urls", "--initial-cluster",
+		"--initial-cluster-token", "--initial-cluster-state", "--cert-file", "--key-file",
+		"--trusted-ca-file", "--peer-cert-file", "--peer-key-file", "--peer-trusted-ca-file",
+		"--client-cert-auth", "--peer-client-cert-auth",
+	}
+	for _, flag := range flags {
+		single := "-" + strings.TrimPrefix(flag, "--")
+		for _, args := range [][]string{
+			{flag, "value"}, {flag + "=value"}, {flag},
+			{single, "value"}, {single + "=value"}, {single},
+		} {
+			t.Run(strings.Join(args, " "), func(t *testing.T) {
+				cluster := testCluster()
+				cluster.Spec.PodTemplate.Spec.Containers[0].Args = args
+				if _, err := EffectiveTemplate(cluster); err == nil {
+					t.Fatalf("the template setting %s should be refused", flag)
+				} else if !strings.Contains(err.Error(), flag) {
+					t.Errorf("the refusal should name %s, got %v", flag, err)
+				}
+			})
+		}
+	}
+}
+
+// The etcd args of the cluster's Pod template are part of every member's
+// effective args: the operator's defaults first, then the cluster template's
+// args, then the member template's own args, which win when a flag is named
+// twice.
+func TestMemberTemplateMergesClusterArgsUnderMemberArgs(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--quota-backend-bytes", "1024",
+		"--feature-gates=Cluster=true",
+	}
+	own := testPodTemplate()
+	own.Spec.Containers[0].Args = []string{"--quota-backend-bytes=512", "--logger", "zap"}
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("66666666-6666-6666-6666-666666666666")},
+		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: own},
+	}
+	template, err := memberTemplate(cluster, member, own)
+	if err != nil {
+		t.Fatalf("overlaying the member template: %v", err)
+	}
+	args := template.Spec.Containers[0].Args
+	joined := " " + strings.Join(args, " ") + " "
+	for _, want := range []string{
+		" --name $(POD_NAME) ", " --quota-backend-bytes=512 ",
+		" --feature-gates=Cluster=true ", " --logger zap ",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the member's etcd args should carry %q, got %v", strings.TrimSpace(want), args)
+		}
+	}
+	for _, unwanted := range []string{" --quota-backend-bytes 1024 ", " --quota-backend-bytes 2147483648 "} {
+		if strings.Contains(joined, unwanted) {
+			t.Errorf("the member's --quota-backend-bytes should replace the cluster and operator values, got %v", args)
+		}
+	}
+	clusterFlag, memberFlag := slices.Index(args, "--feature-gates=Cluster=true"), slices.Index(args, "--logger")
+	if clusterFlag < 0 || memberFlag < 0 || clusterFlag > memberFlag {
+		t.Errorf("the cluster's args should come before the member's own args, got %v", args)
+	}
+	if got := own.Spec.Containers[0].Args; !slices.Equal(got, []string{"--quota-backend-bytes=512", "--logger", "zap"}) {
+		t.Errorf("the member's template should not be modified, got %v", got)
+	}
+}
+
+// Flags outside the protected list merge and pass through unchanged: no
+// per-version allowlist.
+func TestOverlayTemplateAllowsUnprotectedEtcdArgs(t *testing.T) {
+	cluster := testCluster()
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{
+		"--feature-gates=Example=true",
+		"--experimental-initial-corrupt-check",
+		"--quota-backend-bytes", "1024",
+	}
+	template := mustTemplate(t, cluster)
+	joined := strings.Join(template.Spec.Containers[0].Args, " ")
+	for _, want := range []string{"--feature-gates=Example=true", "--experimental-initial-corrupt-check", "--quota-backend-bytes 1024"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("the etcd args should carry %q, got %v", want, template.Spec.Containers[0].Args)
+		}
+	}
+}
+
+// Merging the operator's arguments over an already merged list leaves it
+// alone for any shape of user arguments.
+func TestMergeArgsIsIdempotent(t *testing.T) {
+	for _, user := range [][]string{
+		{"--quota-backend-bytes", "1024", "--feature-gates=A=true"},
+		{"--quota-backend-bytes=1024", "--auto-compaction-retention=10m"},
+		{"--logger", "zap", "--logger", "json"},
+		{"-quota-backend-bytes", "1024", "-logger", "zap"},
+		{"--logger", "zap", "--feature-gates=A=true", "--logger", "json"},
+		{"stray", "--experimental-x"},
+		{"--experimental-x", "stray", "--quota-backend-bytes", "1"},
+		{"--listen-metrics-urls"},
+		{"--quota-backend-bytes", "1", "--quota-backend-bytes", "2"},
+	} {
+		once := mergeArgs(etcdArgs(), user)
+		if twice := mergeArgs(etcdArgs(), once); !slices.Equal(twice, once) {
+			t.Errorf("merging %v over the operator's args should be idempotent\nonce %v\n twice %v", user, once, twice)
+		}
+	}
+}
+
 func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
 	configMap, err := TrustedCAConfigMap(testCluster(), testScheme, []byte("-----BEGIN CERTIFICATE-----\nabc\n-----END CERTIFICATE-----\n"))
 	if err != nil {

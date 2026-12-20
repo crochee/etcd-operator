@@ -12,13 +12,16 @@ New to the operator? See [`docs/quickstart.md`](docs/quickstart.md).
 
 ## CRDs
 
-- **EtcdCluster** — the desired cluster (`repository`, `version`, odd
-  `replicas` 1–7, `volumeClaimTemplates`, user-owned `podTemplate`, `ca`,
-  `paused`, immutable bootstrap `snapshot`, optional `backup` schedule).
+- **EtcdCluster** — the desired cluster (`repository`, `version`, `replicas`
+  0 or odd 0–7, `volumeClaimTemplates`, user-owned `podTemplate`, `ca`,
+  `paused`, immutable bootstrap `snapshot`, optional `backup` schedule;
+  `replicas: 0` stops the cluster and keeps the last member's data claim,
+  named by `status.retainedDataClaim`).
 - **EtcdMember** — persisted member state (`phase`, `recreateCount`,
-  `memberID`, `state`, `ready`, `leader`, `peerURL`, conditions); named
+  `memberID`, `state`, `ready`, `peerURL`, conditions); named
   `<cluster>-<ordinal>`; owns its Pod, claims, and its peer/server
-  Certificates and Secrets.
+  Certificates and Secrets (the retained data claim of a cluster scaled to
+  zero belongs to the `EtcdCluster` instead).
 - **EtcdSnapshot** — one member's snapshot to S3 or a fresh PVC, taken by a
   Job running the operator image's `snapshot-save` agent (`phase`, `location`,
   `sizeBytes`, `revision`).
@@ -42,7 +45,20 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   never decision inputs.
 - Promotion relies on etcd's own learner catch-up check.
 - Scale-down removes the highest ordinal whose removal keeps quorum; the leader
-  is moved first.
+  is moved first. Scaling to zero (`spec.replicas: 0`) stops the last
+  operator-managed member without a protocol `MemberRemove` and keeps its
+  `data` claim: the claim is re-parented to the `EtcdCluster`, marked
+  `etcd.crochee.io/retained-data=true` and named by `status.retainedDataClaim`
+  (`Ready=False`, reason `ScaledToZero`); the member controller skips it while
+  deleting the member's Pod and other claims. Scaling back up recreates the
+  original member name on that claim so etcd restores from the WAL with the
+  same cluster ID and data, then adds the remaining ordinals as learners. If
+  the retained claim is gone or deleting, or the resumed cluster ID differs
+  from the latched one, the cluster refuses with `RetainedDataUnavailable`
+  until the user sets `etcd.crochee.io/accept-empty-cluster=true`, which
+  discards the retained data and forms a new empty cluster. Deleting the
+  `EtcdCluster` deletes the retained claim with it (see
+  `docs/adr/0014-scale-to-zero-retains-the-last-data-claim.md`).
 - Rolling changes restart followers first, leader last, one at a time.
 - CORRUPT and NOSPACE alarms are remediated ahead of everything else with
   progress in `status.maintenance`.
@@ -65,10 +81,17 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   hold a finalizer on an `EtcdCluster` to keep it serving while a consumer
   still uses it.
 - Pod template: `EtcdCluster.spec.podTemplate` is the user's input; the
-  operator overlays only what the protocol requires (image, command line,
-  certificate and data mounts, labels). Each `EtcdMember` carries the
-  effective template of its Pod in `spec.podTemplate` and starts its Pod from
-  that template and no other (see `docs/adr/0008-user-pod-template-and-claim-templates.md`).
+  operator overlays only what the protocol requires (image, the etcd command,
+  certificate and data mounts, labels), and merges the `etcd` container's
+  `args` over the operator's flags: the operator's flags are the base, a
+  same-named user flag wins, other user flags follow, and `EtcdProtectedArgs`
+  are refused with `ProtectedFlag` instead of overridden. A member never Ready
+  on its current template is reported as `MemberNeverReady` and is neither
+  recreated nor replaced (see
+  `docs/adr/0008-user-pod-template-and-claim-templates.md` and
+  `docs/adr/0013-etcd-args-from-pod-template.md`). Each `EtcdMember` carries
+  the effective template of its Pod in `spec.podTemplate` and starts its Pod
+  from that template and no other.
 - Snapshots: `EtcdSnapshot` snapshots one member through a Job running the
   operator image's `snapshot-save` agent against that member's client URL;
   one snapshot runs at a time per cluster; `EtcdCluster.spec.backup` schedules

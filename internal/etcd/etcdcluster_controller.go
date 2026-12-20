@@ -82,6 +82,8 @@ const (
 	eventMemberRestarted = "MemberRestarted"
 	eventMemberRecreated = "MemberRecreated"
 	eventMemberReplaced  = "MemberReplaced"
+	eventDataRetained    = "DataRetained"
+	eventDataRestored    = "DataRestored"
 	eventAuthEnabled     = "AuthEnabled"
 	eventReady           = "MembersReady"
 	eventAlarmDetected   = "AlarmDetected"
@@ -167,13 +169,21 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		CA:                 cluster.Status.CA.DeepCopy(),
 		Maintenance:        cluster.Status.Maintenance.DeepCopy(),
 		Members:            slices.Clone(cluster.Status.Members),
+		RetainedDataClaim:  cluster.Status.RetainedDataClaim,
 	}
 	// The template every member is built from is the user's Pod template
 	// with what the etcd protocol requires overlaid; each member carries the
 	// one its Pod runs in its own spec.
 	template, err := EffectiveTemplate(&cluster)
 	if err != nil {
+		var protected *protectedArgError
+		if errors.As(err, &protected) {
+			return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
+		}
 		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProvisioningFailed, "%v", err))
+	}
+	if err := validateMemberTemplates(&cluster, members); err != nil {
+		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
 	}
 	p := &pass{
 		r:        r,
@@ -452,7 +462,7 @@ func statusVoters(status etcdv1alpha1.EtcdClusterStatus) []Member {
 		if member.State != etcdv1alpha1.EtcdMemberVoter {
 			continue
 		}
-		voters = append(voters, Member{Name: member.Name, Ready: member.Ready, Leader: member.Leader})
+		voters = append(voters, Member{Name: member.Name, Ready: member.Ready})
 	}
 	return voters
 }

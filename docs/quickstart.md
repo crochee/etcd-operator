@@ -83,9 +83,14 @@ spec:
 
 `spec.repository` + `spec.version` name the etcd image; `spec.podTemplate` is
 yours to shape (the operator overlays only what the protocol needs: the image,
-command line, certificate and data mounts, and the cluster labels). The
-template must have a container named `etcd`. `volumeClaimTemplates` must
-contain one named `data`.
+the etcd command, certificate and data mounts, and the cluster labels). The
+template must have a container named `etcd`. Extra etcd flags go in that
+container's `args`, for example `--feature-gates=...` or
+`--quota-backend-bytes=...`: the operator's flags are the base, a flag named
+like one of the operator's takes the value you write, and your other flags
+follow. `EtcdProtectedArgs` (member identity, data directory, listen/advertise
+addresses, initial cluster, TLS) are refused with `ProtectedFlag` rather than
+overridden. `volumeClaimTemplates` must contain one named `data`.
 
 ## 4. Watch it form
 
@@ -98,8 +103,7 @@ kubectl -n default get etcd
 `Version`, `Endpoints` and `Admin Secret`. Members appear one at a time: each new
 `EtcdMember` joins as a learner and is promoted only when etcd accepts the
 promotion (a learner is never `Ready`). `kubectl get etcdmembers` is the
-technician view (`Cluster`, `Phase`, `State`, `Ready`, `Leader`, `Member ID`,
-`Age`).
+technician view (`Cluster`, `Phase`, `State`, `Ready`, `Member ID`, `Age`).
 
 Every member answers under the headless Service named after the cluster, and
 `status.endpoints` lists the client URL of each one:
@@ -137,12 +141,29 @@ client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
 
 ## 6. Change, pause, expand
 
-- **Scale**: set `spec.replicas` to another odd number (1–7). Scale-up adds
-  one learner at a time; scale-down removes the highest ordinal whose removal
-  keeps quorum, moving the leader first.
+- **Scale**: set `spec.replicas` to another odd number (1, 3, 5, 7) or to `0`.
+  Scale-up adds one learner at a time; scale-down removes the highest ordinal
+  whose removal keeps quorum, moving the leader first.
+- **Scale to zero**: `spec.replicas: 0` stops the cluster: its members and
+  Pods go away, but the last operator-managed member's `data` claim is kept,
+  owned by the `EtcdCluster`, marked `etcd.crochee.io/retained-data=true` and
+  named in `status.retainedDataClaim`; the cluster reports `Ready=False` with
+  reason `ScaledToZero`. Scaling back up to 1 recreates the original member on
+  that claim: etcd restores from the WAL, so the cluster ID and its data come
+  back. If the retained claim is gone or no longer holds the latched cluster
+  ID, scaling up is refused with `RetainedDataUnavailable` and no empty
+  cluster is created; set the annotation
+  `etcd.crochee.io/accept-empty-cluster: "true"` on the `EtcdCluster` to
+  discard the retained data and form a new empty cluster.
 - **Roll the version**: change `spec.version` (for example `3.7.1-0`). Members
   roll one at a time, followers first, leader last. A downgrade or more than
   one minor jump leaves members untouched and reports `UpgradeBlocked=True`.
+- **etcd args**: put extra flags in the `etcd` container's `args` of
+  `spec.podTemplate`; they merge over the operator's flags and roll the
+  members one at a time. A misspelled flag keeps a member from starting; a
+  member never Ready on its current template is not recreated or replaced
+  (the cluster reports `MemberNeverReady` and its data claim stays), and
+  fixing the flag brings it back to Ready.
 - **Pause**: `spec.paused: true` stops all mutations; the status still
   refreshes.
 - **Manual member**: a user-created `EtcdMember` with the label
@@ -226,9 +247,10 @@ kind delete cluster --name etcd-operator-e2e    # local kind only
 ```
 
 Deleting the cluster makes the operator remove each member from etcd, then
-delete the member, its Pod, claims and certificates. Snapshot data (S3 objects
-and snapshot claims) is kept. If another finalizer holds the cluster (for
-example a consumer still using it), the operator keeps serving until that
-finalizer is gone.
+delete the member, its Pod, claims and certificates; a retained data claim of
+a cluster scaled to zero is owned by the `EtcdCluster` and goes with it.
+Snapshot data (S3 objects and snapshot claims) is kept. If another finalizer
+holds the cluster (for example a consumer still using it), the operator keeps
+serving until that finalizer is gone.
 
 See `GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.

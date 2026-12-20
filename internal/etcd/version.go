@@ -110,5 +110,14 @@ func upgradeBlockOf(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTempl
 			return &upgradeBlock{member: member.Name, desired: desired, current: current}
 		}
 	}
+	// No member runs at zero: the version the retained data last ran on
+	// gates resuming it the same way the running members gate a scale-up.
+	if len(members) == 0 && cluster.Status.Version != "" {
+		if name, ok := retainedMemberName(cluster); ok {
+			if !upgradeCompatible(desired, cluster.Status.Version) {
+				return &upgradeBlock{member: name, desired: desired, current: cluster.Status.Version}
+			}
+		}
+	}
 	return nil
 }

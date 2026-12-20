@@ -413,6 +413,36 @@ func TestScaleDownVictim(t *testing.T) {
 	}
 }
 
+// A scale to zero stops the last voter without the quorum arithmetic: the
+// victim is the only candidate, the only voter etcd lists and a healthy
+// voter. With another voter listed (a manual member), or an unhealthy or
+// unlisted candidate, the ordinary scale-down arithmetic decides.
+func TestCanStopLastMember(t *testing.T) {
+	last := lifecycleVoter(1, "east-0", true, true)
+	manual := lifecycleVoter(2, "east-1", false, true)
+	for _, tc := range []struct {
+		name       string
+		candidates []Member
+		listed     []Member
+		want       bool
+	}{
+		{"the last healthy voter can be stopped", []Member{last}, []Member{last}, true},
+		{"the candidate is not listed", []Member{last}, nil, false},
+		{"a learner is not a voter", []Member{lifecycleLearner(1, "east-0", true)},
+			[]Member{lifecycleLearner(1, "east-0", true)}, false},
+		{"a silent voter is not a healthy voter", []Member{lifecycleVoter(1, "east-0", true, false)},
+			[]Member{lifecycleVoter(1, "east-0", true, false)}, false},
+		{"another voter is listed: a manual member", []Member{last}, []Member{last, manual}, false},
+		{"more than one candidate", []Member{last, manual}, []Member{last, manual}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := canStopLastMember(tc.candidates, tc.listed); got != tc.want {
+				t.Errorf("canStopLastMember(%v, %v) = %v; want %v", tc.candidates, tc.listed, got, tc.want)
+			}
+		})
+	}
+}
+
 // leaderCandidate offers a healthy voter that is neither the current leader
 // nor the member being avoided, lowest ordinal first, ties by name.
 func TestLeaderCandidate(t *testing.T) {

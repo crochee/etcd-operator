@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -85,15 +86,19 @@ type SeedRestore struct {
 // The etcd container is the one named etcd; a template without it is
 // refused. The overlay is idempotent.
 func EffectiveTemplate(cluster *etcdv1alpha1.EtcdCluster) (*corev1.PodTemplateSpec, error) {
-	return overlayTemplate(cluster, cluster.Spec.PodTemplate)
+	return overlayTemplate(cluster, cluster.Spec.PodTemplate, nil)
 }
 
 // overlayTemplate puts on the template what the etcd protocol requires: the
 // labels of the cluster, the image and the command line of the etcd
-// container, the certificate volumes and mounts, and no service account
-// token. The rest of the template (resources, probes, affinity, other
-// volumes and containers) is the user's.
-func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
+// container with the arguments the user wrote in it merged over the
+// operator's, the certificate volumes and mounts, and no service account
+// token. clusterArgs are the user arguments of the cluster's Pod template,
+// applied under templateArgs; nil for the cluster's own effective template.
+// The rest of the template (resources, probes, affinity, other volumes and
+// containers) is the user's.
+func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec,
+	clusterArgs []string) (*corev1.PodTemplateSpec, error) {
 	if template == nil {
 		return nil, fmt.Errorf("the Pod template of EtcdCluster %s is missing", cluster.Name)
 	}
@@ -112,23 +117,48 @@ func overlayTemplate(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemp
 	out.Spec.AutomountServiceAccountToken = ptr.To(false)
 	etcd.Image = Image(cluster.Spec.Repository, cluster.Spec.Version)
 	etcd.Command = []string{"/usr/local/bin/etcd"}
-	etcd.Args = etcdArgs()
+	operatorArgs := etcdArgs()
+	if flag, ok := protectedArgIn(operatorArgs, clusterArgs); ok {
+		return nil, &protectedArgError{flag: flag}
+	}
+	if flag, ok := protectedArgIn(operatorArgs, etcd.Args); ok {
+		return nil, &protectedArgError{flag: flag}
+	}
+	etcd.Args = mergeArgs(mergeArgs(operatorArgs, clusterArgs), etcd.Args)
 	etcd.VolumeMounts = ensureVolumeMounts(etcd.VolumeMounts, certificateMounts())
 	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, certificateVolumes(cluster))
 	return out, nil
 }
 
 // memberTemplate returns the Pod template of a member: the template its spec
-// carries with what the etcd protocol requires overlaid, and the certificate
+// carries with what the etcd protocol requires overlaid, the etcd args of the
+// cluster's Pod template under the member's own args, and the certificate
 // volumes of the member pointing at the member's own Secrets.
 func memberTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
-	out, err := overlayTemplate(cluster, template)
+	clusterArgs, err := clusterTemplateArgs(cluster)
+	if err != nil {
+		return nil, err
+	}
+	out, err := overlayTemplate(cluster, template, clusterArgs)
 	if err != nil {
 		return nil, err
 	}
 	out.Spec.Volumes = ensureVolumes(out.Spec.Volumes, memberCertificateVolumes(cluster, member.Name))
 	return out, nil
+}
+
+// clusterTemplateArgs returns the etcd container arguments the user wrote in
+// the Pod template of the cluster.
+func clusterTemplateArgs(cluster *etcdv1alpha1.EtcdCluster) ([]string, error) {
+	if cluster.Spec.PodTemplate == nil {
+		return nil, fmt.Errorf("the Pod template of EtcdCluster %s is missing", cluster.Name)
+	}
+	etcd, ok := etcdContainerIn(&cluster.Spec.PodTemplate.Spec)
+	if !ok {
+		return nil, fmt.Errorf("the Pod template of EtcdCluster %s has no container named %s", cluster.Name, etcdContainerName)
+	}
+	return slices.Clone(etcd.Args), nil
 }
 
 // ensureVolumes lays the required volumes over the template's: a required
@@ -281,6 +311,164 @@ func etcdArgs() []string {
 		"--quota-backend-bytes", "2147483648",
 		"--listen-metrics-urls", "http://0.0.0.0:2381",
 	}
+}
+
+// protectedArgError is the permanent failure of a Pod template that sets an
+// etcd flag the operator owns instead of leaving it to the operator.
+type protectedArgError struct{ flag string }
+
+func (e *protectedArgError) Error() string {
+	return fmt.Sprintf("the etcd arguments of the Pod template set %s, which the operator owns and refuses to override", e.flag)
+}
+
+// validateMemberTemplates reports the first protected flag in a member-level
+// Pod template. A member template the operator rendered carries the
+// operator's own protected flags, which protectedArgIn allows; other render
+// errors are left to the member controller and the cluster-level validation.
+func validateMemberTemplates(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.EtcdMember) error {
+	for _, member := range members {
+		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, cluster) != nil ||
+			member.Spec.PodTemplate == nil {
+			continue
+		}
+		_, err := memberTemplate(cluster, member, member.Spec.PodTemplate)
+		if err == nil {
+			continue
+		}
+		var protected *protectedArgError
+		if errors.As(err, &protected) {
+			return err
+		}
+	}
+	return nil
+}
+
+// protectedArgIn returns the first flag of the user's etcd arguments that the
+// operator owns. A template the operator already overlaid carries the
+// operator's own protected flags; those are not the user's and are allowed,
+// so the overlay stays idempotent.
+func protectedArgIn(operator, args []string) (string, bool) {
+	own := map[string]argGroup{}
+	for _, group := range groupArgs(operator) {
+		if isProtectedArg(group.name) {
+			own[group.name] = group
+		}
+	}
+	alreadyMerged := slices.Equal(mergeArgs(operator, args), args)
+	for _, group := range groupArgs(args) {
+		if !isProtectedArg(group.name) {
+			continue
+		}
+		if alreadyMerged && slices.Equal(group.tokens, own[group.name].tokens) {
+			continue
+		}
+		return group.name, true
+	}
+	return "", false
+}
+
+// isProtectedArg reports whether name is one of the etcd flags the operator
+// owns.
+func isProtectedArg(name string) bool {
+	return slices.Contains(etcdv1alpha1.EtcdProtectedArgs, name)
+}
+
+// argGroup is one flag of a command line and the value token that follows
+// it, when it has one: `-flag value`, `--flag value`, `-flag=value` and
+// `--flag=value` are one group each, and a boolean flag written without a
+// value is a group on its own. The name is normalised to two leading dashes,
+// as etcd's stdlib flag parser reads -flag and --flag alike. A token
+// starting no flag is a group with an empty name.
+type argGroup struct {
+	name   string
+	tokens []string
+}
+
+// startsFlagToken reports whether token begins a flag, one or two leading
+// dashes alike: a lone "-" and "--" do not.
+func startsFlagToken(token string) bool {
+	return len(token) > 1 && token[0] == '-'
+}
+
+// flagName returns the normalised name of a flag token, and false when the
+// token starts no flag. A lone "-" and "--" start no flag.
+func flagName(token string) (string, bool) {
+	if len(token) < 2 || token[0] != '-' || token == "--" {
+		return "", false
+	}
+	name, _, _ := strings.Cut(token, "=")
+	if strings.HasPrefix(name, "--") {
+		return name, len(name) > 2
+	}
+	if len(name) < 2 {
+		return "", false
+	}
+	return "-" + name, true
+}
+
+// groupArgs cuts a command line into its flag groups: a token starting one
+// or two dashes starts a group, a following token that starts no flag is its
+// value. The group name is normalised to two leading dashes.
+func groupArgs(args []string) []argGroup {
+	groups := make([]argGroup, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		token := args[i]
+		name, isFlag := flagName(token)
+		if !isFlag {
+			groups = append(groups, argGroup{tokens: []string{token}})
+			continue
+		}
+		_, _, hasValue := strings.Cut(token, "=")
+		group := argGroup{name: name, tokens: []string{token}}
+		if !hasValue && i+1 < len(args) && !startsFlagToken(args[i+1]) {
+			group.tokens = append(group.tokens, args[i+1])
+			i++
+		}
+		groups = append(groups, group)
+	}
+	return groups
+}
+
+// mergeArgs lays the user's etcd arguments over the operator's: the
+// operator's flags keep their order and place, a user flag of the same name
+// takes the operator's place with the user's value, the last of a repeated
+// name wins as etcd parses them, and the user's other flags are appended in
+// the user's order, each flag name once. Flag names match across one and two
+// leading dashes. Merging is idempotent: merging an already merged list
+// leaves it as it is.
+func mergeArgs(operator, user []string) []string {
+	userGroups := groupArgs(user)
+	byName := make(map[string]argGroup, len(userGroups))
+	last := make(map[string]int, len(userGroups))
+	for i, group := range userGroups {
+		if group.name != "" {
+			byName[group.name] = group
+			last[group.name] = i
+		}
+	}
+	ownGroups := groupArgs(operator)
+	operatorNames := make(map[string]bool, len(ownGroups))
+	merged := make([]string, 0, len(operator)+len(user))
+	for _, own := range ownGroups {
+		if own.name != "" {
+			operatorNames[own.name] = true
+		}
+		if replacement, ok := byName[own.name]; ok {
+			own = replacement
+		}
+		merged = append(merged, own.tokens...)
+	}
+	for i, group := range userGroups {
+		if group.name == "" {
+			merged = append(merged, group.tokens...)
+			continue
+		}
+		if operatorNames[group.name] || last[group.name] != i {
+			continue
+		}
+		merged = append(merged, group.tokens...)
+	}
+	return merged
 }
 
 // leastPrivilegeSecurityContext is what every container of a member Pod
