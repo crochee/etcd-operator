@@ -78,6 +78,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		Recorder:                recorder,
 		Dial:                    dial,
 		Now:                     opts.Now,
+		APIReader:               mgr.GetAPIReader(),
 		MemberReadyTimeout:      opts.MemberReadyTimeout,
 		MaxRecreates:            opts.MaxRecreates,
 		SnapshotAgentImage:      opts.SnapshotAgentImage,

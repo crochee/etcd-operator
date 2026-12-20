@@ -151,6 +151,7 @@ spec:
                             description: |-
                               Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
                               the region is used.
+                            maxLength: 2048
                             pattern: ^https://.*$
                             type: string
                           key:
@@ -165,6 +166,7 @@ spec:
                             description: |-
                               Region is the AWS region of the bucket, and the region the request is
                               signed for.
+                            maxLength: 64
                             type: string
                         required:
                         - bucket
@@ -9162,6 +9164,7 @@ spec:
                         description: |-
                           Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
                           the region is used.
+                        maxLength: 2048
                         pattern: ^https://.*$
                         type: string
                       key:
@@ -9176,6 +9179,7 @@ spec:
                         description: |-
                           Region is the AWS region of the bucket, and the region the request is
                           signed for.
+                        maxLength: 64
                         type: string
                     required:
                     - bucket
@@ -9411,6 +9415,7 @@ spec:
                   - name
                   - spec
                   type: object
+                maxItems: 8
                 minItems: 1
                 type: array
             required:
@@ -9440,6 +9445,10 @@ spec:
               message: 'volumeClaimTemplates must hold a template named data: the
                 claim etcd keeps its data on'
               rule: self.volumeClaimTemplates.exists(x, x.name == 'data')
+            - fieldPath: .volumeClaimTemplates
+              message: volumeClaimTemplates must have distinct names
+              rule: self.volumeClaimTemplates.all(x, self.volumeClaimTemplates.exists_one(y,
+                y.name == x.name))
             - fieldPath: .volumeClaimTemplates
               message: volumeClaimTemplates cannot be changed once the EtcdCluster
                 is created

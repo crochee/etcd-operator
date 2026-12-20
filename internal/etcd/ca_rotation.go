@@ -424,7 +424,7 @@ func (r *EtcdClusterReconciler) ensureCARotationSigner(ctx context.Context,
 	if err != nil {
 		return &permanentError{err: err}
 	}
-	if _, err := converge(ctx, r.PKI, &corev1.Secret{}, desired,
+	if _, err := converge(ctx, r.PKI, r.PKI, &corev1.Secret{}, desired,
 		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Secret",
 			replaceField(func(secret *corev1.Secret) *map[string][]byte { return &secret.Data }))); err != nil {
 		return err
@@ -534,7 +534,7 @@ func (r *EtcdClusterReconciler) ensureTrustBundle(ctx context.Context,
 	if err != nil {
 		return nil, &permanentError{err: err}
 	}
-	if _, err := converge(ctx, r.Client, &corev1.ConfigMap{}, configMap,
+	if _, err := converge(ctx, r.Client, r.directReader(), &corev1.ConfigMap{}, configMap,
 		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "ConfigMap", replaceField(configMapData))); err != nil {
 		return nil, err
 	}

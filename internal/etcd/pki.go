@@ -25,7 +25,7 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 	if err != nil {
 		return &permanentError{err: err}
 	}
-	if _, err := converge(ctx, r.Client, &corev1.Service{}, peer,
+	if _, err := converge(ctx, r.Client, r.directReader(), &corev1.Service{}, peer,
 		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Service", overlaySpec(serviceSpec))); err != nil {
 		return fmt.Errorf("the Service %s/%s: %w", cluster.Namespace, peer.Name, err)
 	}
@@ -37,7 +37,7 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 		return &permanentError{err: err}
 	}
 	for _, issuer := range issuers {
-		if _, err := converge(ctx, r.PKI, &certmanagerv1.Issuer{}, issuer,
+		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Issuer{}, issuer,
 			adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Issuer", replaceField(issuerSpec))); err != nil {
 			return fmt.Errorf("the Issuer %s/%s: %w", cluster.Namespace, issuer.Name, err)
 		}
@@ -49,7 +49,7 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 		return &permanentError{err: err}
 	}
 	for _, certificate := range certificates {
-		if _, err := converge(ctx, r.PKI, &certmanagerv1.Certificate{}, certificate,
+		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Certificate{}, certificate,
 			adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Certificate", replaceField(certificateSpec))); err != nil {
 			return fmt.Errorf("the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)
 		}
@@ -68,7 +68,9 @@ const legacyPodTemplateSuffix = "-pod-template"
 func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) error {
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + legacyPodTemplateSuffix}
 	stored := &corev1.ConfigMap{}
-	switch err := r.Client.Get(ctx, key, stored); {
+	// Read outside the cache: a ConfigMap an earlier version wrote may carry
+	// no cluster label, and then the scoped cache does not see it.
+	switch err := r.directReader().Get(ctx, key, stored); {
 	case apierrors.IsNotFound(err):
 		return nil
 	case err != nil:

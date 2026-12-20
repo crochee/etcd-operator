@@ -148,6 +148,7 @@ spec:
                         description: |-
                           Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
                           the region is used.
+                        maxLength: 2048
                         pattern: ^https://.*$
                         type: string
                       key:
@@ -162,6 +163,7 @@ spec:
                         description: |-
                           Region is the AWS region of the bucket, and the region the request is
                           signed for.
+                        maxLength: 64
                         type: string
                     required:
                     - bucket

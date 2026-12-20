@@ -6,8 +6,9 @@ metadata:
     app.kubernetes.io/name: etcd-operator
     app.kubernetes.io/part-of: etcd-operator
 spec:
-  # Leader election (always on) lets replicas grow past one.
-  replicas: 1
+  # Leader election (always on): two replicas keep one serving through a
+  # node drain or a rollout; the PDB allows one disruption at a time.
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: etcd-operator
@@ -18,6 +19,9 @@ spec:
         app.kubernetes.io/part-of: etcd-operator
     spec:
       serviceAccountName: etcd-operator
+      # Cancel the snapshot/restore work in flight and release the lease
+      # within the grace period before SIGKILL.
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -30,6 +34,11 @@ spec:
           args:
             - -leader-election-namespace=etcd-operator-system
             - -snapshot-agent-image=ghcr.io/crochee/etcd-operator:dev
+          env:
+            # Keeps the Go heap under the container limit below; a growing
+            # working set triggers fewer GC cycles than OOM kills.
+            - name: GOMEMLIMIT
+              value: 200MiB
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -44,10 +53,16 @@ spec:
             httpGet:
               path: /healthz
               port: health
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
           readinessProbe:
             httpGet:
               path: /readyz
               port: health
+            timeoutSeconds: 3
+            periodSeconds: 10
+            failureThreshold: 3
           resources:
             requests:
               cpu: 10m

@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -49,6 +50,21 @@ const (
 	snapshotOutputDir  = "/backup"
 	snapshotOutputFile = "snapshot.db"
 	snapshotOutputPath = snapshotOutputDir + "/" + snapshotOutputFile
+
+	// snapshotJobTimeout is how long the snapshot-save agent may run; it
+	// matches the default timeout of the snapshot-save subcommand and is
+	// passed to it explicitly so the Job and the agent agree.
+	snapshotJobTimeout = 30 * time.Minute
+	// snapshotJobDeadline bounds the whole Job: the agent's timeout plus time
+	// for the kubelet to stop the Pod and the Job controller to report it.
+	snapshotJobDeadline = snapshotJobTimeout + 5*time.Minute
+	// s3DeleteTimeout bounds one DELETE of a pruned snapshot's S3 object.
+	s3DeleteTimeout = 2 * time.Minute
+
+	// The events of an EtcdSnapshot.
+	eventSnapshotSucceeded = "SnapshotSucceeded"
+	eventSnapshotFailed    = "SnapshotFailed"
+	actionSnapshot         = "EtcdSnapshot"
 )
 
 // EtcdSnapshotReconciler reconciles an EtcdSnapshot: one Job per snapshot
@@ -65,7 +81,7 @@ type EtcdSnapshotReconciler struct {
 // back on its own requeue while the claim is still there.
 func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&etcdv1alpha1.EtcdSnapshot{}).
+		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
 		Complete(r)
 }
@@ -244,6 +260,18 @@ func (r *EtcdSnapshotReconciler) reportSnapshot(ctx context.Context, snap *etcdv
 	if err := r.Client.Status().Patch(ctx, snap, client.MergeFrom(base)); err != nil {
 		return false, fmt.Errorf("reporting the status of EtcdSnapshot %s: %w", snap.Name, err)
 	}
+	// Record terminal transitions once, so the snapshot is diagnosable from
+	// kubectl describe even after the Job is gone.
+	if base.Status.Phase != status.Phase {
+		switch status.Phase {
+		case etcdv1alpha1.EtcdSnapshotPhaseSucceeded:
+			r.Recorder.Eventf(snap, nil, corev1.EventTypeNormal, eventSnapshotSucceeded, actionSnapshot,
+				"snapshot of %s/%s stored at %s", snap.Spec.Cluster, snap.Spec.Member, status.Location)
+		case etcdv1alpha1.EtcdSnapshotPhaseFailed:
+			r.Recorder.Eventf(snap, nil, corev1.EventTypeWarning, eventSnapshotFailed, actionSnapshot,
+				"%s: %s", status.Reason, status.Message)
+		}
+	}
 	return true, nil
 }
 
@@ -306,7 +334,9 @@ func (r *EtcdSnapshotReconciler) convergeJob(ctx context.Context, snap *etcdv1al
 	} else if !apierrors.IsAlreadyExists(err) {
 		return nil, fmt.Errorf("creating the Job of EtcdSnapshot %s: %w", snap.Name, err)
 	}
-	if err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
+	// The Job cache is scoped to snapshot-labelled Jobs: a collision outside
+	// it is read directly so ownership is checked on the stored object.
+	if err := r.directReader().Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
 		return nil, fmt.Errorf("reading the Job of EtcdSnapshot %s: %w", snap.Name, err)
 	}
 	return ownedJob(snap, stored)
@@ -354,7 +384,10 @@ func (r *EtcdSnapshotReconciler) ensureClaim(ctx context.Context,
 		case !apierrors.IsAlreadyExists(createErr):
 			return nil, fmt.Errorf("creating the claim of EtcdSnapshot %s: %w", snap.Name, createErr)
 		}
-		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
+		// The claim cache is scoped to cluster-labelled claims: a collision
+		// outside it is read directly so ownership is checked on the stored
+		// object.
+		if err := r.directReader().Get(ctx, client.ObjectKeyFromObject(desired), stored); err != nil {
 			return nil, fmt.Errorf("reading the claim of EtcdSnapshot %s: %w", snap.Name, err)
 		}
 	} else if err != nil {
@@ -472,7 +505,9 @@ func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap 
 		SecretAccessKey: secretAccessKey,
 		SessionToken:    strings.TrimSpace(string(credentials.Data["sessionToken"])),
 	}
-	if err := snapshotagent.Delete(ctx, cfg, caCert); err != nil {
+	deleteCtx, cancel := context.WithTimeout(ctx, s3DeleteTimeout)
+	defer cancel()
+	if err := snapshotagent.Delete(deleteCtx, cfg, caCert); err != nil {
 		return fmt.Errorf("deleting the S3 object %s/%s of EtcdSnapshot %s: %w", s3.Bucket, s3.Key, snap.Name, err)
 	}
 	return nil
@@ -638,6 +673,7 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 		"--ca-cert=" + snapshotCACertDir + "/ca.crt",
 		"--client-cert=" + snapshotAdminDir + "/tls.crt",
 		"--client-key=" + snapshotAdminDir + "/tls.key",
+		"--timeout=" + snapshotJobTimeout.String(),
 	}
 	volumes := certificateVolumes(cluster)
 	mounts := snapshotCertificateMounts()
@@ -702,7 +738,8 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 			Labels:    labels,
 		},
 		Spec: batchv1.JobSpec{
-			BackoffLimit: ptr.To(int32(0)),
+			BackoffLimit:          ptr.To(int32(0)),
+			ActiveDeadlineSeconds: ptr.To(int64(snapshotJobDeadline / time.Second)),
 			Template: corev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
 					Labels: labels,
@@ -711,8 +748,9 @@ func SnapshotJob(snap *etcdv1alpha1.EtcdSnapshot, cluster *etcdv1alpha1.EtcdClus
 					RestartPolicy:                corev1.RestartPolicyNever,
 					AutomountServiceAccountToken: ptr.To(false),
 					SecurityContext: &corev1.PodSecurityContext{
-						RunAsNonRoot: ptr.To(true),
-						RunAsUser:    ptr.To(int64(snapshotJobUser)),
+						RunAsNonRoot:   ptr.To(true),
+						RunAsUser:      ptr.To(int64(snapshotJobUser)),
+						SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 					},
 					Volumes: volumes,
 					Containers: []corev1.Container{{

@@ -1,0 +1,13 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: etcd-operator
+  labels:
+    app.kubernetes.io/name: etcd-operator
+    app.kubernetes.io/part-of: etcd-operator
+spec:
+  # Two replicas with leader election: one may be disrupted at a time.
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: etcd-operator

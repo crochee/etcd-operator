@@ -546,7 +546,7 @@ func (p *pass) ensurePDB(ctx context.Context) error {
 	if err != nil {
 		return &permanentError{err: err}
 	}
-	_, err = converge(ctx, p.r.Client, &policyv1.PodDisruptionBudget{}, desired,
+	_, err = converge(ctx, p.r.Client, p.r.directReader(), &policyv1.PodDisruptionBudget{}, desired,
 		adoptObject(p.cluster, etcdv1alpha1.EtcdClusterLabel, "PodDisruptionBudget",
 			replaceField(func(pdb *policyv1.PodDisruptionBudget) *policyv1.PodDisruptionBudgetSpec { return &pdb.Spec })))
 	return err

@@ -10,6 +10,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -31,9 +32,9 @@ type EtcdMemberReconciler struct {
 // Pod and the claims it owns.
 func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&etcdv1alpha1.EtcdMember{}).
-		Owns(&corev1.Pod{}).
-		Owns(&corev1.PersistentVolumeClaim{}).
+		For(&etcdv1alpha1.EtcdMember{}, builder.WithPredicates(memberUpdates())).
+		Owns(&corev1.Pod{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Complete(r)
 }
 
@@ -114,7 +115,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		return ctrl.Result{}, &permanentError{err: err}
 	}
 	for _, certificate := range certificates {
-		if _, err := converge(ctx, r.PKI, &certmanagerv1.Certificate{}, certificate,
+		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Certificate{}, certificate,
 			adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "Certificate", replaceField(certificateSpec))); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -169,7 +170,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			if err != nil {
 				return ctrl.Result{}, &permanentError{err: err}
 			}
-			if _, err := converge(ctx, r.Client, &corev1.PersistentVolumeClaim{}, desired,
+			if _, err := converge(ctx, r.Client, r.directReader(), &corev1.PersistentVolumeClaim{}, desired,
 				adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "PersistentVolumeClaim", overlaySpec(claimSpec))); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -270,8 +271,23 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		created.Annotations = map[string]string{}
 	}
 	created.Annotations[etcdv1alpha1.EtcdPodRestartTokenAnnotation] = member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation]
-	if err := r.Client.Create(ctx, created); err != nil && !apierrors.IsAlreadyExists(err) {
-		return ctrl.Result{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)
+	if err := r.Client.Create(ctx, created); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return ctrl.Result{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)
+		}
+		// The cache scopes Pods to the operator's labels: a Pod that owns the
+		// member's name outside the cache is a collision to report, not one to
+		// retry Create on. Read it straight from the API server and apply the
+		// same ownership gate.
+		stored := &corev1.Pod{}
+		if getErr := r.directReader().Get(ctx, client.ObjectKeyFromObject(created), stored); getErr != nil {
+			return ctrl.Result{}, fmt.Errorf("reading the Pod of EtcdMember %s after a create conflict: %w", member.Name, getErr)
+		}
+		owner := metav1.GetControllerOf(stored)
+		if stored.Labels[etcdv1alpha1.EtcdMemberLabel] != member.Name || (owner != nil && owner.UID != member.UID) {
+			return ctrl.Result{}, &foreignError{kind: "Pod", object: member.Name, owner: owner}
+		}
+		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
 	r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventPodCreated, actionMember, "started the Pod of %s", member.Name)
 	return ctrl.Result{RequeueAfter: memberRequeue}, nil
@@ -343,6 +359,11 @@ func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1a
 		// retention marker: it is owned by the EtcdCluster and holds the
 		// data across the stop.
 		if claim.Labels[etcdv1alpha1.EtcdRetainedDataLabel] == "true" {
+			continue
+		}
+		// Only the member's own claims go with it: a snapshot's claim carries
+		// the member label too but no owner, and its data outlives the member.
+		if !metav1.IsControlledBy(claim, member) {
 			continue
 		}
 		if claim.DeletionTimestamp.IsZero() {

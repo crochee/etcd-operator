@@ -17,6 +17,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+	"github.com/crochee/etcd-operator/internal/etcd/argmerge"
 )
 
 // The tests in this file judge the pure builders: what each object of an
@@ -526,11 +527,11 @@ func TestMergeArgsLaysUserFlagsOverOperatorFlags(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := mergeArgs(operator, tc.user); !slices.Equal(got, tc.want) {
-				t.Errorf("mergeArgs\n got %v\nwant %v", got, tc.want)
+			if got := argmerge.Merge(operator, tc.user); !slices.Equal(got, tc.want) {
+				t.Errorf("argmerge.Merge\n got %v\nwant %v", got, tc.want)
 			}
-			merged := mergeArgs(operator, tc.user)
-			if again := mergeArgs(operator, merged); !slices.Equal(again, merged) {
+			merged := argmerge.Merge(operator, tc.user)
+			if again := argmerge.Merge(operator, merged); !slices.Equal(again, merged) {
 				t.Errorf("merging an already merged list should change nothing\nonce %v\n twice %v", merged, again)
 			}
 		})
@@ -643,8 +644,8 @@ func TestMergeArgsIsIdempotent(t *testing.T) {
 		{"--listen-metrics-urls"},
 		{"--quota-backend-bytes", "1", "--quota-backend-bytes", "2"},
 	} {
-		once := mergeArgs(etcdArgs(), user)
-		if twice := mergeArgs(etcdArgs(), once); !slices.Equal(twice, once) {
+		once := argmerge.Merge(etcdArgs(), user)
+		if twice := argmerge.Merge(etcdArgs(), once); !slices.Equal(twice, once) {
 			t.Errorf("merging %v over the operator's args should be idempotent\nonce %v\n twice %v", user, once, twice)
 		}
 	}

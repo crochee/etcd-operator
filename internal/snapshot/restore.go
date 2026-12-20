@@ -10,8 +10,21 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	// maxConfigFileSize bounds every configuration file the agent reads from
+	// a mounted volume: a Kubernetes Secret is at most 1 MiB, and a larger
+	// file is refused rather than read into memory.
+	maxConfigFileSize = 1 << 20
+	// defaultRestoreTimeout bounds the download and restore of a snapshot
+	// when --timeout is not set.
+	defaultRestoreTimeout = 30 * time.Minute
 )
 
 // RestoreConfig says where the snapshot goes and how to restore it.
@@ -177,6 +190,7 @@ func CLI(args []string, stdout, stderr io.Writer, getenv func(string) string) er
 	region := flags.String("region", "", "AWS region; empty defaults to us-east-1")
 	credentialsDir := flags.String("credentials-dir", "", "directory with accessKeyID, secretAccessKey and optional sessionToken files")
 	caCertPath := flags.String("ca-cert", "", "PEM CA certificate for the S3 endpoint")
+	timeout := flags.Duration("timeout", defaultRestoreTimeout, "how long the download and restore may take")
 	if err := flags.Parse(args); err != nil {
 		return err
 	}
@@ -214,7 +228,13 @@ func CLI(args []string, stdout, stderr io.Writer, getenv func(string) string) er
 	}
 	out := log.New(stdout, "", 0)
 	errOut := log.New(stderr, "", 0)
-	if err := Restore(context.Background(), cfg); err != nil {
+	// Kubernetes stops an init container with SIGTERM before SIGKILL: cancel
+	// the download and etcdutl so the data directory is not left partial.
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, *timeout)
+	defer cancel()
+	if err := Restore(ctx, cfg); err != nil {
 		errOut.Printf("snapshot-restore: %v", err)
 		return err
 	}
@@ -256,7 +276,7 @@ func readCredentials(dir string) (accessKeyID, secretAccessKey, sessionToken str
 
 func readCredentialFile(dir, name string, optional bool) (string, error) {
 	path := filepath.Join(dir, name)
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path)
 	if err != nil {
 		if optional && errors.Is(err, fs.ErrNotExist) {
 			return "", nil
@@ -270,12 +290,32 @@ func readCACert(path string) ([]byte, error) {
 	if path == "" {
 		return nil, nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("read CA certificate %s: %w", path, err)
+	}
+	return data, nil
+}
+
+// readFileLimited reads a configuration file with a size cap.
+func readFileLimited(path string) ([]byte, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Read-only file; a close failure changes nothing.
+		_ = file.Close()
+	}()
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfigFileSize {
+		return nil, fmt.Errorf("%s is larger than %d bytes", path, maxConfigFileSize)
 	}
 	return data, nil
 }

@@ -11,8 +11,10 @@ import (
 	"io"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -160,17 +162,36 @@ func writeSnapshotFile(path string, snapshot io.Reader) (int64, error) {
 		return 0, fmt.Errorf("snapshot-save: create snapshot file %s: %w", path, err)
 	}
 	tmpName := tmp.Name()
-	size, err := io.Copy(tmp, snapshot)
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
+	size, err := fillAndClose(tmp, path, snapshot)
 	if err == nil {
-		err = os.Rename(tmpName, path)
+		if err = os.Rename(tmpName, path); err != nil {
+			err = fmt.Errorf("snapshot-save: install snapshot file %s: %w", path, err)
+		}
 	}
 	if err != nil {
-		return 0, errors.Join(fmt.Errorf("snapshot-save: write snapshot file %s: %w", path, err), removeFile(tmpName))
+		// Whatever went wrong, the temporary file never stays behind.
+		return 0, errors.Join(err, removeFile(tmpName))
 	}
 	return size, nil
+}
+
+// fillAndClose copies the snapshot into file and closes it, reporting a
+// failure of either: a snapshot whose data did not all reach the file is not
+// a snapshot.
+func fillAndClose(file *os.File, path string, snapshot io.Reader) (int64, error) {
+	size, copyErr := io.Copy(file, snapshot)
+	closeErr := file.Close()
+	if copyErr == nil && closeErr == nil {
+		return size, nil
+	}
+	var errs []error
+	if copyErr != nil {
+		errs = append(errs, fmt.Errorf("snapshot-save: write snapshot file %s: %w", path, copyErr))
+	}
+	if closeErr != nil {
+		errs = append(errs, fmt.Errorf("snapshot-save: close snapshot file %s: %w", path, closeErr))
+	}
+	return 0, errors.Join(errs...)
 }
 
 // countingReader counts the bytes that go through it.
@@ -243,7 +264,11 @@ func SaveCLI(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	// Kubernetes stops a Job Pod with SIGTERM before SIGKILL: cancel the
+	// transfer so the temporary file and half-written object are cleaned up.
+	signalCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(signalCtx, *timeout)
 	defer cancel()
 	result, err := Save(ctx, cfg)
 	if err != nil {
@@ -261,7 +286,7 @@ func readPEM(path, name string) ([]byte, error) {
 	if path == "" {
 		return nil, fmt.Errorf("snapshot-save: %s is empty", name)
 	}
-	data, err := os.ReadFile(path)
+	data, err := readFileLimited(path)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot-save: read %s %s: %w", name, path, err)
 	}

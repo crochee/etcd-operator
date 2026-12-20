@@ -1,0 +1,91 @@
+package main
+
+import (
+	"context"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestOptionsValidate(t *testing.T) {
+	valid := options{
+		memberReadyTimeout:      time.Minute,
+		maxRecreates:            3,
+		maxConcurrentReconciles: 4,
+	}
+	if err := valid.validate(); err != nil {
+		t.Fatalf("valid options were refused: %v", err)
+	}
+	for name, mutate := range map[string]func(*options){
+		"zero ready timeout":     func(o *options) { o.memberReadyTimeout = 0 },
+		"negative ready timeout": func(o *options) { o.memberReadyTimeout = -time.Second },
+		"zero recreates":         func(o *options) { o.maxRecreates = 0 },
+		"negative concurrency":   func(o *options) { o.maxConcurrentReconciles = -1 },
+		"zero concurrency":       func(o *options) { o.maxConcurrentReconciles = 0 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			o := valid
+			mutate(&o)
+			if err := o.validate(); err == nil {
+				t.Error("invalid options should be refused")
+			}
+		})
+	}
+}
+
+func TestCacheOptionsForNamespace(t *testing.T) {
+	opts, err := cacheOptionsFor("")
+	if err != nil {
+		t.Fatalf("cacheOptionsFor empty: %v", err)
+	}
+	if opts.DefaultNamespaces != nil {
+		t.Errorf("no namespace should cache every namespace, got %v", opts.DefaultNamespaces)
+	}
+	opts, err = cacheOptionsFor("etcd-system")
+	if err != nil {
+		t.Fatalf("cacheOptionsFor namespace: %v", err)
+	}
+	if _, ok := opts.DefaultNamespaces["etcd-system"]; !ok || len(opts.DefaultNamespaces) != 1 {
+		t.Errorf("the namespace should scope the cache to itself, got %v", opts.DefaultNamespaces)
+	}
+	if len(opts.ByObject) == 0 {
+		t.Error("the scoped cache options should keep the operator's ByObject scopes")
+	}
+}
+
+func TestCacheReadyWaitsForSync(t *testing.T) {
+	req := httptest.NewRequest("GET", "/readyz", nil)
+	if err := cacheReady(func(context.Context) bool { return false })(req); err == nil {
+		t.Error("readiness must fail while the cache has not synced")
+	}
+	if err := cacheReady(func(ctx context.Context) bool {
+		_, ok := ctx.Deadline()
+		return ok
+	})(req); err != nil {
+		t.Errorf("readiness should pass once the cache has synced: %v", err)
+	}
+}
+
+func TestNamespaceFromFileBoundsItsInput(t *testing.T) {
+	dir := t.TempDir()
+	valid := filepath.Join(dir, "namespace")
+	if err := os.WriteFile(valid, []byte("etcd-operator-system\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := namespaceFromFile(valid); got != "etcd-operator-system" {
+		t.Errorf("namespaceFromFile = %q, want etcd-operator-system", got)
+	}
+	oversized := filepath.Join(dir, "oversized")
+	if err := os.WriteFile(oversized, []byte(strings.Repeat("n", 100)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := namespaceFromFile(oversized); got != "default" {
+		t.Errorf("an oversized namespace file should fall back to default, got %q", got)
+	}
+	if got := namespaceFromFile(filepath.Join(dir, "missing")); got != "default" {
+		t.Errorf("a missing namespace file should fall back to default, got %q", got)
+	}
+}

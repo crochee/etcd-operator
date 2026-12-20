@@ -102,6 +102,11 @@ type Options struct {
 	// manager: the EtcdClusters, their EtcdMembers, the Services, the
 	// ConfigMaps, the Pods, the claims and the PDBs.
 	Client client.Client
+	// APIReader reads straight from the API server, outside the cache of the
+	// manager. The operator uses it where a cached read does not see an object
+	// whose name it must converge or clean up: a collision with an object of
+	// another owner, or a Pod whose create raced. Left nil, Client is used.
+	APIReader client.Reader
 	// PKI reads and writes the Secrets, the Issuers and the Certificates of
 	// an EtcdCluster straight to the API server: a manager embedding this
 	// operator may filter Secrets by another label.
@@ -197,6 +202,14 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return p.run(ctx)
 }
 
+// directReader returns the reader that bypasses the cache of the manager.
+func (o *Options) directReader() client.Reader {
+	if o.APIReader != nil {
+		return o.APIReader
+	}
+	return o.Client
+}
+
 // activeMemberNames returns the names of the members that are not on their
 // way out.
 func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
@@ -262,10 +275,22 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	// The Secrets cert-manager wrote for the Certificates carry no owner
 	// reference by default, so nothing deletes them with the Certificates:
 	// they hold the private keys of an etcd cluster that is going, and go
-	// here.
+	// here. Only Secrets carrying the cluster's label are the cluster's: a
+	// user's Secret that merely shares the name is left alone. They are read
+	// and deleted straight through the PKI client, which does not cache
+	// Secrets.
 	for _, suffix := range []string{caSuffix, caRotatingSuffix, adminSuffix} {
-		secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: cluster.Name + suffix}}
-		if err := r.Client.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
+		secret := &corev1.Secret{}
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + suffix}
+		switch err := r.PKI.Get(ctx, key, secret); {
+		case apierrors.IsNotFound(err):
+			continue
+		case err != nil:
+			return ctrl.Result{}, fmt.Errorf("reading the Secret %s of EtcdCluster %s: %w", key, cluster.Name, err)
+		case secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name:
+			continue
+		}
+		if err := r.PKI.Delete(ctx, secret); err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, fmt.Errorf("deleting the Secret %s of EtcdCluster %s: %w", secret.Name, cluster.Name, err)
 		}
 	}
@@ -504,17 +529,20 @@ func (r *EtcdClusterReconciler) maxRecreates() int32 {
 // labelled as client CAs. Different clusters reconcile in parallel; one
 // cluster reconciles one pass at a time.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	labelled := builder.WithPredicates(predicate.NewPredicateFuncs(belongsToAnEtcdCluster))
+	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
 	concurrency := r.MaxConcurrentReconciles
 	if concurrency <= 0 {
 		concurrency = defaultMaxConcurrentReconciles
 	}
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&etcdv1alpha1.EtcdCluster{}).
-		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember)).
-		Owns(&policyv1.PodDisruptionBudget{}).
-		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
-		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel), labelled).
+		For(&etcdv1alpha1.EtcdCluster{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember),
+			builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		Owns(&policyv1.PodDisruptionBudget{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		Watches(&corev1.Pod{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
+			builder.WithPredicates(predicate.And(labelled, clusterPodUpdates()))).
+		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
+			builder.WithPredicates(predicate.And(labelled, statusOnlyUpdatesIgnored()))).
 		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
 		Complete(r)
 }

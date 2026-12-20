@@ -413,12 +413,14 @@ type EtcdS3Snapshot struct {
 	// Endpoint is the URL of an S3-compatible service. Left out, AWS S3 in
 	// the region is used.
 	// +kubebuilder:validation:Pattern=`^https://.*$`
+	// +kubebuilder:validation:MaxLength=2048
 	// +optional
 	Endpoint string `json:"endpoint,omitempty"`
 
 	// Region is the AWS region of the bucket, and the region the request is
 	// signed for.
 	// +kubebuilder:default="us-east-1"
+	// +kubebuilder:validation:MaxLength=64
 	// +optional
 	Region string `json:"region,omitempty"`
 
@@ -477,6 +479,7 @@ type EtcdClusterBackupSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.issuerRef) || (has(oldSelf.ca) && has(oldSelf.ca.issuerRef) && oldSelf.ca.issuerRef == self.ca.issuerRef)",fieldPath=.ca,message="ca.issuerRef cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="!has(self.ca) || !has(self.ca.rotateBefore) || duration(self.ca.rotateBefore) > duration('0s')",message="ca.rotateBefore must be positive"
 // +kubebuilder:validation:XValidation:rule="self.volumeClaimTemplates.exists(x, x.name == 'data')",fieldPath=.volumeClaimTemplates,message="volumeClaimTemplates must hold a template named data: the claim etcd keeps its data on"
+// +kubebuilder:validation:XValidation:rule="self.volumeClaimTemplates.all(x, self.volumeClaimTemplates.exists_one(y, y.name == x.name))",fieldPath=.volumeClaimTemplates,message="volumeClaimTemplates must have distinct names"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.volumeClaimTemplates) && oldSelf.volumeClaimTemplates == self.volumeClaimTemplates",fieldPath=.volumeClaimTemplates,message="volumeClaimTemplates cannot be changed once the EtcdCluster is created"
 // +kubebuilder:validation:XValidation:rule="has(oldSelf.snapshot) == has(self.snapshot) && (!has(self.snapshot) || oldSelf.snapshot == self.snapshot)",fieldPath=.snapshot,message="snapshot cannot be added, removed or changed once the EtcdCluster is created"
 type EtcdClusterSpec struct {
@@ -513,6 +516,7 @@ type EtcdClusterSpec struct {
 	// data is mounted in the etcd container at its data directory. It cannot
 	// change once the EtcdCluster is created.
 	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=8
 	VolumeClaimTemplates []EtcdClaimTemplate `json:"volumeClaimTemplates"`
 
 	// CA says who signs the certificates of the EtcdCluster. Left out, the

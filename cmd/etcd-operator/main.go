@@ -5,8 +5,12 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"strings"
 	"time"
@@ -16,6 +20,7 @@ import (
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
@@ -35,15 +40,35 @@ const (
 	healthProbeAddress = ":8081"
 	// metricsAddress serves the Prometheus metrics.
 	metricsAddress = ":8080"
+	// maxNamespaceLength is the longest Kubernetes namespace name.
+	maxNamespaceLength = 63
+	// readTimeout bounds reading the service account namespace file.
+	readTimeout = time.Second
 )
 
 // options is what the flags decide.
 type options struct {
 	leaderElectionNamespace string
+	namespace               string
 	memberReadyTimeout      time.Duration
 	maxRecreates            int
 	maxConcurrentReconciles int
 	snapshotAgentImage      string
+}
+
+// validate refuses option combinations that would silently fall back to a
+// default or make the operator unable to make progress.
+func (o options) validate() error {
+	if o.memberReadyTimeout <= 0 {
+		return fmt.Errorf("--member-ready-timeout must be positive, got %s", o.memberReadyTimeout)
+	}
+	if o.maxRecreates < 1 {
+		return fmt.Errorf("--max-recreates must be at least 1, got %d", o.maxRecreates)
+	}
+	if o.maxConcurrentReconciles < 1 {
+		return fmt.Errorf("--max-concurrent-reconciles must be at least 1, got %d", o.maxConcurrentReconciles)
+	}
+	return nil
 }
 
 func main() {
@@ -58,6 +83,8 @@ func main() {
 	fs := flag.CommandLine
 	fs.StringVar(&o.leaderElectionNamespace, "leader-election-namespace", namespaceFromFile(serviceAccountNamespaceFile),
 		"Namespace holding the Lease for leader election.")
+	fs.StringVar(&o.namespace, "namespace", "",
+		"Namespace to watch; empty watches every namespace.")
 	fs.DurationVar(&o.memberReadyTimeout, "member-ready-timeout", 5*time.Minute,
 		"How long a member may stay unanswered by etcd before its Pod is recreated.")
 	fs.IntVar(&o.maxRecreates, "max-recreates", 3,
@@ -93,13 +120,25 @@ func runSubcommand(name string, args []string) error {
 // run wires the manager with the etcd reconciler and serves until asked to
 // stop.
 func run(o options) error {
+	if err := o.validate(); err != nil {
+		return err
+	}
 	scheme := runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 	utilruntime.Must(etcdv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(certmanagerv1.AddToScheme(scheme))
 
-	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
+	cfg, err := ctrl.GetConfig()
+	if err != nil {
+		return fmt.Errorf("loading the Kubernetes configuration: %w", err)
+	}
+	cacheOptions, err := cacheOptionsFor(o.namespace)
+	if err != nil {
+		return err
+	}
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:                        scheme,
+		Cache:                         cacheOptions,
 		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
 		HealthProbeBindAddress:        healthProbeAddress,
 		LeaderElection:                true,
@@ -110,7 +149,9 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("starting the manager: %w", err)
 	}
-	pki, err := client.New(ctrl.GetConfigOrDie(), client.Options{Scheme: scheme})
+	// The PKI reads and writes Secrets straight to the API server; the cache
+	// does not hold Secrets.
+	pki, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return fmt.Errorf("the client for the certificates of an EtcdCluster: %w", err)
 	}
@@ -128,8 +169,8 @@ func run(o options) error {
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		return fmt.Errorf("adding the health check: %w", err)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
-		return fmt.Errorf("adding the ready check: %w", err)
+	if err := mgr.AddReadyzCheck("readyz", cacheReady(mgr.GetCache().WaitForCacheSync)); err != nil {
+		return fmt.Errorf("adding the readiness check: %w", err)
 	}
 	ctrl.Log.WithName("setup").Info("starting manager")
 	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
@@ -138,15 +179,51 @@ func run(o options) error {
 	return nil
 }
 
+// cacheOptionsFor returns the manager cache options, scoped to the operator's
+// objects and optionally to one namespace.
+func cacheOptionsFor(namespace string) (cache.Options, error) {
+	opts, err := controller.CacheOptions()
+	if err != nil {
+		return cache.Options{}, fmt.Errorf("building the cache options: %w", err)
+	}
+	if namespace != "" {
+		opts.DefaultNamespaces = map[string]cache.Config{namespace: {}}
+	}
+	return opts, nil
+}
+
+// cacheReady returns the readiness check: the manager is ready once its cache
+// has synced, so a Pod is not sent traffic before its controllers can read.
+func cacheReady(waitForSync func(context.Context) bool) healthz.Checker {
+	return func(req *http.Request) error {
+		ctx, cancel := context.WithTimeout(req.Context(), readTimeout)
+		defer cancel()
+		if !waitForSync(ctx) {
+			return errors.New("the cache has not synced yet")
+		}
+		return nil
+	}
+}
+
 // namespaceFromFile returns the namespace recorded in the service account
-// namespace file, or default outside a cluster.
+// namespace file, or default outside a cluster. The file is bounded: a
+// namespace is at most 63 characters, and anything larger is not one.
 func namespaceFromFile(path string) string {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return "default"
 	}
-	if namespace := strings.TrimSpace(string(data)); namespace != "" {
-		return namespace
+	defer func() {
+		// Read-only file; a close failure changes nothing.
+		_ = file.Close()
+	}()
+	data, err := io.ReadAll(io.LimitReader(file, 128))
+	if err != nil || len(data) >= 128 {
+		return "default"
 	}
-	return "default"
+	namespace := strings.TrimSpace(string(data))
+	if namespace == "" || len(namespace) > maxNamespaceLength {
+		return "default"
+	}
+	return namespace
 }

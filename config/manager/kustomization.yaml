@@ -5,6 +5,7 @@ resources:
   - namespace.yaml
   - serviceaccount.yaml
   - deployment.yaml
+  - poddisruptionbudget.yaml
 images:
   - name: ghcr.io/crochee/etcd-operator
     newTag: dev

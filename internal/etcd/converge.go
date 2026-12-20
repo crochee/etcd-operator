@@ -87,25 +87,61 @@ type selfCopier[T any] interface{ DeepCopy() T }
 // convergence with that object untouched. The labels and the controller owner
 // reference of desired are put on it too. A stored object that comes out of
 // all that unchanged is left alone.
+//
+// direct reads outside the cache of the manager: when the cached read does
+// not see the object but creating it collides with one that exists, the
+// collision is read through direct so that adoption and conflict checks run
+// on the stored object rather than on a cache miss. direct nil means c.
 func converge[T interface {
+	client.Object
+	selfCopier[T]
+}](ctx context.Context, c client.Client, direct client.Reader, stored, desired T,
+	adopt func(stored, desired T) error) (T, error) {
+	key := client.ObjectKeyFromObject(desired)
+	switch err := c.Get(ctx, key, stored); {
+	case err == nil:
+		return convergeStored(ctx, c, stored, desired, adopt)
+	case apierrors.IsNotFound(err):
+		return createDesired(ctx, c, direct, key, stored, desired, adopt)
+	default:
+		return stored, err
+	}
+}
+
+// createDesired creates desired. A collision with an object the cache does
+// not see is read through direct and converged like a stored object, so the
+// ownership checks of adopt run on what is really stored.
+func createDesired[T interface {
+	client.Object
+	selfCopier[T]
+}](ctx context.Context, c client.Client, direct client.Reader, key client.ObjectKey,
+	stored, desired T, adopt func(stored, desired T) error) (T, error) {
+	switch err := c.Create(ctx, desired); {
+	case err == nil:
+		return desired, nil
+	case apierrors.IsNotFound(err):
+		// Nothing serves the kind: cert-manager is not installed.
+		return desired, &permanentError{err: err}
+	case apierrors.IsAlreadyExists(err):
+		if direct == nil {
+			direct = c
+		}
+		if err := direct.Get(ctx, key, stored); err != nil {
+			return stored, err
+		}
+		return convergeStored(ctx, c, stored, desired, adopt)
+	default:
+		return desired, permanent(err)
+	}
+}
+
+// convergeStored applies desired to the stored object through adopt and
+// patches only when the result differs.
+func convergeStored[T interface {
 	client.Object
 	selfCopier[T]
 }](ctx context.Context, c client.Client, stored, desired T,
 	adopt func(stored, desired T) error) (T, error) {
-	err := c.Get(ctx, client.ObjectKeyFromObject(desired), stored)
-	switch {
-	case apierrors.IsNotFound(err):
-		if err := c.Create(ctx, desired); err != nil {
-			if apierrors.IsNotFound(err) {
-				// Nothing serves the kind: cert-manager is not installed.
-				return desired, &permanentError{err: err}
-			}
-			return desired, permanent(err)
-		}
-		return desired, nil
-	case err != nil:
-		return stored, err
-	}
 	base := stored.DeepCopy()
 	if err := adopt(stored, desired); err != nil {
 		return stored, err

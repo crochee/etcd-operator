@@ -19,6 +19,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 )
 
 const (
@@ -52,26 +54,62 @@ func ObjectURL(cfg S3Config) (string, error) {
 	if cfg.Key == "" {
 		return "", errors.New("s3: key is empty")
 	}
-	region := cfg.Region
-	if region == "" {
-		region = "us-east-1"
+	if err := validBucket(cfg.Bucket); err != nil {
+		return "", err
 	}
 	keyPath := escapeKey(cfg.Key)
 	if cfg.Endpoint == "" {
-		return "https://" + awsEscape(cfg.Bucket) + ".s3." + region + ".amazonaws.com/" + keyPath, nil
+		region := cfg.Region
+		if region == "" {
+			region = "us-east-1"
+		}
+		if err := validRegion(region); err != nil {
+			return "", err
+		}
+		return "https://" + cfg.Bucket + ".s3." + region + ".amazonaws.com/" + keyPath, nil
 	}
-	u, err := url.Parse(cfg.Endpoint)
+	scheme, host, base, err := endpointBase(cfg.Endpoint)
 	if err != nil {
-		return "", fmt.Errorf("s3: endpoint %q: %w", cfg.Endpoint, err)
+		return "", err
+	}
+	return scheme + "://" + host + base + "/" + cfg.Bucket + "/" + keyPath, nil
+}
+
+// validBucket refuses a bucket that is not a DNS name: the bucket becomes a
+// host label in the virtual-hosted URL and a path segment in the path-style
+// one, and percent-escaping a host label would produce a URL no client can
+// parse.
+func validBucket(bucket string) error {
+	if problems := utilvalidation.IsDNS1123Subdomain(bucket); len(problems) > 0 {
+		return fmt.Errorf("s3: bucket %q is not a valid bucket name: %s", bucket, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// validRegion refuses a region that is not a DNS label: it is part of the
+// host of the virtual-hosted URL.
+func validRegion(region string) error {
+	if problems := utilvalidation.IsDNS1123Label(region); len(problems) > 0 {
+		return fmt.Errorf("s3: region %q is not a valid region: %s", region, strings.Join(problems, "; "))
+	}
+	return nil
+}
+
+// endpointBase returns the scheme, the host and the path prefix of an
+// endpoint, refusing one that is not an http or https URL with a host or that
+// carries a query or a fragment.
+func endpointBase(endpoint string) (scheme, host, base string, err error) {
+	u, err := url.Parse(endpoint)
+	if err != nil {
+		return "", "", "", fmt.Errorf("s3: endpoint %q: %w", endpoint, err)
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return "", fmt.Errorf("s3: endpoint %q must be an http or https URL with a host", cfg.Endpoint)
+		return "", "", "", fmt.Errorf("s3: endpoint %q must be an http or https URL with a host", endpoint)
 	}
 	if u.RawQuery != "" || u.Fragment != "" {
-		return "", fmt.Errorf("s3: endpoint %q must not carry a query or fragment", cfg.Endpoint)
+		return "", "", "", fmt.Errorf("s3: endpoint %q must not carry a query or fragment", endpoint)
 	}
-	base := strings.TrimRight(u.EscapedPath(), "/")
-	return u.Scheme + "://" + u.Host + base + "/" + awsEscape(cfg.Bucket) + "/" + keyPath, nil
+	return u.Scheme, u.Host, strings.TrimRight(u.EscapedPath(), "/"), nil
 }
 
 // Download streams the object into w with a SigV4 signed GET.

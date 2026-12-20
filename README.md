@@ -37,10 +37,20 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 
 ## Design rules
 
-- Two controllers: `EtcdClusterReconciler` owns the cluster, its members and
+- Three controllers: `EtcdClusterReconciler` owns the cluster, its members and
   etcd membership (one change in flight per cluster; different clusters run in
   parallel); `EtcdMemberReconciler` owns each member's Pod, claims and
-  certificates.
+  certificates; `EtcdSnapshotReconciler` owns each snapshot's Job and claim.
+- The manager cache scopes the high-cardinality kinds (Pods, claims,
+  ConfigMaps, Services, PodDisruptionBudgets and Jobs) to the labels the
+  operator puts on its own objects and strips managed fields; `--namespace`
+  limits the whole watch to one namespace (default: every namespace).
+  `--namespace` and `--max-concurrent-reconciles` are the scale knobs; the
+  readiness probe waits for the cache to sync, and the Deployment runs two
+  replicas behind a PodDisruptionBudget with graceful shutdown.
+- Reconcile event filters drop status-only updates of the operator's own
+  objects and kubelet Pod status churn the controller cannot act on; a settled
+  pass performs zero writes.
 - Every pass refreshes live etcd state first; status observation fields are
   never decision inputs.
 - Promotion relies on etcd's own learner catch-up check.
@@ -65,7 +75,10 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 - `spec.paused` stops all mutations; the status still refreshes.
 - Snapshot restore happens once at bootstrap before `status.clusterID` is
   latched (see `docs/adr/0003-snapshot-restore-is-bootstrap-only.md`);
-  `EtcdSnapshot` is unrelated to it.
+  `EtcdSnapshot` is unrelated to it. Both agent subcommands are bounded by a
+  timeout and cancel on SIGTERM; a snapshot Job also carries an active
+  deadline, a non-root RuntimeDefault security context and an explicit agent
+  timeout.
 - Members prefer different nodes (preferred host anti-affinity), run under a
   PDB sized to the quorum of the larger of live voters and desired replicas,
   and roll without interruption: followers first, best-effort leader move,
@@ -117,6 +130,10 @@ make e2e           # kind e2e
 ```
 
 ## Embedding in kcm
+
+An embedding host should apply `controller.CacheOptions()` to its manager
+cache (or scope the same objects itself) so Secrets never enter the cache and
+the high-cardinality kinds are bounded by the operator's labels.
 
 `kcm` imports `github.com/crochee/etcd-operator/api/v1alpha1` and
 `github.com/crochee/etcd-operator/controller`, registers the scheme and calls

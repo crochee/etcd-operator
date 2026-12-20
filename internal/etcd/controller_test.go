@@ -1086,8 +1086,15 @@ func TestIncompatibleVersionLeavesMembersUntouchedAndReportsUpgradeBlocked(t *te
 			h := newHarness(t)
 			cluster, members := h.readyCluster("east", 3)
 			before := map[string]*corev1.PodTemplateSpec{}
+			beforeHashes := map[string]string{}
 			for i := range members {
 				before[members[i].Name] = members[i].Spec.PodTemplate.DeepCopy()
+				// The hash the Pod carries now, of the version it runs. While
+				// the upgrade is blocked the member controller renders the
+				// desired state with the version the cluster asks for and
+				// waits for the cluster controller, so the Pod keeps the hash
+				// it had, not the one the blocked template would give it.
+				beforeHashes[members[i].Name] = h.podTemplateHashOf(cluster, members[i].Name, members[i].Spec.PodTemplate)
 			}
 			cluster.Spec.Version = tc.version
 			cluster = h.reupdate(cluster)
@@ -1109,8 +1116,8 @@ func TestIncompatibleVersionLeavesMembersUntouchedAndReportsUpgradeBlocked(t *te
 					t.Errorf("member %s should keep its Pod", member.Name)
 					continue
 				}
-				if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], h.podTemplateHashOf(cluster, member.Name, member.Spec.PodTemplate); got != want {
-					t.Errorf("member %s: the Pod should still be the one its template hashes to, got %q want %q", member.Name, got, want)
+				if got, want := pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation], beforeHashes[member.Name]; got != want {
+					t.Errorf("member %s: the Pod should still be the one it was, got %q want %q", member.Name, got, want)
 				}
 			}
 			for _, d := range h.counter.deletes {
