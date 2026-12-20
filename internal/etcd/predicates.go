@@ -21,12 +21,7 @@ import (
 func statusOnlyUpdatesIgnored() predicate.Predicate {
 	return predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
-			oldObj, okOld := e.ObjectOld.(metav1.Object)
-			newObj, okNew := e.ObjectNew.(metav1.Object)
-			if !okOld || !okNew {
-				return true
-			}
-			return metadataChanged(oldObj, newObj)
+			return metadataChanged(e.ObjectOld, e.ObjectNew)
 		},
 	}
 }

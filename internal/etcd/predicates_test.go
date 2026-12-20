@@ -5,7 +5,9 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -33,6 +35,12 @@ func TestStatusOnlyUpdatesAreIgnored(t *testing.T) {
 	annotated.Annotations = map[string]string{etcdv1alpha1.EtcdClusterAcceptEmptyAnnotation: "true"}
 	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: annotated}) {
 		t.Error("an annotation change must enqueue a reconcile")
+	}
+
+	labelled := old.DeepCopy()
+	labelled.Labels = map[string]string{"app": "etcd"}
+	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: labelled}) {
+		t.Error("a label change must enqueue a reconcile")
 	}
 
 	finalized := old.DeepCopy()
@@ -94,6 +102,35 @@ func TestMemberUpdatesForTheMemberController(t *testing.T) {
 	}
 }
 
+// An event of the member or Pod watch that carries another kind than the
+// predicate reads, or one of each kind, still enqueues: a predicate never
+// swallows an event it cannot read.
+func TestPredicatesPassUnexpectedObjectTypes(t *testing.T) {
+	other := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "other"}}
+	member := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "east-0"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "east-0"}}
+	for name, p := range map[string]predicate.Predicate{
+		"member-updates": memberUpdates(),
+		"cluster-pods":   clusterPodUpdates(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if !p.Update(event.UpdateEvent{ObjectOld: other, ObjectNew: other}) {
+				t.Error("an update of an unexpected kind must enqueue")
+			}
+			for _, pair := range [][2]client.Object{
+				{member, other},
+				{other, member},
+				{pod, other},
+				{other, pod},
+			} {
+				if !p.Update(event.UpdateEvent{ObjectOld: pair[0], ObjectNew: pair[1]}) {
+					t.Errorf("an update mixing %T and %T must enqueue", pair[0], pair[1])
+				}
+			}
+		})
+	}
+}
+
 func TestClusterPodUpdatesOnlyWakeOnFieldsTheClusterReads(t *testing.T) {
 	p := clusterPodUpdates()
 	old := &corev1.Pod{
@@ -128,5 +165,11 @@ func TestClusterPodUpdatesOnlyWakeOnFieldsTheClusterReads(t *testing.T) {
 	}}
 	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: restoring}) {
 		t.Error("a restore init container status change must enqueue the cluster controller")
+	}
+
+	relabelled := old.DeepCopy()
+	relabelled.Labels = map[string]string{etcdv1alpha1.EtcdMemberLabel: "east-0"}
+	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: relabelled}) {
+		t.Error("a Pod label change must enqueue the cluster controller")
 	}
 }
