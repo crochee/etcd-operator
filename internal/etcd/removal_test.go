@@ -4,11 +4,9 @@ import (
 	"context"
 	"slices"
 	"testing"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -98,8 +96,6 @@ func removalFor(t *testing.T, fake *fakeProtocol, c client.Client,
 		identity:  Identity{CA: []byte("ca"), Certificate: []byte("certificate"), Key: []byte("key")},
 		endpoints: []string{"https://east-0:2379", "https://east-1:2379", "https://east-2:2379"},
 		client:    c,
-		recorder:  events.NewFakeRecorder(16),
-		now:       func() time.Time { return time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC) },
 		listed:    listed,
 		status:    status,
 	}
@@ -201,8 +197,8 @@ func TestMemberRemovalMovesLeaderThenRemovesThenMarksAndDeletes(t *testing.T) {
 	if !slices.Equal(fake.dials[0].Endpoints, []string{victim.ClientURL}) {
 		t.Errorf("the leader move should dial the leader %s, got %v", victim.ClientURL, fake.dials[0].Endpoints)
 	}
-	if !slices.Equal(fake.dials[1].Endpoints, m.endpoints) {
-		t.Errorf("the removal should dial the cluster endpoints %v, got %v", m.endpoints, fake.dials[1].Endpoints)
+	if want := []string{"https://east-0:2379", "https://east-1:2379", "https://east-2:2379"}; !slices.Equal(fake.dials[1].Endpoints, want) {
+		t.Errorf("the removal should dial the cluster endpoints %v, got %v", want, fake.dials[1].Endpoints)
 	}
 	if len(*deletes) != 1 {
 		t.Fatalf("the member should be deleted once, got %v", *deletes)

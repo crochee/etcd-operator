@@ -140,7 +140,7 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 		if result.outcome == removalRefused {
-			message := fmt.Sprintf("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters)
+			message := result.refusal(member.Name)
 			if err := p.patchTerminatingStatus(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
 				return true, stage{}, err
 			}
@@ -537,7 +537,7 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 		return true, stage{}, err
 	}
 	if result.outcome == removalRefused {
-		return true, refused("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters), nil
+		return true, refused("%s", result.refusal(member.Name)), nil
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberReplaced, actionMember, "%s", message)
 	return true, progressing(reason, "%s", message), nil
@@ -554,8 +554,7 @@ func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 		if result.outcome == removalRefused {
-			return true, refused("removing the ghost member %s would leave %d of %d voters answering: fewer than a majority",
-				entry.Name, result.answering, result.voters), nil
+			return true, refused("%s", result.refusal("the ghost member "+entry.Name)), nil
 		}
 		id := strconv.FormatUint(entry.ID, 10)
 		name := entry.Name
@@ -630,7 +629,7 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 		return true, stage{}, err
 	}
 	if result.outcome == removalRefused {
-		return true, refused("removing %s would leave %d of %d voters answering: fewer than a majority", member.Name, result.answering, result.voters), nil
+		return true, refused("%s", result.refusal(member.Name)), nil
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
 		"removed %s to scale down to %d members", member.Name, p.cluster.Spec.Replicas)

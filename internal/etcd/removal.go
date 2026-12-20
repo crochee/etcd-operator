@@ -5,9 +5,7 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"time"
 
-	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -35,6 +33,13 @@ type removalResult struct {
 	outcome   removalOutcome
 	voters    int
 	answering int
+}
+
+// refusal is the message a caller reports when the precheck refused to take
+// subject out: removing it would leave too few voters answering.
+func (r removalResult) refusal(subject string) string {
+	return fmt.Sprintf("removing %s would leave %d of %d voters answering: fewer than a majority",
+		subject, r.answering, r.voters)
 }
 
 // removalTarget names the member a removal takes out of the cluster: the
@@ -74,8 +79,6 @@ type memberRemoval struct {
 	identity  Identity
 	endpoints []string
 	client    client.Client
-	recorder  events.EventRecorder
-	now       func() time.Time
 	listed    *[]Member
 	status    *[]etcdv1alpha1.EtcdClusterMember
 }
@@ -88,8 +91,6 @@ func (p *pass) removal() *memberRemoval {
 		identity:  p.identity,
 		endpoints: p.endpoints,
 		client:    p.r.Client,
-		recorder:  p.r.Recorder,
-		now:       func() time.Time { return p.now },
 		listed:    &p.listed,
 		status:    &p.status.Members,
 	}
@@ -154,9 +155,9 @@ func (m *memberRemoval) markAndDelete(ctx context.Context, member *etcdv1alpha1.
 }
 
 // moveLeader transfers leadership away from victim, best-effort, before the
-// member is removed: a failed transfer is left to the Raft election that
-// follows.
-func (m *memberRemoval) moveLeader(ctx context.Context, listed []Member, victim Member) {
+// member is removed or restarted: a failed transfer is left to the Raft
+// election that follows.
+func moveLeader(ctx context.Context, dial DialFunc, identity Identity, listed []Member, victim Member) {
 	if !victim.Leader || victim.ClientURL == "" {
 		return
 	}
@@ -164,7 +165,7 @@ func (m *memberRemoval) moveLeader(ctx context.Context, listed []Member, victim 
 	if !ok {
 		return
 	}
-	protocol, err := m.dial(ctx, []string{victim.ClientURL}, m.identity)
+	protocol, err := dial(ctx, []string{victim.ClientURL}, identity)
 	if err != nil {
 		ctrl.LoggerFrom(ctx).V(1).Info("could not dial the leader to move leadership", "member", victim.Name, "error", err)
 		return
@@ -178,6 +179,12 @@ func (m *memberRemoval) moveLeader(ctx context.Context, listed []Member, victim 
 	if err := protocol.MoveLeader(protocolCtx, target.ID); err != nil {
 		ctrl.LoggerFrom(ctx).V(1).Info("moving leadership failed; an election follows", "from", victim.Name, "to", target.Name, "error", err)
 	}
+}
+
+// moveLeader transfers leadership away from victim, best-effort, before the
+// member is removed.
+func (m *memberRemoval) moveLeader(ctx context.Context, listed []Member, victim Member) {
+	moveLeader(ctx, m.dial, m.identity, listed, victim)
 }
 
 // removeFromEtcd takes the member out of the etcd configuration through the
