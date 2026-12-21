@@ -65,7 +65,7 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 			}
 			continue
 		}
-		if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
+		if memberRemoved(member) {
 			// The member controller deletes the Pod and the claims of the
 			// member and releases its finalizer: wait for the object to go.
 			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
@@ -144,14 +144,11 @@ func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.
 // configuration, or whose cluster is going: the member controller deletes its
 // Pod and claims and releases its finalizer.
 func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha1.EtcdMember) error {
-	if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
+	if memberRemoved(member) {
 		return nil
 	}
 	base := member.DeepCopy()
-	if member.Annotations == nil {
-		member.Annotations = map[string]string{}
-	}
-	member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] = "true"
+	markMemberRemovedAnnotation(member)
 	if err := c.Patch(ctx, member, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("marking EtcdMember %s removed from etcd: %w", member.Name, err)
 	}
@@ -162,11 +159,11 @@ func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha
 // controller deletes the Pod that carries the older token, and starts a new
 // one from the template and certificates of the pass.
 func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
-	base := member.DeepCopy()
-	if member.Annotations == nil {
-		member.Annotations = map[string]string{}
+	if recreateToken(member) == token {
+		return nil
 	}
-	member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation] = token
+	base := member.DeepCopy()
+	requestRecreate(member, token)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("asking for the Pod of EtcdMember %s to be recreated: %w", member.Name, err)
 	}
@@ -177,14 +174,11 @@ func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 // to reach hash: the cluster controller calls it for one member at a time,
 // after the quorum precheck.
 func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, hash string) error {
-	if member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] == hash {
+	if restartHash(member) == hash {
 		return nil
 	}
 	base := member.DeepCopy()
-	if member.Annotations == nil {
-		member.Annotations = map[string]string{}
-	}
-	member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] = hash
+	authorizeRestartHash(member, hash)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("letting EtcdMember %s restart to the new template hash: %w", member.Name, err)
 	}
@@ -643,13 +637,13 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
 			if hashErr != nil || member.Spec.PodTemplate == nil ||
-				pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
+				podTemplateHash(pod) != hash {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			hashErr != nil || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
+			hashErr != nil || podTemplateHash(pod) != hash {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -973,7 +967,7 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 				if hashErr != nil {
 					return true, stage{}, hashErr
 				}
-				if !pod.DeletionTimestamp.IsZero() || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
+				if !pod.DeletionTimestamp.IsZero() || podTemplateHash(pod) != hash {
 					continue
 				}
 			case !apierrors.IsNotFound(err):

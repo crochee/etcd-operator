@@ -28,9 +28,8 @@ type pass struct {
 	secrets map[string]*corev1.Secret
 	// template is the Pod template the EtcdCluster needs now, rendered from
 	// its spec: the one its spec.podTemplate carries and its members follow.
-	template    *corev1.PodTemplateSpec
-	trustBundle map[string]string
-	identity    Identity
+	template *corev1.PodTemplateSpec
+	identity Identity
 	// block is why the members cannot move to the template the cluster
 	// renders now, nil when they can.
 	block *upgradeBlock
@@ -74,9 +73,6 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			_ = p.protocol.Close()
 		}
 	}()
-	if err := p.loadTrustBundle(ctx); err != nil {
-		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
-	}
 	p.refresh(ctx)
 	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
 		if message := p.retainedClusterIDMismatch(); message != "" {
@@ -217,11 +213,9 @@ func (p *pass) prepare(ctx context.Context) (*stage, error) {
 	// Trust old+new is written and rolled before any leaf is issued under the
 	// new CA.
 	if len(activeChain) > 0 || len(fallback) > 0 {
-		trustBundle, err := p.r.ensureTrustBundle(ctx, cluster, clientCAs, activeChain, keepOld, fallback)
-		if err != nil {
+		if _, err := p.r.ensureTrustBundle(ctx, cluster, clientCAs, activeChain, keepOld, fallback); err != nil {
 			return nil, err
 		}
-		p.trustBundle = trustBundle
 	}
 	if err := p.r.triggerEtcdCARotation(ctx, cluster, triggerNames); err != nil {
 		return nil, err
@@ -252,9 +246,6 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	if p.status.Version == "" {
 		p.status.Version = p.cluster.Spec.Version
 	}
-	if err := p.loadTrustBundle(ctx); err != nil {
-		return ctrl.Result{}, err
-	}
 	p.refresh(ctx)
 	if err := p.syncMembers(ctx, true); err != nil {
 		return ctrl.Result{}, err
@@ -279,38 +270,20 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 }
 
 // memberPodHash returns what a Pod of member built from template is annotated
-// with: the template with what the etcd protocol requires overlaid, the peer,
-// server and admin Secrets and the trust bundle.
+// with: the Pod hash of the desired Pod state of the member.
 func (p *pass) memberPodHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (string, error) {
-	built, err := effectiveMemberTemplate(p.cluster, member, template)
+	state, err := desiredMemberPodState(ctx, p.r.Client, p.r.PKI, p.cluster, member, template)
 	if err != nil {
 		return "", err
 	}
-	secrets, ok, err := readMemberSecrets(ctx, p.r.PKI, p.cluster, member)
-	if err != nil {
-		return "", err
-	}
-	if !ok {
-		return "", fmt.Errorf("the certificates of EtcdMember %s are not issued yet", member.Name)
-	}
-	return podHash(built, secrets, p.trustBundle), nil
+	return state.PodHash, nil
 }
 
 // memberHash returns what a Pod built from the template in the spec of member
 // is annotated with.
 func (p *pass) memberHash(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, error) {
 	return p.memberPodHash(ctx, member, member.Spec.PodTemplate)
-}
-
-// loadTrustBundle reads the trust bundle ConfigMap the members mount.
-func (p *pass) loadTrustBundle(ctx context.Context) error {
-	bundle, err := readTrustBundle(ctx, p.r.Client, p.cluster)
-	if err != nil {
-		return err
-	}
-	p.trustBundle = bundle
-	return nil
 }
 
 // refresh queries live etcd through the membership module: the member list

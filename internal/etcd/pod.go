@@ -392,7 +392,7 @@ func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 			Name:        member.Name,
 			Namespace:   member.Namespace,
 			Labels:      maps.Clone(state.Template.Labels),
-			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: state.PodHash},
+			Annotations: memberPodAnnotations(state.PodHash),
 		},
 		Spec: *state.Template.Spec.DeepCopy(),
 	}

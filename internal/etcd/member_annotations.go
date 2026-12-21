@@ -1,0 +1,124 @@
+package etcd
+
+import (
+	corev1 "k8s.io/api/core/v1"
+
+	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+)
+
+// The annotation protocol between the EtcdCluster controller and the
+// EtcdMember controller: the cluster controller marks a member removed once
+// etcd no longer lists it, advances its recreate token to recreate its Pod,
+// and authorizes the restart to a Pod template hash; the member controller
+// records the template hash it last answered under and stamps the Pod it
+// builds with the template hash and the recreate token of its member. This
+// module owns the keys, how they are read and how they move; the callers
+// keep the patch plumbing.
+
+// setAnnotation stores key=value in annotations, creating the map if needed.
+func setAnnotation(annotations *map[string]string, key, value string) {
+	if *annotations == nil {
+		*annotations = map[string]string{}
+	}
+	(*annotations)[key] = value
+}
+
+// memberRemoved reports whether the EtcdMember was marked taken out of etcd.
+func memberRemoved(member *etcdv1alpha1.EtcdMember) bool {
+	return member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true"
+}
+
+// markMemberRemovedAnnotation marks the member taken out of etcd and reports
+// whether it changed it; the caller patches the member.
+func markMemberRemovedAnnotation(member *etcdv1alpha1.EtcdMember) bool {
+	if memberRemoved(member) {
+		return false
+	}
+	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberRemovedAnnotation, "true")
+	return true
+}
+
+// recreateToken returns the token of the recreate of the member's Pod.
+func recreateToken(member *etcdv1alpha1.EtcdMember) string {
+	return member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation]
+}
+
+// requestRecreate advances the recreate token of the member and reports
+// whether it changed it; the caller patches the member.
+func requestRecreate(member *etcdv1alpha1.EtcdMember, token string) bool {
+	if recreateToken(member) == token {
+		return false
+	}
+	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberRestartAnnotation, token)
+	return true
+}
+
+// podAnnotation returns the value of key on the annotations of the Pod, empty
+// when the Pod is missing or carries none.
+func podAnnotation(pod *corev1.Pod, key string) string {
+	if pod == nil {
+		return ""
+	}
+	return pod.Annotations[key]
+}
+
+// podRecreateToken returns the recreate token the Pod was started with.
+func podRecreateToken(pod *corev1.Pod) string {
+	return podAnnotation(pod, etcdv1alpha1.EtcdPodRestartTokenAnnotation)
+}
+
+// recreateRequested reports whether the Pod does not carry the recreate token
+// of its member: the member controller deletes it and starts it again.
+func recreateRequested(member *etcdv1alpha1.EtcdMember, pod *corev1.Pod) bool {
+	return podRecreateToken(pod) != recreateToken(member)
+}
+
+// stampPodRecreateToken tells the Pod which recreate token of its member it
+// starts with.
+func stampPodRecreateToken(pod *corev1.Pod, member *etcdv1alpha1.EtcdMember) {
+	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdPodRestartTokenAnnotation, recreateToken(member))
+}
+
+// restartHash returns the Pod template hash the member is authorized to
+// restart to.
+func restartHash(member *etcdv1alpha1.EtcdMember) string {
+	return member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation]
+}
+
+// authorizeRestartHash lets the member restart to the Pod template hash and
+// reports whether it changed it; the caller patches the member.
+func authorizeRestartHash(member *etcdv1alpha1.EtcdMember, hash string) bool {
+	if restartHash(member) == hash {
+		return false
+	}
+	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberRestartHashAnnotation, hash)
+	return true
+}
+
+// readyTemplateHash returns the Pod template hash the member last answered
+// the etcd protocol under.
+func readyTemplateHash(member *etcdv1alpha1.EtcdMember) string {
+	return member.Annotations[etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation]
+}
+
+// recordReadyTemplateHash records the Pod template hash the member last
+// answered under and reports whether it changed it; the caller patches the
+// member.
+func recordReadyTemplateHash(member *etcdv1alpha1.EtcdMember, hash string) bool {
+	if readyTemplateHash(member) == hash {
+		return false
+	}
+	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation, hash)
+	return true
+}
+
+// podTemplateHash returns the Pod template hash the Pod was built with.
+func podTemplateHash(pod *corev1.Pod) string {
+	return podAnnotation(pod, etcdv1alpha1.EtcdPodTemplateHashAnnotation)
+}
+
+// memberPodAnnotations returns the annotations a member Pod starts with: its
+// Pod template hash.
+func memberPodAnnotations(hash string) map[string]string {
+	return map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: hash}
+}

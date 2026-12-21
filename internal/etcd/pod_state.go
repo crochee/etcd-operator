@@ -1,6 +1,7 @@
 package etcd
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,8 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -32,6 +35,22 @@ type memberPodState struct {
 	TemplateHash string // the template alone
 }
 
+// invalidTemplateError reports that the Pod template of a member cannot be
+// rendered: a template without the etcd container, or one that sets an etcd
+// flag the operator owns.
+type invalidTemplateError struct{ err error }
+
+func (e *invalidTemplateError) Error() string { return e.err.Error() }
+func (e *invalidTemplateError) Unwrap() error { return e.err }
+
+// notReadyError reports that the desired Pod state of a member cannot be
+// computed yet because a certificate Secret its Pod mounts is not issued.
+type notReadyError struct{ member string }
+
+func (e *notReadyError) Error() string {
+	return fmt.Sprintf("the certificates of EtcdMember %s are not issued yet", e.member)
+}
+
 // memberPodStateOf renders the effective template of member from template and
 // computes both hashes: the Pod hash covers the template, the Secrets the Pod
 // mounts and the trust bundle; the template hash covers the template alone,
@@ -43,11 +62,93 @@ func memberPodStateOf(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.Et
 	if err != nil {
 		return memberPodState{}, err
 	}
+	return memberPodStateFor(effective, secrets, trustBundle), nil
+}
+
+// memberPodStateFor returns the desired Pod state of a rendered template: the
+// template and its two hashes.
+func memberPodStateFor(effective *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret,
+	trustBundle map[string]string) memberPodState {
 	return memberPodState{
 		Template:     effective,
 		PodHash:      podHash(effective, secrets, trustBundle),
 		TemplateHash: templateHash(effective),
-	}, nil
+	}
+}
+
+// memberTemplateHash returns the TemplateHash of the desired Pod state of
+// member from template: the effective template alone, without the certificate
+// Secrets the Pod mounts and the trust bundle. A template that cannot be
+// rendered is an invalidTemplateError.
+func memberTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (string, error) {
+	effective, err := effectiveMemberTemplate(cluster, member, template)
+	if err != nil {
+		return "", &invalidTemplateError{err: err}
+	}
+	return templateHash(effective), nil
+}
+
+// desiredMemberPodState returns the desired state of the Pod of member from
+// template: the effective template and the two hashes of it, reading the
+// certificate Secrets through pki and the trust bundle through c. A template
+// that cannot be rendered is an invalidTemplateError; a certificate Secret
+// that is not issued yet is a notReadyError.
+func desiredMemberPodState(ctx context.Context, c, pki client.Client,
+	cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (memberPodState, error) {
+	effective, err := effectiveMemberTemplate(cluster, member, template)
+	if err != nil {
+		return memberPodState{}, &invalidTemplateError{err: err}
+	}
+	secrets, ok, err := readMemberSecrets(ctx, pki, cluster, member)
+	if err != nil {
+		return memberPodState{}, err
+	}
+	if !ok {
+		return memberPodState{}, &notReadyError{member: member.Name}
+	}
+	trustBundle, err := readTrustBundle(ctx, c, cluster)
+	if err != nil {
+		return memberPodState{}, err
+	}
+	return memberPodStateFor(effective, secrets, trustBundle), nil
+}
+
+// readMemberSecrets reads the peer and server Secrets of the member and the
+// admin Secret of the cluster: false when one of them is not there yet.
+func readMemberSecrets(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
+	member *etcdv1alpha1.EtcdMember) (map[string]*corev1.Secret, bool, error) {
+	secrets := make(map[string]*corev1.Secret, 3)
+	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix, cluster.Name + adminSuffix} {
+		secret := &corev1.Secret{}
+		err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
+		switch {
+		case apierrors.IsNotFound(err):
+			return nil, false, nil
+		case err != nil:
+			return nil, false, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
+		}
+		if len(secret.Data["ca.crt"]) == 0 || len(secret.Data["tls.crt"]) == 0 || len(secret.Data["tls.key"]) == 0 {
+			return nil, false, nil
+		}
+		secrets[name] = secret
+	}
+	return secrets, true, nil
+}
+
+// readTrustBundle reads the data of the trust bundle ConfigMap of the
+// cluster, empty when it is not there yet.
+func readTrustBundle(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster) (map[string]string, error) {
+	bundle := &corev1.ConfigMap{}
+	switch err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: trustedCAName(cluster)}, bundle); {
+	case apierrors.IsNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("reading the trust bundle of EtcdCluster %s: %w", cluster.Name, err)
+	default:
+		return bundle.Data, nil
+	}
 }
 
 // effectiveMemberTemplate returns the Pod template of a member: the template

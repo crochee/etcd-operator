@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -15,6 +16,10 @@ import (
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
+
+// eventMemberTemplateInvalid reports why the member controller cannot build
+// the Pod of a member: its Pod template cannot be rendered.
+const eventMemberTemplateInvalid = "MemberTemplateInvalid"
 
 // EtcdMemberReconciler reconciles one EtcdMember: the claims it keeps its
 // data on and the Pod it runs in. The etcd protocol, the membership, the
@@ -64,7 +69,7 @@ func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, fmt.Errorf("reading EtcdCluster %s of EtcdMember %s: %w", clusterName, member.Name, err)
 	}
-	if !member.DeletionTimestamp.IsZero() || member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
+	if !member.DeletionTimestamp.IsZero() || memberRemoved(&member) {
 		return r.cleanUp(ctx, &member)
 	}
 	return r.converge(ctx, &cluster, &member)
@@ -78,7 +83,7 @@ func (r *EtcdMemberReconciler) cleanUp(ctx context.Context, member *etcdv1alpha1
 	if member.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
-	if member.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
+	if !memberRemoved(member) {
 		// The cluster controller takes the member out of etcd first and marks
 		// it removed: the data of a member that is still in etcd does not go.
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
@@ -120,21 +125,19 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			return ctrl.Result{}, err
 		}
 	}
-	secrets, ok, err := readMemberSecrets(ctx, r.PKI, cluster, member)
+	state, err := desiredMemberPodState(ctx, r.Client, r.PKI, cluster, member, member.Spec.PodTemplate)
 	if err != nil {
+		var notReady *notReadyError
+		if errors.As(err, &notReady) {
+			return ctrl.Result{RequeueAfter: memberRequeue}, nil
+		}
+		var invalid *invalidTemplateError
+		if errors.As(err, &invalid) {
+			r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
+				"the Pod template of %s is invalid: %v", member.Name, err)
+			return ctrl.Result{RequeueAfter: memberRequeue}, nil
+		}
 		return ctrl.Result{}, err
-	}
-	if !ok {
-		return ctrl.Result{RequeueAfter: memberRequeue}, nil
-	}
-	bundle, err := readTrustBundle(ctx, r.Client, cluster)
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	state, err := memberPodStateOf(cluster, member, member.Spec.PodTemplate, secrets, bundle)
-	if err != nil {
-		// The cluster controller reports an invalid template on the cluster.
-		return ctrl.Result{}, nil
 	}
 
 	// The claims first, one per claim template. A member etcd listed before
@@ -207,17 +210,17 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
-		if pod.Annotations[etcdv1alpha1.EtcdPodRestartTokenAnnotation] != member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation] {
+		if recreateRequested(member, pod) {
 			if err := r.restartPod(ctx, member, pod, eventMemberRecreated,
 				fmt.Sprintf("recreated the Pod of %s", member.Name)); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
-		if pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != state.PodHash {
+		if podTemplateHash(pod) != state.PodHash {
 			// A stale Pod is restarted only when the cluster controller let
 			// this member reach the hash: a roll moves one member at a time.
-			if member.Annotations[etcdv1alpha1.EtcdMemberRestartHashAnnotation] != state.PodHash {
+			if restartHash(member) != state.PodHash {
 				return ctrl.Result{RequeueAfter: memberRequeue}, nil
 			}
 			if err := r.restartPod(ctx, member, pod, eventMemberRestarted,
@@ -267,10 +270,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if err != nil {
 		return ctrl.Result{}, &permanentError{err: err}
 	}
-	if created.Annotations == nil {
-		created.Annotations = map[string]string{}
-	}
-	created.Annotations[etcdv1alpha1.EtcdPodRestartTokenAnnotation] = member.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation]
+	stampPodRecreateToken(created, member)
 	if err := r.Client.Create(ctx, created); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)
@@ -425,40 +425,4 @@ func memberClaimsPresent(ctx context.Context, c client.Client, cluster *etcdv1al
 		}
 	}
 	return true, nil
-}
-
-// readMemberSecrets reads the peer and server Secrets of the member and the
-// admin Secret of the cluster: false when one of them is not there yet.
-func readMemberSecrets(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster,
-	member *etcdv1alpha1.EtcdMember) (map[string]*corev1.Secret, bool, error) {
-	secrets := make(map[string]*corev1.Secret, 3)
-	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix, cluster.Name + adminSuffix} {
-		secret := &corev1.Secret{}
-		err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
-		switch {
-		case apierrors.IsNotFound(err):
-			return nil, false, nil
-		case err != nil:
-			return nil, false, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
-		}
-		if len(secret.Data["ca.crt"]) == 0 || len(secret.Data["tls.crt"]) == 0 || len(secret.Data["tls.key"]) == 0 {
-			return nil, false, nil
-		}
-		secrets[name] = secret
-	}
-	return secrets, true, nil
-}
-
-// readTrustBundle reads the data of the trust bundle ConfigMap of the
-// cluster, empty when it is not there yet.
-func readTrustBundle(ctx context.Context, c client.Client, cluster *etcdv1alpha1.EtcdCluster) (map[string]string, error) {
-	bundle := &corev1.ConfigMap{}
-	switch err := c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: trustedCAName(cluster)}, bundle); {
-	case apierrors.IsNotFound(err):
-		return nil, nil
-	case err != nil:
-		return nil, fmt.Errorf("reading the trust bundle of EtcdCluster %s: %w", cluster.Name, err)
-	default:
-		return bundle.Data, nil
-	}
 }

@@ -24,14 +24,11 @@ import (
 // result is false when the member has no template in its spec or the template
 // cannot be rendered: no Pod comes up on it.
 func memberPodTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) (string, bool) {
-	if member.Spec.PodTemplate == nil {
-		return "", false
-	}
-	built, err := effectiveMemberTemplate(cluster, member, member.Spec.PodTemplate)
+	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
 	if err != nil {
 		return "", false
 	}
-	return templateHash(built), true
+	return hash, true
 }
 
 // neverReadyOnTemplate reports whether the member has not answered the etcd
@@ -49,7 +46,7 @@ func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha
 		// comes up on it.
 		return true
 	}
-	return member.Annotations[etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation] != hash
+	return readyTemplateHash(member) != hash
 }
 
 // recordReadyTemplate writes on the member the hash of the Pod template it
@@ -62,7 +59,7 @@ func (p *pass) recordReadyTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 	if !ok {
 		return nil
 	}
-	if member.Annotations[etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation] == hash {
+	if readyTemplateHash(member) == hash {
 		return nil
 	}
 	pod := p.pods[member.Name]
@@ -73,16 +70,13 @@ func (p *pass) recordReadyTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 	// bundle it was built from: only a Pod at the hash of the member's
 	// template now answers under that template.
 	if full, err := p.memberHash(ctx, member); err != nil ||
-		pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != full {
+		podTemplateHash(pod) != full {
 		// The Secrets are not issued yet or the Pod is still the old one: this
 		// pass observed nothing that makes the member Ready on its template.
 		return nil
 	}
 	base := member.DeepCopy()
-	if member.Annotations == nil {
-		member.Annotations = map[string]string{}
-	}
-	member.Annotations[etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation] = hash
+	recordReadyTemplateHash(member, hash)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("recording the template EtcdMember %s last answered on: %w", member.Name, err)
 	}
@@ -114,7 +108,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 			return true, stage{}, err
 		}
 		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
-			pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] != hash {
+			podTemplateHash(pod) != hash {
 			if err := p.authorizeRestart(ctx, member, hash); err != nil {
 				return true, stage{}, err
 			}
@@ -130,7 +124,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 	}
 	pod := p.pods[member.Name]
 	if pod == nil || !pod.DeletionTimestamp.IsZero() ||
-		pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] == hash {
+		podTemplateHash(pod) == hash {
 		return false, stage{}, nil
 	}
 	if err := p.authorizeRestart(ctx, member, hash); err != nil {
