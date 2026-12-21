@@ -54,10 +54,7 @@ func (p *pass) createDueSnapshots(ctx context.Context, snapshots []etcdv1alpha1.
 	}
 	var created []etcdv1alpha1.EtcdSnapshot
 	var errs []error
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() {
-			continue
-		}
+	for _, member := range p.membership.nonTerminating() {
 		latest := newestScheduledSnapshotOfMember(snapshots, member.Name)
 		if latest != nil && p.now.Before(latest.CreationTimestamp.Add(every)) {
 			continue
@@ -90,10 +87,7 @@ func (p *pass) createDueSnapshots(ctx context.Context, snapshots []etcdv1alpha1.
 // is reached, or zero when no future tick is known.
 func (p *pass) nextBackupWait(snapshots []etcdv1alpha1.EtcdSnapshot, every time.Duration) time.Duration {
 	var earliest time.Time
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() {
-			continue
-		}
+	for _, member := range p.membership.nonTerminating() {
 		latest := newestScheduledSnapshotOfMember(snapshots, member.Name)
 		if latest == nil {
 			return 0

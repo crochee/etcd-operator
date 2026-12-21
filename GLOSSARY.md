@@ -24,6 +24,10 @@ _Avoid_: root password, admin key
 `EtcdCluster.spec.podTemplate` 是用户输入的 Pod 模板（必须含名为 `etcd` 的容器）；operator 在其上叠加协议必需项（镜像 `<repository>:<version>`、command、证书卷与挂载、集群标签、`automountServiceAccountToken=false`），并把用户写在 `etcd` 容器 `args` 里的参数合并进 operator 的启动参数：operator 的参数保持顺序与位置作底，与 operator 重名的用户 flag 取代 operator 那一组（用户值生效，`--flag value` 与 `--flag=value` 都识别），用户独有的 flag 按用户顺序追加在后；合并在已叠加的模板上再叠加也不变（幂等），受保护 flag 见 **Protected etcd args**。成员送进 Pod 的「生效模板」= 用户模板 + overlay。`EtcdMember.spec.podTemplate` 是该成员的生效模板（operator 写，手工成员例外；`MemberPod` 按它加成员身份、claim 卷与 data 挂载、restore initContainer 构造 Pod）。roll 时成员 spec 保持旧模板直到该成员被滚动：先用乐观锁把集群生效模板 patch 进成员 spec，再删除 Pod 让新 Pod 从它启动；成员 spec 为空的旧对象由 backfill 补齐。Pod 的 `etcd.crochee.io/pod-template-hash` 注解是生效模板 JSON、证书 Secret 与信任包的哈希。
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
 
+**Member Pod state**:
+一个成员 Pod 的期望状态：**Pod template** 的生效模板（用户模板叠加协议必需项与合并后的 etcd args），以及两个摘要——覆盖生效模板、成员证书 Secret 与信任包的 Pod hash，和只覆盖生效模板的 template hash；两个 controller 靠成员与 Pod 上的 annotation 就「Pod 是否已是该状态、成员是否曾在当前模板上 Ready」达成一致。证书未就绪与模板无效在 **Member Pod state** 中分类。
+_Avoid_: pod spec, member checksum, hash cache
+
 **Protected etcd args**:
 `api/v1alpha1.EtcdProtectedArgs` 显式列出的 etcd flag：成员身份、数据目录、监听与广播地址、initial cluster 与 TLS 设置（`--name`、`--data-dir`、`--listen-peer-urls`、`--initial-cluster`、`--cert-file` 等 17 个）。用户 Pod 模板的 `etcd` 容器 `args` 命中清单（`--flag value`、`--flag=value` 或无值写法）时模板被永久拒绝：集群 `Ready=False`、reason `ProtectedFlag`、message 点名 flag；不改成员模板、不删 Pod、不动数据，不静默丢弃也不覆盖，没有逃生口（已叠加生效模板自带的 operator 受保护 flag 除外，保证幂等）。清单之外的 flag（`--feature-gates`、`--experimental-*`、`--quota-backend-bytes` 等）一律放行，不按 etcd 版本做白名单校验。
 _Avoid_: reserved flags, locked flags
@@ -131,6 +135,10 @@ _Avoid_: suspended, frozen
 **Live refresh**:
 每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入。
 _Avoid_: status cache, snapshot（指状态时）
+
+**Membership**:
+一个 `EtcdCluster` 的成员在三个视角下的一致视图：该集群的 `EtcdMember`、etcd 实时列出的成员、`status.members` 记录的观测；还包括哪些成员这一轮可以动作（未终止、不被外部 controller 拥有）与哪些是 **Manual member**。etcd 未应答时成员是否被列出是「未知」，区别于「etcd 未列出」。
+_Avoid_: member list, replica set, member view（泛称时）
 
 **Member Phase**:
 `EtcdMember.status.phase`：`Pending`、`Provisioning`、`Ready`、`Recreating`、`Replacing`、`Terminating`，在动作之前写入。

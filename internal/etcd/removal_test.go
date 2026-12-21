@@ -77,10 +77,11 @@ func removalClient(t *testing.T, objs ...client.Object) (client.Client, *[]strin
 	return c, &order, &deletes
 }
 
-// removalFor builds a member removal over fake, c and the two views, dialing
-// through fake and recording protocol calls in order when order is non-nil.
+// removalFor builds a member removal over fake, c and the two views held by
+// a Membership, dialing through fake and recording protocol calls in order
+// when order is non-nil. Nil views stand for the cluster deletion path.
 func removalFor(t *testing.T, fake *fakeProtocol, c client.Client,
-	listed *[]Member, status *[]etcdv1alpha1.EtcdClusterMember, order *[]string) *memberRemoval {
+	listed []Member, status []etcdv1alpha1.EtcdClusterMember, order *[]string) *memberRemoval {
 	t.Helper()
 	dial := fake.dial
 	if order != nil {
@@ -91,14 +92,18 @@ func removalFor(t *testing.T, fake *fakeProtocol, c client.Client,
 			return &removalProtocol{fakeProtocol: fake, order: order}, nil
 		}
 	}
-	return &memberRemoval{
+	removal := &memberRemoval{
 		dial:      dial,
 		identity:  Identity{CA: []byte("ca"), Certificate: []byte("certificate"), Key: []byte("key")},
 		endpoints: []string{"https://east-0:2379", "https://east-1:2379", "https://east-2:2379"},
 		client:    c,
-		listed:    listed,
-		status:    status,
 	}
+	if listed != nil || status != nil {
+		views := newMembership(&etcdv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "east", Namespace: "etcd-system"}}, nil, status)
+		views.listed = listed
+		removal.membership = views
+	}
+	return removal
 }
 
 // A removal the quorum precheck refuses changes nothing: no dial, no leader
@@ -126,7 +131,7 @@ func TestMemberRemovalRefusedLeavesNoTrace(t *testing.T) {
 		t.Fatalf("reading the EtcdMember: %v", err)
 	}
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	result, err := m.Remove(ctx, removalTarget{member: stored, entry: &listed[1], name: "east-1", id: 102})
 	if err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -147,11 +152,11 @@ func TestMemberRemovalRefusedLeavesNoTrace(t *testing.T) {
 	if got.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] == "true" {
 		t.Error("a refused removal must not mark the member removed")
 	}
-	if !slices.Equal(listed, listedBefore) {
-		t.Errorf("listed view changed on a refused removal: want %v, got %v", listedBefore, listed)
+	if got := m.membership.listedMembers(); !slices.Equal(got, listedBefore) {
+		t.Errorf("listed view changed on a refused removal: want %v, got %v", listedBefore, got)
 	}
-	if !slices.Equal(status, statusBefore) {
-		t.Errorf("status members changed on a refused removal: want %v, got %v", statusBefore, status)
+	if got := m.membership.statusEntries(); !slices.Equal(got, statusBefore) {
+		t.Errorf("status members changed on a refused removal: want %v, got %v", statusBefore, got)
 	}
 }
 
@@ -179,7 +184,7 @@ func TestMemberRemovalMovesLeaderThenRemovesThenMarksAndDeletes(t *testing.T) {
 		t.Fatalf("reading the EtcdMember: %v", err)
 	}
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	result, err := m.Remove(ctx, removalTarget{member: stored, entry: &listed[1], name: "east-1", id: 102})
 	if err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -212,11 +217,11 @@ func TestMemberRemovalMovesLeaderThenRemovesThenMarksAndDeletes(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(member), &etcdv1alpha1.EtcdMember{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the EtcdMember should be deleted, got %v", err)
 	}
-	if len(listed) != 2 || listed[0].ID != 101 || listed[1].ID != 103 {
-		t.Errorf("the listed view should drop member 102, got %v", listed)
+	if got := m.membership.listedMembers(); len(got) != 2 || got[0].ID != 101 || got[1].ID != 103 {
+		t.Errorf("the listed view should drop member 102, got %v", got)
 	}
-	if len(status) != 2 || status[0].Name != "east-0" || status[1].Name != "east-2" {
-		t.Errorf("the status members should drop east-1, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 2 || got[0].Name != "east-0" || got[1].Name != "east-2" {
+		t.Errorf("the status members should drop east-1, got %v", got)
 	}
 }
 
@@ -240,7 +245,7 @@ func TestMemberRemovalNotListedSkipsProtocol(t *testing.T) {
 		t.Fatalf("reading the EtcdMember: %v", err)
 	}
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	result, err := m.Remove(ctx, removalTarget{member: stored, name: "east-1"})
 	if err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -261,11 +266,11 @@ func TestMemberRemovalNotListedSkipsProtocol(t *testing.T) {
 	if err := c.Get(ctx, client.ObjectKeyFromObject(member), &etcdv1alpha1.EtcdMember{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the EtcdMember should be deleted, got %v", err)
 	}
-	if len(listed) != 1 || listed[0].ID != 101 {
-		t.Errorf("the listed view should stay as it was, got %v", listed)
+	if got := m.membership.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("the listed view should stay as it was, got %v", got)
 	}
-	if len(status) != 1 || status[0].Name != "east-0" {
-		t.Errorf("the status view should drop east-1 by name, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 1 || got[0].Name != "east-0" {
+		t.Errorf("the status view should drop east-1 by name, got %v", got)
 	}
 }
 
@@ -294,7 +299,7 @@ func TestMemberRemovalAlreadyDeletingIsNotDeleted(t *testing.T) {
 	}
 	*order, *deletes = nil, nil
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	result, err := m.Remove(ctx, removalTarget{member: stored, name: "east-1"})
 	if err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -318,8 +323,8 @@ func TestMemberRemovalAlreadyDeletingIsNotDeleted(t *testing.T) {
 	if got.DeletionTimestamp.IsZero() {
 		t.Error("the deleting member should keep its deletion timestamp")
 	}
-	if len(status) != 0 {
-		t.Errorf("the status view should drop the member, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 0 {
+		t.Errorf("the status view should drop the member, got %v", got)
 	}
 }
 
@@ -339,7 +344,7 @@ func TestMemberRemovalGhostUpdatesBothViews(t *testing.T) {
 	}
 	c, order, deletes := removalClient(t)
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	result, err := m.Remove(ctx, removalTarget{entry: &listed[1], id: 177})
 	if err != nil {
 		t.Fatalf("Remove: %v", err)
@@ -356,11 +361,11 @@ func TestMemberRemovalGhostUpdatesBothViews(t *testing.T) {
 	if len(fake.members) != 1 || fake.members[0].ID != 101 {
 		t.Errorf("the ghost should be removed from etcd, got %v", fake.members)
 	}
-	if len(listed) != 1 || listed[0].ID != 101 {
-		t.Errorf("the listed view should drop the ghost by ID, got %v", listed)
+	if got := m.membership.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("the listed view should drop the ghost by ID, got %v", got)
 	}
-	if len(status) != 1 || status[0].Name != "east-0" {
-		t.Errorf("the status view should drop the ghost by member ID, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 1 || got[0].Name != "east-0" {
+		t.Errorf("the status view should drop the ghost by member ID, got %v", got)
 	}
 }
 
@@ -382,15 +387,15 @@ func TestMemberRemovalRemovesListedViewByMemberID(t *testing.T) {
 	}
 	c, order, _ := removalClient(t)
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	if _, err := m.Remove(ctx, removalTarget{entry: &listed[1], name: "east-1", id: 102}); err != nil {
 		t.Fatalf("Remove: %v", err)
 	}
-	if len(listed) != 1 || listed[0].ID != 101 {
-		t.Errorf("the listed view should drop member 102 by ID, got %v", listed)
+	if got := m.membership.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("the listed view should drop member 102 by ID, got %v", got)
 	}
-	if len(status) != 1 || status[0].Name != "east-0" {
-		t.Errorf("the status view should drop east-1 by member ID, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 1 || got[0].Name != "east-0" {
+		t.Errorf("the status view should drop east-1 by member ID, got %v", got)
 	}
 }
 
@@ -415,7 +420,7 @@ func TestMemberRemovalStopNeverCallsEtcdMarksDeletesAndUpdatesViews(t *testing.T
 		t.Fatalf("reading the EtcdMember: %v", err)
 	}
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	if err := m.Stop(ctx, removalTargetOfMember(stored, &listed[1])); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -437,11 +442,11 @@ func TestMemberRemovalStopNeverCallsEtcdMarksDeletesAndUpdatesViews(t *testing.T
 	if err := c.Get(ctx, client.ObjectKeyFromObject(member), &etcdv1alpha1.EtcdMember{}); !apierrors.IsNotFound(err) {
 		t.Errorf("the EtcdMember should be deleted, got %v", err)
 	}
-	if len(listed) != 1 || listed[0].ID != 101 {
-		t.Errorf("the listed view should drop member 102, got %v", listed)
+	if got := m.membership.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("the listed view should drop member 102, got %v", got)
 	}
-	if len(status) != 1 || status[0].Name != "east-0" {
-		t.Errorf("the status view should drop east-1, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 1 || got[0].Name != "east-0" {
+		t.Errorf("the status view should drop east-1, got %v", got)
 	}
 }
 
@@ -467,7 +472,7 @@ func TestMemberRemovalStopAlreadyDeletingIsNotDeleted(t *testing.T) {
 	}
 	*order, *deletes = nil, nil
 
-	m := removalFor(t, fake, c, &listed, &status, order)
+	m := removalFor(t, fake, c, listed, status, order)
 	if err := m.Stop(ctx, removalTargetOfMember(stored, nil)); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
@@ -487,8 +492,8 @@ func TestMemberRemovalStopAlreadyDeletingIsNotDeleted(t *testing.T) {
 	if got.Annotations[etcdv1alpha1.EtcdMemberRemovedAnnotation] != "true" {
 		t.Error("the deleting member should be marked removed")
 	}
-	if len(status) != 0 {
-		t.Errorf("the status view should drop the member, got %v", status)
+	if got := m.membership.statusEntries(); len(got) != 0 {
+		t.Errorf("the status view should drop the member, got %v", got)
 	}
 }
 

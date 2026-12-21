@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -37,65 +36,21 @@ func observedVersion(cluster *etcdv1alpha1.EtcdCluster, listed []Member) string 
 	return cluster.Spec.Version
 }
 
-// createMember creates the EtcdMember called name and owned by the cluster.
+// createMember creates the EtcdMember called name and owned by the cluster
+// through the membership module.
 func (p *pass) createMember(ctx context.Context, name string) (*etcdv1alpha1.EtcdMember, error) {
-	member := &etcdv1alpha1.EtcdMember{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:       name,
-			Namespace:  p.cluster.Namespace,
-			Labels:     map[string]string{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name},
-			Finalizers: []string{etcdv1alpha1.EtcdMemberFinalizer},
-		},
-		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: p.template.DeepCopy()},
-	}
-	if err := own(p.cluster, member, p.r.Scheme); err != nil {
-		return nil, &permanentError{err: err}
-	}
-	if err := p.r.Client.Create(ctx, member); err != nil {
-		return nil, fmt.Errorf("creating EtcdMember %s: %w", name, err)
-	}
-	return member, nil
-}
-
-// entry returns what etcd lists for the member, nil when etcd does not list
-// it (or occluded it this pass).
-func (p *pass) entry(member *etcdv1alpha1.EtcdMember) *Member {
-	if !p.live {
-		return nil
-	}
-	return listedMember(member.Name, PeerURL(p.cluster, member.Name), p.listed)
+	return p.membership.create(ctx, p.r.Client, p.r.Scheme, name, p.template)
 }
 
 // isSeedBootstrap reports whether the member is the seed forming the cluster
 // from nothing: the only member, ordinal 0, and the cluster has not latched a
 // cluster ID yet.
 func (p *pass) isSeedBootstrap(member *etcdv1alpha1.EtcdMember) bool {
-	if len(p.listed) > 0 || p.status.ClusterID != "" || len(p.members) != 1 {
+	if len(p.membership.listedMembers()) > 0 || p.status.ClusterID != "" || len(p.membership.all()) != 1 {
 		return false
 	}
 	ordinal, ok := ordinalOf(member.Name)
 	return ok && ordinal == 0
-}
-
-// isManualMember reports whether a user wrote the member by hand: it has no
-// controller owner, so no EtcdCluster owns it. The operator adopts a manual
-// member into the cluster its label names — it starts its Pod from
-// the template its spec carries, adds it as a learner and promotes it, and
-// repairs it — but never rewrites its template and never removes it to scale
-// down.
-func isManualMember(member *etcdv1alpha1.EtcdMember) bool {
-	return metav1.GetControllerOf(member) == nil
-}
-
-// foreignOwner returns the controller owner reference of the member when it
-// is not the EtcdCluster, and nil when it is nobody's or its EtcdCluster's.
-func foreignOwner(member *etcdv1alpha1.EtcdMember, cluster *etcdv1alpha1.EtcdCluster) *metav1.OwnerReference {
-	owner := metav1.GetControllerOf(member)
-	if owner == nil || (owner.Kind == "EtcdCluster" && owner.APIVersion == etcdv1alpha1.GroupVersion.String() &&
-		owner.Name == cluster.Name) {
-		return nil
-	}
-	return owner
 }
 
 // reconcileTerminating processes the EtcdMembers that are being deleted
@@ -103,10 +58,7 @@ func foreignOwner(member *etcdv1alpha1.EtcdMember, cluster *etcdv1alpha1.EtcdClu
 // best-effort leader move and a quorum precheck), its Pod and claim are
 // deleted, and its finalizer is released once both are gone.
 func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.members {
-		if member.DeletionTimestamp.IsZero() {
-			continue
-		}
+	for _, member := range p.membership.terminating() {
 		if foreignOwner(member, p.cluster) != nil {
 			if _, err := releaseFinalizer(ctx, p.r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
 				return true, stage{}, err
@@ -122,13 +74,13 @@ func (p *pass) reconcileTerminating(ctx context.Context) (bool, stage, error) {
 		if !slices.Contains(member.Finalizers, etcdv1alpha1.EtcdMemberFinalizer) {
 			continue
 		}
-		entry := p.entry(member)
-		if !p.live && p.secrets != nil && entry == nil {
+		entry, state := p.membership.lookup(member)
+		if state == listingUnknown && p.secrets != nil {
 			// etcd is unreachable and the old status claims the member is
 			// listed: wait for live state before releasing anything, and
 			// report why — the member's removal waits on quorum.
-			if _, listedBefore := memberOf(p.cluster.Status.Members, member.Name); listedBefore {
-				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.liveErr, member.Name)
+			if _, listedBefore := p.membership.statusEntry(member.Name); listedBefore {
+				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.membership.liveError(), member.Name)
 				if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
 					return true, stage{}, err
 				}
@@ -245,26 +197,12 @@ func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 	return memberClaimsPresent(ctx, p.r.Client, p.cluster, member)
 }
 
-func membersFromStatus(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1.EtcdClusterMember) []Member {
-	members := make([]Member, 0, len(entries))
-	for _, entry := range entries {
-		if entry.MemberID == "" {
-			continue
-		}
-		members = append(members, Member{
-			Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name),
-			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready,
-		})
-	}
-	return members
-}
-
 // protocolActions runs the etcd protocol steps of a pass in priority order:
 // authentication, alarms, learner promotion, adding a learner, repairs, the
 // readiness gate, scale-down, scale-up and rolls. Each step that acts returns
 // done with its stage.
 func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
-	if len(p.listed) == 0 {
+	if len(p.membership.listedMembers()) == 0 {
 		return true, p.formingStage(), nil
 	}
 	// Authentication goes on as soon as a member answers, and only once the
@@ -339,11 +277,11 @@ func enableAuth(ctx context.Context, protocol Authentication) error {
 // promoteLearner promotes the (at most one) learner once etcd's own check
 // accepts it.
 func (p *pass) promoteLearner(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.listed {
+	for _, member := range p.membership.listedMembers() {
 		if !member.Learner {
 			continue
 		}
-		name := p.nameOf(member)
+		name := p.membership.nameOf(member)
 		if !member.Ready {
 			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "%s is catching up as a learner", name), nil
 		}
@@ -365,7 +303,7 @@ func (p *pass) promoteLearner(ctx context.Context) (bool, stage, error) {
 // addLearner adds the lowest-ordinal member etcd does not list yet as a
 // learner, once every listed voter answers and no learner is in flight.
 func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.listed {
+	for _, member := range p.membership.listedMembers() {
 		if member.Learner {
 			return false, stage{}, nil
 		}
@@ -374,9 +312,9 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 		}
 	}
 	var candidate *etcdv1alpha1.EtcdMember
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil ||
-			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing || p.entry(member) != nil {
+	for _, member := range p.membership.active() {
+		if _, state := p.membership.lookup(member); state == listingListed ||
+			member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
 			continue
 		}
 		candidate = member
@@ -392,7 +330,7 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 	if p.isSeedBootstrap(candidate) {
 		return true, p.formingStage(), nil
 	}
-	if !anyReady(p.listed) {
+	if !anyReady(p.membership.listedMembers()) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 			"no member answers the etcd protocol to add %s as a learner", candidate.Name), nil
 	}
@@ -410,10 +348,7 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 		return true, stage{}, fmt.Errorf("adding %s as a learner: %w", candidate.Name, err)
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberAdded, actionMember, "added %s as a learner, member %d", candidate.Name, id)
-	p.status.Members = append(p.status.Members, etcdv1alpha1.EtcdClusterMember{
-		Name: candidate.Name, MemberID: strconv.FormatUint(id, 10), State: etcdv1alpha1.EtcdMemberLearner,
-	})
-	slices.SortFunc(p.status.Members, func(a, b etcdv1alpha1.EtcdClusterMember) int { return strings.Compare(a.Name, b.Name) })
+	p.membership.recordLearner(candidate.Name, id)
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "%s is added as a learner; it starts and catches up", candidate.Name), nil
 }
 
@@ -423,21 +358,18 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 	// A member marked Replacing whose EtcdMember still exists gets its
 	// removal finished.
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil ||
-			member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing {
+	for _, member := range p.membership.active() {
+		if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing {
 			continue
 		}
-		return p.replaceMember(ctx, member, p.entry(member), etcdv1alpha1.ReasonEtcdReplacingMember, etcdv1alpha1.ReasonMemberNotReady,
+		entry, _ := p.membership.lookup(member)
+		return p.replaceMember(ctx, member, entry, etcdv1alpha1.ReasonEtcdReplacingMember, etcdv1alpha1.ReasonMemberNotReady,
 			fmt.Sprintf("removing %s from etcd to replace it at the same ordinal", member.Name))
 	}
 	// Data loss: a listed member whose claim is gone or going.
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
-			continue
-		}
-		entry := p.entry(member)
-		if entry == nil {
+	for _, member := range p.membership.active() {
+		entry, listing := p.membership.lookup(member)
+		if listing != listingListed {
 			continue
 		}
 		present, terminating, err := p.claimState(ctx, member)
@@ -461,14 +393,11 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 	// was given, so recreating it cannot help and replacing it would delete
 	// its data. It is handed another template when the cluster asks for one,
 	// and reported otherwise.
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
-			continue
-		}
-		entry := p.entry(member)
+	for _, member := range p.membership.active() {
+		entry, state := p.membership.lookup(member)
 		unready := false
 		switch {
-		case entry != nil:
+		case state == listingListed:
 			unready = !entry.Ready
 		case p.isSeedBootstrap(member):
 			pod := p.pods[member.Name]
@@ -545,8 +474,8 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 
 // removeGhosts removes a member etcd lists that no EtcdMember stands for.
 func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
-	for _, entry := range p.listed {
-		if etcdMemberOf(p.cluster, p.members, entry) != nil {
+	for _, entry := range p.membership.listedMembers() {
+		if p.membership.memberFor(entry) != nil {
 			continue
 		}
 		result, err := p.removal().Remove(ctx, removalTargetOfGhost(entry))
@@ -572,13 +501,10 @@ func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
 // readinessGate stops every strategic change while any existing member is not
 // a listed Ready voter.
 func (p *pass) readinessGate() (bool, stage) {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
-			continue
-		}
-		entry := p.entry(member)
+	for _, member := range p.membership.active() {
+		entry, state := p.membership.lookup(member)
 		switch {
-		case entry == nil:
+		case state != listingListed:
 			return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "etcd does not list %s yet", member.Name)
 		case entry.Learner:
 			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining, "%s is catching up as a learner", member.Name)
@@ -597,30 +523,26 @@ func (p *pass) readinessGate() (bool, stage) {
 // its last voter, so the member's data claim is retained first and the
 // member is stopped in the next pass.
 func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
-	active := 0
-	var managed []*etcdv1alpha1.EtcdMember
-	candidates := make([]Member, 0, len(p.listed))
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
-			continue
-		}
-		active++
-		managed = append(managed, member)
-		if entry := p.entry(member); entry != nil {
+	managed := p.membership.managed()
+	active := len(managed)
+	listed := p.membership.listedMembers()
+	candidates := make([]Member, 0, len(listed))
+	for _, member := range managed {
+		if entry, state := p.membership.lookup(member); state == listingListed {
 			candidates = append(candidates, *entry)
 		}
 	}
 	if active <= int(p.cluster.Spec.Replicas) {
 		return false, stage{}, nil
 	}
-	if p.cluster.Spec.Replicas == 0 && active == 1 && canStopLastMember(candidates, p.listed) {
+	if p.cluster.Spec.Replicas == 0 && active == 1 && canStopLastMember(candidates, listed) {
 		return p.retainLastMember(ctx, managed[0])
 	}
-	victim, ok := scaleDownVictim(candidates, p.listed)
+	victim, ok := scaleDownVictim(candidates, listed)
 	if !ok {
 		return true, refused("removing a member to scale down to %d would leave fewer than a majority of voters answering", p.cluster.Spec.Replicas), nil
 	}
-	member := etcdMemberOf(p.cluster, p.members, victim)
+	member := p.membership.memberFor(victim)
 	if member == nil {
 		return false, stage{}, nil
 	}
@@ -644,10 +566,9 @@ func (p *pass) scaleDown(ctx context.Context) (bool, stage, error) {
 // up under an etcd version the members cannot be rolled to waits: a new
 // member joining an incompatible cluster catches up as a stuck learner.
 func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
-	active := 0
 	taken := map[int]string{}
 	terminating := map[int]string{}
-	for _, member := range p.members {
+	for _, member := range p.membership.all() {
 		if ordinal, ok := ordinalOf(member.Name); ok {
 			if member.DeletionTimestamp.IsZero() {
 				taken[ordinal] = member.Name
@@ -658,11 +579,8 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 				terminating[ordinal] = member.Name
 			}
 		}
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || isManualMember(member) {
-			continue
-		}
-		active++
 	}
+	active := len(p.membership.managed())
 	if active >= int(p.cluster.Spec.Replicas) {
 		return false, stage{}, nil
 	}
@@ -703,8 +621,8 @@ func (p *pass) scaleUp(ctx context.Context) (bool, stage, error) {
 func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 	stale := map[uint64]bool{}
 	inFlight := ""
-	for _, entry := range p.listed {
-		member := etcdMemberOf(p.cluster, p.members, entry)
+	for _, entry := range p.membership.listedMembers() {
+		member := p.membership.memberFor(entry)
 		if member == nil || !member.DeletionTimestamp.IsZero() {
 			continue
 		}
@@ -747,20 +665,21 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
 			"waiting for the Pod of %s before restarting the next member", inFlight), nil
 	}
-	victim, ok := rollCandidate(p.listed, stale)
+	listed := p.membership.listedMembers()
+	victim, ok := rollCandidate(listed, stale)
 	if !ok {
 		return false, stage{}, nil
 	}
-	member := etcdMemberOf(p.cluster, p.members, victim)
+	member := p.membership.memberFor(victim)
 	if member == nil {
 		return false, stage{}, nil
 	}
-	if !restartKeepsQuorum(p.listed, victim) {
-		voters, answering := afterRestart(p.listed, victim)
+	if !restartKeepsQuorum(listed, victim) {
+		voters, answering := afterRestart(listed, victim)
 		return true, refused("restarting %s would leave %d of %d voters answering: fewer than a majority",
 			member.Name, answering, voters), nil
 	}
-	p.moveLeader(ctx, p.listed, victim)
+	p.moveLeader(ctx, listed, victim)
 	if !isManualMember(member) {
 		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
 			return true, stage{}, err
@@ -812,11 +731,11 @@ func (p *pass) remediateCorrupt(ctx context.Context) (bool, stage, error) {
 		if alarm.Type != "CORRUPT" {
 			continue
 		}
-		for _, entry := range p.listed {
+		for _, entry := range p.membership.listedMembers() {
 			if entry.ID != alarm.MemberID {
 				continue
 			}
-			member := etcdMemberOf(p.cluster, p.members, entry)
+			member := p.membership.memberFor(entry)
 			if member == nil || !member.DeletionTimestamp.IsZero() {
 				continue
 			}
@@ -826,7 +745,7 @@ func (p *pass) remediateCorrupt(ctx context.Context) (bool, stage, error) {
 	}
 	// No EtcdMember is left for the corrupt member: disarm the alarm on every
 	// member that answers.
-	for _, entry := range p.listed {
+	for _, entry := range p.membership.listedMembers() {
 		if entry.ClientURL == "" {
 			continue
 		}
@@ -862,7 +781,7 @@ func (p *pass) remediateNoSpace(ctx context.Context) (bool, stage, error) {
 	}
 	maintenance := p.status.Maintenance
 	if maintenance.CompactedRevision == 0 {
-		leader := leaderMember(p.listed)
+		leader := leaderMember(p.membership.listedMembers())
 		if leader == nil || leader.ClientURL == "" {
 			return true, progressing(etcdv1alpha1.ReasonEtcdAlarm, "waiting for a leader to compact for the NOSPACE alarm"), nil
 		}
@@ -890,7 +809,7 @@ func (p *pass) remediateNoSpace(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdAlarm, "compacted the etcd cluster to revision %d for the NOSPACE alarm", revision), nil
 	}
 	// Defragment each member once, the leader last.
-	order := defragmentOrder(p.listed)
+	order := defragmentOrder(p.membership.listedMembers())
 	for _, entry := range order {
 		if slices.Contains(maintenance.Defragmented, entry.Name) || entry.ClientURL == "" {
 			continue
@@ -911,7 +830,7 @@ func (p *pass) remediateNoSpace(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdAlarm, "defragmented %s for the NOSPACE alarm", entry.Name), nil
 	}
 	// Everything compacted and defragmented: disarm on every member.
-	for _, entry := range p.listed {
+	for _, entry := range p.membership.listedMembers() {
 		if entry.ClientURL == "" {
 			continue
 		}
@@ -961,10 +880,7 @@ func defragmentOrder(listed []Member) []Member {
 // when it differs. In a paused pass only the observed fields and the Ready
 // condition move; the phase and recreate count stay as they are.
 func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() {
-			continue
-		}
+	for _, member := range p.membership.nonTerminating() {
 		if owner := foreignOwner(member, p.cluster); owner != nil {
 			desired := member.Status.DeepCopy()
 			desired.ObservedGeneration = member.Generation
@@ -985,8 +901,8 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		desired := member.Status.DeepCopy()
 		desired.ObservedGeneration = member.Generation
 		desired.PeerURL = PeerURL(p.cluster, member.Name)
-		entry, listed := memberOf(p.status.Members, member.Name)
-		if p.live {
+		entry, listed := p.membership.statusEntry(member.Name)
+		if p.membership.isLive() {
 			if listed {
 				desired.MemberID = entry.MemberID
 				desired.State = entry.State
@@ -999,7 +915,7 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		} else {
 			desired.Ready = false
 		}
-		reason, message := p.memberCondition(member, listed)
+		reason, message := p.memberCondition(member)
 		readyStatus := metav1.ConditionFalse
 		if reason == etcdv1alpha1.ReasonMemberReady {
 			readyStatus = metav1.ConditionTrue
@@ -1028,7 +944,7 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
 		}
-		if p.live && listed && entry.Ready {
+		if p.membership.isLive() && listed && entry.Ready {
 			if err := p.recordReadyTemplate(ctx, member); err != nil {
 				return err
 			}
@@ -1045,8 +961,8 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 // and restarts the Pod. The template of a manual member is its user's from
 // this initialisation on.
 func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil || member.Spec.PodTemplate != nil {
+	for _, member := range p.membership.active() {
+		if member.Spec.PodTemplate != nil {
 			continue
 		}
 		if !isManualMember(member) {
@@ -1088,9 +1004,9 @@ func (p *pass) patchMemberTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 
 // memberCondition returns the Ready condition reason and message of a member
 // from what etcd lists.
-func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember, listed bool) (reason, message string) {
-	entry, ok := memberOf(p.status.Members, member.Name)
-	if p.live && listed && ok {
+func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember) (reason, message string) {
+	entry, ok := p.membership.statusEntry(member.Name)
+	if p.membership.isLive() && ok {
 		switch {
 		case entry.State == etcdv1alpha1.EtcdMemberLearner:
 			return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is a learner, catching up with the leader", member.Name)
@@ -1100,7 +1016,7 @@ func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember, listed bool) (re
 			return etcdv1alpha1.ReasonMemberReady, fmt.Sprintf("%s answers the etcd protocol as a voter", member.Name)
 		}
 	}
-	if p.status.ClusterID == "" && len(p.listed) == 0 && len(p.members) == 1 {
+	if p.status.ClusterID == "" && len(p.membership.listedMembers()) == 0 && len(p.membership.all()) == 1 {
 		return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s forms the cluster; no member answers yet", member.Name)
 	}
 	if p.memberReplacing(member) {
@@ -1142,93 +1058,6 @@ func (p *pass) claimState(ctx context.Context, member *etcdv1alpha1.EtcdMember) 
 		}
 	}
 	return present, terminating, nil
-}
-
-// patchTerminatingStatus is defined above; the helpers below keep the status
-// mapping in one place.
-
-// statusMembers reports what etcd lists as the members of the status, named
-// by the EtcdMember whose peer URL matches.
-func statusMembers(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.EtcdMember, listed []Member) []etcdv1alpha1.EtcdClusterMember {
-	if len(listed) == 0 {
-		return nil
-	}
-	names := make(map[string]string, len(members))
-	for _, member := range members {
-		names[PeerURL(cluster, member.Name)] = member.Name
-	}
-	status := make([]etcdv1alpha1.EtcdClusterMember, 0, len(listed))
-	for _, member := range listed {
-		status = append(status, etcdv1alpha1.EtcdClusterMember{
-			Name:     listedName(names, member),
-			MemberID: strconv.FormatUint(member.ID, 10),
-			State:    stateOf(member.Learner),
-			Ready:    member.Ready,
-		})
-	}
-	slices.SortFunc(status, func(a, b etcdv1alpha1.EtcdClusterMember) int { return strings.Compare(a.Name, b.Name) })
-	return status
-}
-
-func stateOf(learner bool) etcdv1alpha1.EtcdMemberState {
-	if learner {
-		return etcdv1alpha1.EtcdMemberLearner
-	}
-	return etcdv1alpha1.EtcdMemberVoter
-}
-
-// listedName returns what a member etcd lists is called in the status: the
-// name of its EtcdMember by its peer URL, else the name etcd knows it by,
-// else the host label of its peer URL.
-func listedName(names map[string]string, member Member) string {
-	if named, ok := names[member.PeerURL]; ok {
-		return named
-	}
-	if member.Name != "" {
-		return member.Name
-	}
-	host, _, _ := strings.Cut(strings.TrimPrefix(member.PeerURL, "https://"), ":")
-	name, _, _ := strings.Cut(host, ".")
-	return name
-}
-
-// etcdMemberOf returns the EtcdMember etcd lists as member: the one whose
-// peer URL matches, else the one whose name matches.
-func etcdMemberOf(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.EtcdMember, member Member) *etcdv1alpha1.EtcdMember {
-	for _, candidate := range members {
-		if PeerURL(cluster, candidate.Name) == member.PeerURL {
-			return candidate
-		}
-	}
-	if member.Name != "" {
-		for _, candidate := range members {
-			if candidate.Name == member.Name {
-				return candidate
-			}
-		}
-	}
-	return nil
-}
-
-// nameOf returns the EtcdMember name of a listed member.
-func (p *pass) nameOf(member Member) string {
-	if found := etcdMemberOf(p.cluster, p.members, member); found != nil {
-		return found.Name
-	}
-	if member.Name != "" {
-		return member.Name
-	}
-	return strconv.FormatUint(member.ID, 10)
-}
-
-// memberOf returns what the status reports of the member called name.
-func memberOf(members []etcdv1alpha1.EtcdClusterMember, name string) (etcdv1alpha1.EtcdClusterMember, bool) {
-	for _, member := range members {
-		if member.Name == name {
-			return member, true
-		}
-	}
-	return etcdv1alpha1.EtcdClusterMember{}, false
 }
 
 // readyCount returns how many members answer.

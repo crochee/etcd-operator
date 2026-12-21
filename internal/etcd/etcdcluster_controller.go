@@ -190,14 +190,15 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	if err := validateMemberTemplates(&cluster, members); err != nil {
 		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
 	}
+	membership := newMembership(&cluster, members, status.Members)
 	p := &pass{
-		r:        r,
-		cluster:  &cluster,
-		status:   &status,
-		members:  members,
-		template: template,
-		block:    upgradeBlockOf(&cluster, template, members),
-		now:      r.now(),
+		r:          r,
+		cluster:    &cluster,
+		status:     &status,
+		membership: membership,
+		template:   template,
+		block:      upgradeBlockOf(&cluster, template, membership.all()),
+		now:        r.now(),
 	}
 	return p.run(ctx)
 }

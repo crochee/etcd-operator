@@ -109,10 +109,10 @@ func (p *pass) retainedClaimUnavailable(ctx context.Context) (string, error) {
 func (p *pass) retainedClusterIDMismatch() string {
 	latched := p.cluster.Status.ClusterID
 	if p.cluster.Spec.Replicas == 0 || p.cluster.Status.RetainedDataClaim == "" ||
-		!p.live || p.liveClusterID == 0 || latched == "" {
+		!p.membership.isLive() || p.membership.observedClusterID() == 0 || latched == "" {
 		return ""
 	}
-	live := strconv.FormatUint(p.liveClusterID, 10)
+	live := strconv.FormatUint(p.membership.observedClusterID(), 10)
 	if live == latched {
 		return ""
 	}
@@ -150,17 +150,19 @@ func (p *pass) acceptEmptyCluster(ctx context.Context) (ctrl.Result, error) {
 			}
 		}
 	}
-	for _, member := range p.members {
+	for _, member := range p.membership.all() {
 		if isManualMember(member) || foreignOwner(member, p.cluster) != nil {
 			continue
 		}
-		if err := p.removal().Stop(ctx, removalTargetOfMember(member, p.entry(member))); err != nil {
+		entry, _ := p.membership.lookup(member)
+		if err := p.removal().Stop(ctx, removalTargetOfMember(member, entry)); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 	p.status.RetainedDataClaim = ""
 	p.status.ClusterID = ""
-	p.status.Members = nil
+	p.membership.clearStatus()
+	p.status.Members = p.membership.statusEntries()
 	p.status.Endpoints = nil
 	return p.r.report(ctx, p.cluster, *p.status, p.block, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 		"accepted an empty cluster: the retained data %s is discarded; a new seed forms the cluster", claimName))
@@ -255,7 +257,8 @@ func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		return true, stage{}, fmt.Errorf("reading the data claim %s of %s: %w", claimName, member.Name, err)
 	}
 	p.status.RetainedDataClaim = claimName
-	if err := p.removal().Stop(ctx, removalTargetOfMember(member, p.entry(member))); err != nil {
+	entry, _ := p.membership.lookup(member)
+	if err := p.removal().Stop(ctx, removalTargetOfMember(member, entry)); err != nil {
 		return true, stage{}, err
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
@@ -277,9 +280,8 @@ func (p *pass) restoreRetainedData(ctx context.Context) (bool, stage, error) {
 		return false, stage{}, nil
 	}
 	var member *etcdv1alpha1.EtcdMember
-	for _, candidate := range p.members {
-		if candidate.Name == name && candidate.DeletionTimestamp.IsZero() &&
-			foreignOwner(candidate, p.cluster) == nil {
+	for _, candidate := range p.membership.active() {
+		if candidate.Name == name {
 			member = candidate
 			break
 		}
@@ -287,8 +289,8 @@ func (p *pass) restoreRetainedData(ctx context.Context) (bool, stage, error) {
 	if member == nil {
 		return false, stage{}, nil
 	}
-	entry := p.entry(member)
-	if entry == nil || !memberReady(*entry) {
+	entry, state := p.membership.lookup(member)
+	if state != listingListed || !memberReady(*entry) {
 		return false, stage{}, nil
 	}
 	claim, usable, err := lookupClaim(ctx, p.r.Client, member.Namespace, dataClaimName(member))

@@ -160,10 +160,7 @@ func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.E
 // answered on its current template reports MemberNeverReady instead of being
 // left forming or unavailable forever.
 func (p *pass) neverReadyWithoutLiveEtcd(ctx context.Context) (bool, stage, error) {
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, p.cluster) != nil {
-			continue
-		}
+	for _, member := range p.membership.active() {
 		if !neverReadyOnTemplate(p.cluster, member) {
 			continue
 		}

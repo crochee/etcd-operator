@@ -19,11 +19,11 @@ import (
 // pass is the state of one reconcile of one EtcdCluster: what it read, what
 // live etcd answered and the status it is building.
 type pass struct {
-	r       *EtcdClusterReconciler
-	cluster *etcdv1alpha1.EtcdCluster
-	status  *etcdv1alpha1.EtcdClusterStatus
-	members []*etcdv1alpha1.EtcdMember
-	now     time.Time
+	r          *EtcdClusterReconciler
+	cluster    *etcdv1alpha1.EtcdCluster
+	status     *etcdv1alpha1.EtcdClusterStatus
+	membership *membership
+	now        time.Time
 
 	secrets map[string]*corev1.Secret
 	// template is the Pod template the EtcdCluster needs now, rendered from
@@ -35,14 +35,9 @@ type pass struct {
 	// renders now, nil when they can.
 	block *upgradeBlock
 
-	protocol      Protocol
-	endpoints     []string
-	listed        []Member
-	live          bool
-	liveErr       error
-	liveClusterID uint64
-	alarms        []Alarm
-	pods          map[string]*corev1.Pod
+	protocol Protocol
+	alarms   []Alarm
+	pods     map[string]*corev1.Pod
 }
 
 // run drives one unpaused pass over the cluster. The order of the steps is
@@ -95,7 +90,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 
 	// No member yet: the first one is the seed and forms the cluster alone,
 	// unless the cluster is scaled to zero.
-	if len(p.members) == 0 {
+	if len(p.membership.all()) == 0 {
 		if p.cluster.Spec.Replicas == 0 {
 			return p.finish(ctx, p.scaledToZeroStage(), nil)
 		}
@@ -141,18 +136,18 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if done, s, err := p.reconcileTerminating(ctx); done {
 		return p.finish(ctx, s, err)
 	}
-	if !p.live || len(p.listed) == 0 {
+	if !p.membership.isLive() || len(p.membership.listedMembers()) == 0 {
 		if done, s, err := p.neverReadyWithoutLiveEtcd(ctx); done || err != nil {
 			return p.finish(ctx, s, err)
 		}
 	}
-	if !p.live {
+	if !p.membership.isLive() {
 		return p.finish(ctx, p.unreachableStage(), nil)
 	}
 	if done, s, err := p.protocolActions(ctx); done {
 		return p.finish(ctx, s, err)
 	}
-	return p.finish(ctx, readyStage("all %d members are Ready voters, and authentication is on", len(p.listed)), nil)
+	return p.finish(ctx, readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
 }
 
 // prepare runs the PKI and object convergence of an unpaused pass and
@@ -264,19 +259,22 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	if err := p.syncMembers(ctx, true); err != nil {
 		return ctrl.Result{}, err
 	}
+	entries := p.membership.statusEntries()
 	s := progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "EtcdCluster is paused; %d of %d members answer the etcd protocol",
-		readyCount(p.status.Members), len(p.status.Members))
-	if p.live && len(p.listed) > 0 {
+		readyCount(entries), len(entries))
+	listed := p.membership.listedMembers()
+	if p.membership.isLive() && len(listed) > 0 {
 		all := true
-		for _, member := range p.listed {
+		for _, member := range listed {
 			if !memberReady(member) {
 				all = false
 			}
 		}
-		if all && len(p.listed) == len(p.members) {
-			s = readyStage("EtcdCluster is paused; all %d members are Ready voters", len(p.listed))
+		if all && len(listed) == len(p.membership.all()) {
+			s = readyStage("EtcdCluster is paused; all %d members are Ready voters", len(listed))
 		}
 	}
+	p.status.Members = entries
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
@@ -315,60 +313,24 @@ func (p *pass) loadTrustBundle(ctx context.Context) error {
 	return nil
 }
 
-// refresh queries live etcd: the member list with each member's status, the
-// cluster ID, and the alarms. A cluster with no member yet, or without its
-// certificates, has nothing to query.
+// refresh queries live etcd through the membership module: the member list
+// with each member's status, the cluster ID, and the alarms. A cluster with
+// no member yet, or without its certificates, has nothing to query.
 func (p *pass) refresh(ctx context.Context) {
 	if p.secrets == nil {
 		return
 	}
-	endpoints := make([]string, 0, len(p.members))
-	for _, member := range p.members {
-		if !member.DeletionTimestamp.IsZero() {
-			continue
-		}
-		endpoints = append(endpoints, ClientURL(p.cluster, member.Name))
-	}
-	p.endpoints = endpoints
-	if len(endpoints) == 0 {
-		return
-	}
 	admin := p.secrets[p.cluster.Name+adminSuffix]
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
-	protocol, err := p.r.Dial(ctx, endpoints, p.identity)
-	if err != nil {
-		p.liveErr = err
+	p.protocol = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	if !p.membership.isLive() {
 		return
 	}
-	p.protocol = protocol
-	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-	defer cancel()
-	listed, clusterID, err := protocol.Members(protocolCtx)
-	if err != nil {
-		// No list to report: the members keep the names and IDs the last
-		// pass observed, and each known member is probed on its own because
-		// a Status RPC needs no quorum — a cluster that lost its quorum
-		// still says which of its members answer. The pass reports
-		// Unavailable and changes nothing of the cluster.
-		p.liveErr = err
-		known := make([]Member, len(p.status.Members))
-		for i, member := range p.status.Members {
-			id, _ := strconv.ParseUint(member.MemberID, 10, 64) // a malformed ID only reads as not listed
-			known[i] = Member{ID: id, Name: member.Name, ClientURL: ClientURL(p.cluster, member.Name)}
-		}
-		for i, probed := range protocol.MemberStatuses(protocolCtx, known) {
-			p.status.Members[i].Ready = probed.Ready
-		}
-		return
-	}
-	p.live = true
-	p.listed = listed
-	p.liveClusterID = clusterID
-	if clusterID != 0 && p.status.ClusterID == "" {
+	if clusterID := p.membership.observedClusterID(); clusterID != 0 && p.status.ClusterID == "" {
 		p.status.ClusterID = strconv.FormatUint(clusterID, 10)
 	}
+	listed := p.membership.listedMembers()
 	p.status.Version = observedVersion(p.cluster, listed)
-	p.status.Members = statusMembers(p.cluster, p.members, listed)
 	p.alarms = p.collectAlarms(ctx, listed)
 }
 
@@ -433,19 +395,19 @@ func (p *pass) collectAlarms(ctx context.Context, listed []Member) []Alarm {
 func (p *pass) unreachableStage() stage {
 	if p.status.ClusterID == "" {
 		name := "the seed"
-		if len(p.members) > 0 {
-			name = p.members[0].Name
+		if members := p.membership.all(); len(members) > 0 {
+			name = members[0].Name
 		}
 		if p.cluster.Spec.Snapshot != nil {
 			return p.snapshotStage(name)
 		}
-		if p.liveErr != nil {
-			return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; etcd does not answer yet: %v", name, p.liveErr)
+		if err := p.membership.liveError(); err != nil {
+			return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; etcd does not answer yet: %v", name, err)
 		}
 		return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; no member answers yet", name)
 	}
-	if p.liveErr != nil {
-		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", p.liveErr)
+	if err := p.membership.liveError(); err != nil {
+		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", err)
 	}
 	return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol")
 }
@@ -465,7 +427,7 @@ func (p *pass) scaledToZeroStage() stage {
 // formingStage is the stage while nothing is listed yet: the seed is forming
 // the cluster, or restoring its snapshot.
 func (p *pass) formingStage() stage {
-	name := p.members[0].Name
+	name := p.membership.all()[0].Name
 	if p.cluster.Spec.Snapshot != nil && p.status.ClusterID == "" {
 		return p.snapshotStage(name)
 	}
@@ -493,6 +455,7 @@ func (p *pass) snapshotStage(name string) stage {
 // finish syncs the member statuses, ensures the PDB and writes the cluster
 // status once.
 func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, error) {
+	p.status.Members = p.membership.statusEntries()
 	if err != nil {
 		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
@@ -532,13 +495,13 @@ func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, err
 // ensurePDB converges the PodDisruptionBudget of the voter Pods.
 func (p *pass) ensurePDB(ctx context.Context) error {
 	liveVoters := 0
-	for _, member := range p.listed {
+	for _, member := range p.membership.listedMembers() {
 		if !member.Learner {
 			liveVoters++
 		}
 	}
-	if !p.live {
-		for _, member := range p.status.Members {
+	if !p.membership.isLive() {
+		for _, member := range p.membership.statusEntries() {
 			if member.State == etcdv1alpha1.EtcdMemberVoter {
 				liveVoters++
 			}

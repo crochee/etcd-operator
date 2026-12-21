@@ -3,8 +3,6 @@ package etcd
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strconv"
 
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -12,11 +10,12 @@ import (
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
 
-// Member removal owns how a member leaves the etcd cluster and the two
-// membership views of a pass: the quorum precheck, the best-effort leader
-// move, the protocol MemberRemove, the removed-from-etcd mark and the
-// foreground deletion of the EtcdMember, in that order. The module holds its
-// dependencies and the views it mutates, and is independent of a pass.
+// Member removal owns how a member leaves the etcd cluster: the quorum
+// precheck, the best-effort leader move, the protocol MemberRemove, the
+// removed-from-etcd mark and the foreground deletion of the EtcdMember, in
+// that order, and dropping the member from the Membership views. The module
+// holds its dependencies and the Membership it mutates, and is independent of
+// a pass.
 
 // removalOutcome is how a removal ended: the member left etcd and both
 // views, or the quorum precheck refused to take it out.
@@ -73,26 +72,25 @@ func removalTargetOfGhost(entry Member) removalTarget {
 }
 
 // memberRemoval is the Member removal module over the dependencies and the
-// membership views of one pass.
+// membership of one pass. The membership may be nil on the cluster deletion
+// path, which only stops members and never asks etcd.
 type memberRemoval struct {
-	dial      DialFunc
-	identity  Identity
-	endpoints []string
-	client    client.Client
-	listed    *[]Member
-	status    *[]etcdv1alpha1.EtcdClusterMember
+	dial       DialFunc
+	identity   Identity
+	endpoints  []string
+	client     client.Client
+	membership *membership
 }
 
 // removal returns the Member removal module over this pass's dependencies
-// and membership views.
+// and membership.
 func (p *pass) removal() *memberRemoval {
 	return &memberRemoval{
-		dial:      p.r.Dial,
-		identity:  p.identity,
-		endpoints: p.endpoints,
-		client:    p.r.Client,
-		listed:    &p.listed,
-		status:    &p.status.Members,
+		dial:       p.r.Dial,
+		identity:   p.identity,
+		endpoints:  p.membership.clientEndpoints(),
+		client:     p.r.Client,
+		membership: p.membership,
 	}
 }
 
@@ -109,11 +107,12 @@ func (m *memberRemoval) Remove(ctx context.Context, target removalTarget) (remov
 		entry = &copied
 	}
 	if entry != nil {
-		if !removalKeepsQuorum(*m.listed, *entry) {
-			voters, answering := afterRemoval(*m.listed, *entry)
+		listed := m.membership.listedMembers()
+		if !removalKeepsQuorum(listed, *entry) {
+			voters, answering := afterRemoval(listed, *entry)
 			return removalResult{outcome: removalRefused, voters: voters, answering: answering}, nil
 		}
-		m.moveLeader(ctx, *m.listed, *entry)
+		m.moveLeader(ctx, listed, *entry)
 		if err := m.removeFromEtcd(ctx, entry.ID); err != nil {
 			return removalResult{}, err
 		}
@@ -206,20 +205,11 @@ func (m *memberRemoval) removeFromEtcd(ctx context.Context, memberID uint64) err
 	return nil
 }
 
-// removeFromViews drops the target from both membership views: the listed
-// etcd members by member ID, and status.members by name or member ID.
+// removeFromViews drops the target from both membership views through the
+// Membership module.
 func (m *memberRemoval) removeFromViews(target removalTarget) {
-	if m.listed != nil && target.id != 0 {
-		*m.listed = slices.DeleteFunc(*m.listed, func(member Member) bool { return member.ID == target.id })
-	}
-	if m.status == nil {
+	if m.membership == nil {
 		return
 	}
-	id := ""
-	if target.id != 0 {
-		id = strconv.FormatUint(target.id, 10)
-	}
-	*m.status = slices.DeleteFunc(*m.status, func(member etcdv1alpha1.EtcdClusterMember) bool {
-		return target.name != "" && member.Name == target.name || id != "" && member.MemberID == id
-	})
+	m.membership.remove(target.name, target.id)
 }
