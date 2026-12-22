@@ -1,6 +1,10 @@
 package etcd
 
 import (
+	"fmt"
+	"strconv"
+	"strings"
+
 	corev1 "k8s.io/api/core/v1"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -51,6 +55,32 @@ func requestRecreate(member *etcdv1alpha1.EtcdMember, token string) bool {
 	}
 	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberRestartAnnotation, token)
 	return true
+}
+
+// nextRecreateToken returns the token of the next recreate of the member's
+// Pod, count being the recreate budget spent. The budget starts over when
+// the member is Ready again, the token of its running Pod does not: a token
+// the Pod already carries would not ask for a recreate, so the number never
+// goes back to one the member carries.
+func nextRecreateToken(member *etcdv1alpha1.EtcdMember, count int32) string {
+	n := int(count)
+	if current, ok := recreateNumber(recreateToken(member)); ok && current >= n {
+		n = current + 1
+	}
+	return fmt.Sprintf("recreate-%d", n)
+}
+
+// recreateNumber returns the number of a recreate token.
+func recreateNumber(token string) (int, bool) {
+	number, ok := strings.CutPrefix(token, "recreate-")
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.Atoi(number)
+	if err != nil {
+		return 0, false
+	}
+	return n, true
 }
 
 // podAnnotation returns the value of key on the annotations of the Pod.

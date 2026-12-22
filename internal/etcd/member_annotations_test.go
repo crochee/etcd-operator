@@ -69,6 +69,31 @@ func TestMemberRecreateTokenTransition(t *testing.T) {
 	}
 }
 
+// The token of a recreate never repeats one the member already carries: the
+// recreate budget starts over when the member is Ready again, the token of
+// its running Pod does not.
+func TestNextRecreateTokenNeverRepeatsTheOneTheMemberCarries(t *testing.T) {
+	for _, tc := range []struct {
+		name, current, want string
+		count               int32
+	}{
+		{"a member with no token", "", "recreate-1", 1},
+		{"the budget ahead of the token", "recreate-1", "recreate-3", 3},
+		{"the budget reset behind the token", "recreate-1", "recreate-2", 1},
+		{"a token that is not a recreate", "roll-7", "recreate-1", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			member := &etcdv1alpha1.EtcdMember{}
+			if tc.current != "" {
+				requestRecreate(member, tc.current)
+			}
+			if got := nextRecreateToken(member, tc.count); got != tc.want {
+				t.Errorf("want %q, got %q", tc.want, got)
+			}
+		})
+	}
+}
+
 // The restart authorization names the Pod hash the member may restart to; it
 // is idempotent and independent of the recreate token.
 func TestMemberRestartHashTransition(t *testing.T) {

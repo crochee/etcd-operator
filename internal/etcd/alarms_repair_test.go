@@ -196,6 +196,99 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 	}
 }
 
+// A member that answered again has its recreate budget reset while its Pod
+// keeps the token of the last recreate: every recreate the next not-ready
+// episode asks for must still recreate the Pod, and the budget is spent on
+// real recreates only.
+func TestRecreateAfterTheBudgetWasResetRecreatesThePodAtOnce(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+
+	// One recreate: the member stops answering and its Pod comes back.
+	h.setMemberReady(cluster, "east-2", false)
+	h.reconcile(cluster) // records the not-ready transition time
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	h.advance(6 * time.Minute)
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if member.Status.RecreateCount != 1 {
+		t.Fatalf("the first recreate should spend one of the budget, got %d", member.Status.RecreateCount)
+	}
+	pod := h.pod(member)
+	if pod == nil {
+		t.Fatal("the recreated Pod should be there")
+	}
+	pod.Status.Phase = corev1.PodRunning
+	if err := h.client.Status().Update(context.Background(), pod); err != nil {
+		t.Fatalf("marking the recreated Pod running: %v", err)
+	}
+
+	// The member answers again: the budget resets, the Pod keeps its token.
+	h.setMemberReady(cluster, "east-2", true)
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if !member.Status.Ready || member.Status.RecreateCount != 0 {
+		t.Fatalf("the member that answers again should be Ready with its budget reset, got ready %v count %d",
+			member.Status.Ready, member.Status.RecreateCount)
+	}
+	if recreateToken(member) == "" {
+		t.Fatal("the member should still carry the token of the last recreate")
+	}
+	previous := h.pod(member)
+	if previous == nil {
+		t.Fatal("the Pod should still be there")
+	}
+
+	// The member stops answering again: every request recreates the Pod.
+	h.setMemberReady(cluster, "east-2", false)
+	h.reconcile(cluster) // records the not-ready transition time
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	for attempt := 1; attempt <= 3; attempt++ {
+		h.advance(6 * time.Minute)
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+		if member.Status.RecreateCount != int32(attempt) {
+			t.Fatalf("attempt %d: recreateCount should be %d, got %d (phase %q)",
+				attempt, attempt, member.Status.RecreateCount, member.Status.Phase)
+		}
+		if !member.DeletionTimestamp.IsZero() || member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing {
+			t.Fatalf("attempt %d: the member should not be replaced before the budget is spent, got phase %q",
+				attempt, member.Status.Phase)
+		}
+		pod = h.pod(member)
+		if pod == nil || pod.UID == previous.UID {
+			t.Fatalf("attempt %d: the request should recreate the Pod, got %+v", attempt, pod)
+		}
+		previous = pod
+		// The Pod comes back, still without etcd answering.
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		pod = h.pod(memberByName(t, h.members(cluster), "east-2"))
+		if pod == nil {
+			t.Fatalf("attempt %d: the Pod should be there", attempt)
+		}
+		pod.Status.Phase = corev1.PodRunning
+		if err := h.client.Status().Update(context.Background(), pod); err != nil {
+			t.Fatalf("attempt %d: marking the recreated Pod running: %v", attempt, err)
+		}
+		h.setMemberReady(cluster, "east-2", false)
+	}
+
+	// A fourth timeout replaces the member: the budget went to three real
+	// recreates.
+	h.advance(6 * time.Minute)
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing && member.DeletionTimestamp.IsZero() {
+		t.Errorf("the member should be Replacing after three real recreates, got phase %q deleting %v",
+			member.Status.Phase, !member.DeletionTimestamp.IsZero())
+	}
+}
+
 const snapshotSpec = `{"version": "3.7.0", "replicas": 1,
 	"snapshot": {"s3": {"bucket": "backups", "key": "etcd/snap.db", "credentialsSecret": {"name": "s3-creds"}}}}`
 

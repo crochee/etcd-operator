@@ -426,7 +426,7 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return true, stage{}, err
 		}
-		if err := p.bumpRestart(ctx, member, fmt.Sprintf("recreate-%d", desired.RecreateCount)); err != nil {
+		if err := p.bumpRestart(ctx, member, nextRecreateToken(member, desired.RecreateCount)); err != nil {
 			return true, stage{}, err
 		}
 		delete(p.pods, member.Name)
