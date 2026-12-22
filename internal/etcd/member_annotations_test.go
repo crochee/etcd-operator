@@ -162,8 +162,10 @@ func TestPodTemplateHashAnnotation(t *testing.T) {
 }
 
 // An invalid member template is reported as a Warning event on the member,
-// and the member controller waits for a new template without requeueing: no
-// Pod is created and no error is retried hot.
+// and the member controller looks again later, slowly: nothing else wakes
+// the member while the template that breaks it stays, so a Pod it lost in
+// the meantime comes back only through that look. No Pod is created and no
+// error is retried hot.
 func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	ctx := context.Background()
 	cluster := testCluster()
@@ -189,8 +191,8 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an invalid template should not be a transient error: %v", err)
 	}
-	if result.RequeueAfter != 0 {
-		t.Errorf("an invalid template should not requeue: the member waits for a new template, got %v", result.RequeueAfter)
+	if result.RequeueAfter != settledRequeue {
+		t.Errorf("an invalid template should requeue after %v, got %v", settledRequeue, result.RequeueAfter)
 	}
 	select {
 	case event := <-recorder.Events:

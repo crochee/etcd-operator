@@ -138,11 +138,14 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		}
 		var invalid *invalidTemplateError
 		if errors.As(err, &invalid) {
-			// The member stays as it is until its template changes, and the
-			// cluster controller reports the invalid template on the cluster.
+			// Nothing else wakes this member while the template that breaks
+			// it stays, and a Pod it lost in the meantime comes back only by
+			// looking again: the cluster controller reports the invalid
+			// template on the cluster, and the recorder folds the repeated
+			// event into one.
 			r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
 				"the Pod template of %s is invalid: %v", member.Name, err)
-			return ctrl.Result{}, nil
+			return ctrl.Result{RequeueAfter: settledRequeue}, nil
 		}
 		return ctrl.Result{}, err
 	}
