@@ -66,13 +66,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		}
 		return p.r.report(ctx, p.cluster, *p.status, p.block, *s)
 	}
-	defer func() {
-		if p.protocol != nil {
-			// The client lives for the pass; a closing failure leaves
-			// nothing a retry fixes, and the next pass opens its own.
-			_ = p.protocol.Close()
-		}
-	}()
+	defer p.closeProtocol()
 	p.refresh(ctx)
 	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
 		if message := p.retainedClusterIDMismatch(); message != "" {
@@ -246,6 +240,7 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	if p.status.Version == "" {
 		p.status.Version = p.cluster.Spec.Version
 	}
+	defer p.closeProtocol()
 	p.refresh(ctx)
 	if err := p.syncMembers(ctx, true); err != nil {
 		return ctrl.Result{}, err
@@ -308,6 +303,15 @@ func (p *pass) refresh(ctx context.Context) {
 	listed := p.membership.listedMembers()
 	p.status.Version = observedVersion(p.cluster, listed)
 	p.alarms = p.collectAlarms(ctx, listed)
+}
+
+// closeProtocol closes the client the pass opened: it lives for the pass, a
+// closing failure leaves nothing a retry fixes, and the next pass opens its
+// own.
+func (p *pass) closeProtocol() {
+	if p.protocol != nil {
+		_ = p.protocol.Close()
+	}
 }
 
 // loadPods reads the Pods of the members of the cluster into p.pods: what

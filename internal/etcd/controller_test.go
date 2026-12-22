@@ -962,8 +962,13 @@ func TestPausedStopsMutationsButRefreshesStatus(t *testing.T) {
 	cluster = h.reupdate(cluster)
 	h.counter.deletes = nil
 	h.counter.writes = 0
+	h.resetProtocolCalls()
+	dials := len(h.protocol.dials)
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	if opened, closed := len(h.protocol.dials)-dials, h.callCount("Close"); opened == 0 || closed != opened {
+		t.Errorf("a paused pass should close every protocol client it opened, opened %d closed %d", opened, closed)
+	}
 	if len(h.members(cluster)) != 3 {
 		t.Errorf("paused should not scale: got %d members", len(h.members(cluster)))
 	}
