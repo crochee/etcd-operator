@@ -46,7 +46,7 @@ func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha
 		// comes up on it.
 		return true
 	}
-	return readyTemplateHash(member) != hash
+	return !readyOnTemplate(member, hash)
 }
 
 // recordReadyTemplate writes on the member the hash of the Pod template it
@@ -59,7 +59,7 @@ func (p *pass) recordReadyTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 	if !ok {
 		return nil
 	}
-	if readyTemplateHash(member) == hash {
+	if readyOnTemplate(member, hash) {
 		return nil
 	}
 	pod := p.pods[member.Name]
@@ -70,7 +70,7 @@ func (p *pass) recordReadyTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 	// bundle it was built from: only a Pod at the hash of the member's
 	// template now answers under that template.
 	if full, err := p.memberHash(ctx, member); err != nil ||
-		podTemplateHash(pod) != full {
+		!podBuiltFrom(pod, full) {
 		// The Secrets are not issued yet or the Pod is still the old one: this
 		// pass observed nothing that makes the member Ready on its template.
 		return nil
@@ -108,7 +108,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 			return true, stage{}, err
 		}
 		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
-			podTemplateHash(pod) != hash {
+			!podBuiltFrom(pod, hash) {
 			if err := p.authorizeRestart(ctx, member, hash); err != nil {
 				return true, stage{}, err
 			}
@@ -124,7 +124,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 	}
 	pod := p.pods[member.Name]
 	if pod == nil || !pod.DeletionTimestamp.IsZero() ||
-		podTemplateHash(pod) == hash {
+		podBuiltFrom(pod, hash) {
 		return false, stage{}, nil
 	}
 	if err := p.authorizeRestart(ctx, member, hash); err != nil {

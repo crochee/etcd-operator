@@ -82,6 +82,9 @@ func TestMemberRestartHashTransition(t *testing.T) {
 	if got := restartHash(member); got != "hash-1" {
 		t.Errorf("restart hash: want hash-1, got %q", got)
 	}
+	if !restartAuthorized(member, "hash-1") || restartAuthorized(member, "hash-2") {
+		t.Error("the member should be authorized to restart to hash-1 and to no other hash")
+	}
 	if authorizeRestartHash(member, "hash-1") {
 		t.Error("authorizing the same hash again should change nothing")
 	}
@@ -106,6 +109,9 @@ func TestMemberReadyTemplateHashTransition(t *testing.T) {
 	if got := readyTemplateHash(member); got != "template-1" {
 		t.Errorf("ready template hash: want template-1, got %q", got)
 	}
+	if !readyOnTemplate(member, "template-1") || readyOnTemplate(member, "template-2") {
+		t.Error("the member should be Ready on template-1 and on no other template")
+	}
 	if recordReadyTemplateHash(member, "template-1") {
 		t.Error("recording the same template hash again should change nothing")
 	}
@@ -121,17 +127,17 @@ func TestPodTemplateHashAnnotation(t *testing.T) {
 	if podTemplateHash(pod) != "" {
 		t.Errorf("a Pod with no annotation should carry the empty hash, got %q", podTemplateHash(pod))
 	}
-	if podTemplateHash(nil) != "" {
-		t.Error("a missing Pod should carry the empty hash")
-	}
 	pod.Annotations = memberPodAnnotations("pod-hash")
 	if got := podTemplateHash(pod); got != "pod-hash" {
 		t.Errorf("Pod template hash: want pod-hash, got %q", got)
 	}
+	if !podBuiltFrom(pod, "pod-hash") || podBuiltFrom(pod, "other-hash") {
+		t.Error("the Pod should be built from pod-hash and from no other hash")
+	}
 }
 
-// An invalid member template is reported as a Warning event on the member
-// and the member controller waits for the cluster controller to fix it: no
+// An invalid member template is reported as a Warning event on the member,
+// and the member controller waits for a new template without requeueing: no
 // Pod is created and no error is retried hot.
 func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	ctx := context.Background()
@@ -158,8 +164,8 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an invalid template should not be a transient error: %v", err)
 	}
-	if result.RequeueAfter != memberRequeue {
-		t.Errorf("an invalid template should requeue after %v, got %v", memberRequeue, result.RequeueAfter)
+	if result.RequeueAfter != 0 {
+		t.Errorf("an invalid template should not requeue: the member waits for a new template, got %v", result.RequeueAfter)
 	}
 	select {
 	case event := <-recorder.Events:
@@ -175,5 +181,44 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	}
 	if len(pods.Items) != 0 {
 		t.Errorf("an invalid template should create no Pod, got %v", pods.Items)
+	}
+}
+
+// A member without a template waits for the cluster controller to backfill
+// one: an empty template is not an invalid one, so no event is recorded, the
+// member is not requeued and no Pod is created.
+func TestMemberControllerWaitsForAnEmptyTemplate(t *testing.T) {
+	ctx := context.Background()
+	cluster := testCluster()
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      MemberName(cluster, 0),
+			Namespace: cluster.Namespace,
+			UID:       types.UID("44444444-4444-4444-4444-444444444444"),
+			Labels:    map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name},
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(etcdScheme).WithObjects(cluster, member).Build()
+	recorder := events.NewFakeRecorder(8)
+	r := &EtcdMemberReconciler{Options: Options{Client: c, PKI: c, Scheme: etcdScheme, Recorder: recorder}}
+
+	result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(member)})
+	if err != nil {
+		t.Fatalf("an empty template should not be a transient error: %v", err)
+	}
+	if result.RequeueAfter != 0 {
+		t.Errorf("an empty template should wait for the cluster controller, got a requeue after %v", result.RequeueAfter)
+	}
+	select {
+	case event := <-recorder.Events:
+		t.Errorf("an empty template is not an invalid one: no event should be recorded, got %q", event)
+	default:
+	}
+	pods := &corev1.PodList{}
+	if err := c.List(ctx, pods, client.InNamespace(cluster.Namespace)); err != nil {
+		t.Fatalf("listing the Pods: %v", err)
+	}
+	if len(pods.Items) != 0 {
+		t.Errorf("an empty template should create no Pod, got %v", pods.Items)
 	}
 }

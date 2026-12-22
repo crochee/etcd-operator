@@ -88,7 +88,7 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 	return c.probeStatuses(ctx, members), clusterID, nil
 }
 
-// MemberStatuses probes each member's Status: see Membership.
+// MemberStatuses probes each member's Status: see Reconfiguration.
 func (c *etcdClient) MemberStatuses(ctx context.Context, members []Member) []Member {
 	return c.probeStatuses(ctx, slices.Clone(members))
 }

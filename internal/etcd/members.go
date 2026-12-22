@@ -174,7 +174,7 @@ func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 // to reach hash: the cluster controller calls it for one member at a time,
 // after the quorum precheck.
 func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, hash string) error {
-	if restartHash(member) == hash {
+	if restartAuthorized(member, hash) {
 		return nil
 	}
 	base := member.DeepCopy()
@@ -637,13 +637,13 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
 			if hashErr != nil || member.Spec.PodTemplate == nil ||
-				podTemplateHash(pod) != hash {
+				!podBuiltFrom(pod, hash) {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			hashErr != nil || podTemplateHash(pod) != hash {
+			hashErr != nil || !podBuiltFrom(pod, hash) {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -967,7 +967,7 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 				if hashErr != nil {
 					return true, stage{}, hashErr
 				}
-				if !pod.DeletionTimestamp.IsZero() || podTemplateHash(pod) != hash {
+				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, hash) {
 					continue
 				}
 			case !apierrors.IsNotFound(err):

@@ -7,7 +7,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -386,5 +385,3 @@ func TestMembershipClearStatus(t *testing.T) {
 		t.Errorf("a snapshot must not change after clearStatus, got %v", before)
 	}
 }
-
-var _ = corev1.PodTemplateSpec{}

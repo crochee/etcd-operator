@@ -296,6 +296,9 @@ func (p *pass) refresh(ctx context.Context) {
 	admin := p.secrets[p.cluster.Name+adminSuffix]
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
 	p.protocol = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	// A pass that reports before it finishes still carries the members of
+	// this observation.
+	p.status.Members = p.membership.statusEntries()
 	if !p.membership.isLive() {
 		return
 	}

@@ -197,7 +197,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		status:     &status,
 		membership: membership,
 		template:   template,
-		block:      upgradeBlockOf(&cluster, template, membership.all()),
+		block:      upgradeBlockOf(&cluster, template, membership),
 		now:        r.now(),
 	}
 	return p.run(ctx)

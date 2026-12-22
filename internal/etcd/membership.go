@@ -2,9 +2,9 @@
 // clusters that behave the way etcd's protocol requires.
 //
 // The types in this file are the protocol contract between the reconcilers
-// and the etcd cluster: Membership manages the configuration, Authentication
-// turns authentication on, and Maintenance reads and remedies the health of
-// the cluster. The client in client.go implements the contract on
+// and the etcd cluster: Reconfiguration manages the members of a cluster,
+// Authentication turns authentication on, and Maintenance reads and remedies
+// the health of the cluster. The client in client.go implements the contract on
 // go.etcd.io/etcd/client/v3; the reconciler tests script it with
 // fakeProtocol.
 package etcd
@@ -78,11 +78,11 @@ type Identity struct {
 // it is not in sync with the leader yet; a later pass tries again.
 var ErrLearnerNotReady = errors.New("the learner is not in sync with the leader yet")
 
-// Membership is the side of the protocol that manages the members of a
+// Reconfiguration is the side of the protocol that manages the members of a
 // cluster. Every call is idempotent enough that repeating it after a partial
 // pass is safe: a member already promoted is no failure, and a member etcd
 // does not know is removed already.
-type Membership interface {
+type Reconfiguration interface {
 	// Members lists the members of the cluster as etcd knows them and
 	// returns the cluster ID from the response header. Each member carries
 	// what its Status RPC reports when its client URL is listed: a member
@@ -151,7 +151,7 @@ type Maintenance interface {
 // membership, authentication and maintenance of the cluster, and the closing
 // of what the client holds open.
 type Protocol interface {
-	Membership
+	Reconfiguration
 	Authentication
 	Maintenance
 	Close() error

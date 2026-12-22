@@ -51,22 +51,22 @@ func (e *notReadyError) Error() string {
 	return fmt.Sprintf("the certificates of EtcdMember %s are not issued yet", e.member)
 }
 
-// memberPodStateOf renders the effective template of member from template and
-// computes both hashes: the Pod hash covers the template, the Secrets the Pod
-// mounts and the trust bundle; the template hash covers the template alone,
-// so a renewed certificate is not a template change.
-func memberPodStateOf(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
-	template *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret,
-	trustBundle map[string]string) (memberPodState, error) {
+// renderedMemberTemplate returns the effective template of member from
+// template: the template with what the etcd protocol requires overlaid. A
+// template that cannot be rendered is an invalidTemplateError.
+func renderedMemberTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (*corev1.PodTemplateSpec, error) {
 	effective, err := effectiveMemberTemplate(cluster, member, template)
 	if err != nil {
-		return memberPodState{}, err
+		return nil, &invalidTemplateError{err: err}
 	}
-	return memberPodStateFor(effective, secrets, trustBundle), nil
+	return effective, nil
 }
 
 // memberPodStateFor returns the desired Pod state of a rendered template: the
-// template and its two hashes.
+// template and its two hashes. The Pod hash covers the template, the Secrets
+// the Pod mounts and the trust bundle; the template hash covers the template
+// alone, so a renewed certificate is not a template change.
 func memberPodStateFor(effective *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret,
 	trustBundle map[string]string) memberPodState {
 	return memberPodState{
@@ -82,9 +82,9 @@ func memberPodStateFor(effective *corev1.PodTemplateSpec, secrets map[string]*co
 // rendered is an invalidTemplateError.
 func memberTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (string, error) {
-	effective, err := effectiveMemberTemplate(cluster, member, template)
+	effective, err := renderedMemberTemplate(cluster, member, template)
 	if err != nil {
-		return "", &invalidTemplateError{err: err}
+		return "", err
 	}
 	return templateHash(effective), nil
 }
@@ -97,9 +97,9 @@ func memberTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.
 func desiredMemberPodState(ctx context.Context, c, pki client.Client,
 	cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (memberPodState, error) {
-	effective, err := effectiveMemberTemplate(cluster, member, template)
+	effective, err := renderedMemberTemplate(cluster, member, template)
 	if err != nil {
-		return memberPodState{}, &invalidTemplateError{err: err}
+		return memberPodState{}, err
 	}
 	secrets, ok, err := readMemberSecrets(ctx, pki, cluster, member)
 	if err != nil {
@@ -351,18 +351,15 @@ func (b *upgradeBlock) message() string {
 // member keeps the template its user gave it and is not moved, so it neither
 // blocks nor is blocked.
 func upgradeBlockOf(cluster *etcdv1alpha1.EtcdCluster, template *corev1.PodTemplateSpec,
-	members []*etcdv1alpha1.EtcdMember) *upgradeBlock {
-	for _, member := range members {
-		if !member.DeletionTimestamp.IsZero() || foreignOwner(member, cluster) != nil || isManualMember(member) {
-			continue
-		}
+	m *membership) *upgradeBlock {
+	for _, member := range m.managed() {
 		if verdict := memberVersion(cluster, member, template); !verdict.compatible {
 			return verdict.block(member.Name)
 		}
 	}
 	// No member runs at zero: the version the retained data last ran on
 	// gates resuming it the same way the running members gate a scale-up.
-	if len(members) == 0 && cluster.Status.Version != "" {
+	if len(m.all()) == 0 && cluster.Status.Version != "" {
 		if name, ok := retainedMemberName(cluster); ok {
 			if verdict := versionVerdictOf(templateVersion(template, cluster.Spec.Version),
 				cluster.Status.Version); !verdict.compatible {

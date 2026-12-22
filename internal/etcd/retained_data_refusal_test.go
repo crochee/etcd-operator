@@ -212,6 +212,9 @@ func TestScaleUpFromZeroRefusesWhenLiveClusterIDDiffers(t *testing.T) {
 	if cluster.Status.RetainedDataClaim != claimName {
 		t.Errorf("status.retainedDataClaim should stay %q, got %q", claimName, cluster.Status.RetainedDataClaim)
 	}
+	if len(cluster.Status.Members) != 1 || cluster.Status.Members[0].Name != member.Name {
+		t.Errorf("status.members should record the member live etcd lists, got %+v", cluster.Status.Members)
+	}
 	if stored := h.storedMember(member); stored.ResourceVersion != memberBefore.ResourceVersion ||
 		!stored.DeletionTimestamp.IsZero() {
 		t.Errorf("the member should not be written or deleted, got resourceVersion %s want %s",

@@ -125,6 +125,11 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			return ctrl.Result{}, err
 		}
 	}
+	if member.Spec.PodTemplate == nil {
+		// The cluster controller backfills the template of a member that
+		// carries none; writing it brings this member back here.
+		return ctrl.Result{}, nil
+	}
 	state, err := desiredMemberPodState(ctx, r.Client, r.PKI, cluster, member, member.Spec.PodTemplate)
 	if err != nil {
 		var notReady *notReadyError
@@ -133,9 +138,11 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		}
 		var invalid *invalidTemplateError
 		if errors.As(err, &invalid) {
+			// The member stays as it is until its template changes, and the
+			// cluster controller reports the invalid template on the cluster.
 			r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
 				"the Pod template of %s is invalid: %v", member.Name, err)
-			return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -217,10 +224,10 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
-		if podTemplateHash(pod) != state.PodHash {
+		if !podBuiltFrom(pod, state.PodHash) {
 			// A stale Pod is restarted only when the cluster controller let
 			// this member reach the hash: a roll moves one member at a time.
-			if restartHash(member) != state.PodHash {
+			if !restartAuthorized(member, state.PodHash) {
 				return ctrl.Result{RequeueAfter: memberRequeue}, nil
 			}
 			if err := r.restartPod(ctx, member, pod, eventMemberRestarted,

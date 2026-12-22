@@ -868,7 +868,7 @@ func TestMemberPodStateHashesTheTemplateAndTheCertificates(t *testing.T) {
 	bundle := map[string]string{"ca.crt": "the-ca"}
 	stateOf := func(secrets map[string]*corev1.Secret, trustBundle map[string]string) memberPodState {
 		t.Helper()
-		state, err := memberPodStateOf(cluster, member, member.Spec.PodTemplate, secrets, trustBundle)
+		state, err := testMemberPodState(t, cluster, member, member.Spec.PodTemplate, secrets, trustBundle)
 		if err != nil {
 			t.Fatalf("rendering the Pod state of member %s: %v", member.Name, err)
 		}
@@ -909,7 +909,7 @@ func TestMemberPodStateHashesTheTemplateAndTheCertificates(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(editedCluster, 0), Namespace: editedCluster.Namespace},
 		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: testPodTemplate()},
 	}
-	editedState, err := memberPodStateOf(editedCluster, edited, edited.Spec.PodTemplate, certificateSecrets(), bundle)
+	editedState, err := testMemberPodState(t, editedCluster, edited, edited.Spec.PodTemplate, certificateSecrets(), bundle)
 	if err != nil {
 		t.Fatalf("rendering the Pod state of the edited template: %v", err)
 	}

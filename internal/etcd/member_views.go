@@ -26,9 +26,9 @@ const (
 	listingListed
 )
 
-// membershipProtocol is what the membership module asks of a dialed etcd
+// memberObserver is what the membership module asks of a dialed etcd
 // protocol: the member list and the status probe that needs no quorum.
-type membershipProtocol interface {
+type memberObserver interface {
 	Members(ctx context.Context) ([]Member, uint64, error)
 	MemberStatuses(ctx context.Context, known []Member) []Member
 }
@@ -274,7 +274,7 @@ func (m *membership) refresh(ctx context.Context, dial DialFunc, identity Identi
 
 // observe refreshes the views from protocol: the member list when etcd
 // answers, or a probe of the members the status knows when it does not.
-func (m *membership) observe(ctx context.Context, protocol membershipProtocol) {
+func (m *membership) observe(ctx context.Context, protocol memberObserver) {
 	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 	defer cancel()
 	listed, clusterID, err := protocol.Members(protocolCtx)
