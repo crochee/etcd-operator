@@ -32,8 +32,8 @@ Status: ready-for-agent
   某 hash、最近 Ready 的模板 hash、Pod 的模板 hash），调用方保留 patch 管道。成员 controller 遇到无效模板
   时记录 Warning 事件、不再静默吞掉，也不周期重排；用户可见条件仍由 cluster controller 写。
 
-术语表新增 **Membership** 与 **Member Pod state**。除成员 controller 的无效模板报告外，行为保持不变：
-现有 envtest 行为测试原样通过。
+术语表新增 **Membership** 与 **Member Pod state**。除成员 controller 的无效模板报告和「已接受的行为例外」
+列出的三条外，行为保持不变：现有 envtest 行为测试原样通过。
 
 ## User Stories
 
