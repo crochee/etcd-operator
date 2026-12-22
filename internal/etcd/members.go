@@ -159,9 +159,6 @@ func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha
 // controller deletes the Pod that carries the older token, and starts a new
 // one from the template and certificates of the pass.
 func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
-	if recreateToken(member) == token {
-		return nil
-	}
 	base := member.DeepCopy()
 	requestRecreate(member, token)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {

@@ -152,7 +152,7 @@ func (h *harness) podTemplateHashOf(cluster *etcdv1alpha1.EtcdCluster, member st
 		h.t.Fatalf("reading the trust bundle: %v", err)
 	}
 	m := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: member}}
-	state, err := testMemberPodState(h.t, cluster, m, template, secrets, bundle.Data)
+	state, err := testMemberPodState(cluster, m, template, secrets, bundle.Data)
 	if err != nil {
 		h.t.Fatalf("rendering the Pod state of member %s: %v", member, err)
 	}

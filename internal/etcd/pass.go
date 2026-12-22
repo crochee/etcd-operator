@@ -260,7 +260,6 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 			s = readyStage("EtcdCluster is paused; all %d members are Ready voters", len(listed))
 		}
 	}
-	p.status.Members = entries
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 

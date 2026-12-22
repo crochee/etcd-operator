@@ -63,10 +63,9 @@ func testPodStateMember(cluster *etcdv1alpha1.EtcdCluster) *etcdv1alpha1.EtcdMem
 // testMemberPodState returns the desired Pod state of a member from a
 // template, the certificate Secrets and the trust bundle, without reading
 // the API: what the reader-backed module has to agree with.
-func testMemberPodState(t *testing.T, cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
+func testMemberPodState(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec, secrets map[string]*corev1.Secret,
 	trustBundle map[string]string) (memberPodState, error) {
-	t.Helper()
 	effective, err := effectiveMemberTemplate(cluster, member, template)
 	if err != nil {
 		return memberPodState{}, err
@@ -89,7 +88,7 @@ func TestDesiredMemberPodStateReadsSecretsAndBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("desired state: %v", err)
 	}
-	want, err := testMemberPodState(t, cluster, member, member.Spec.PodTemplate, secrets, bundle)
+	want, err := testMemberPodState(cluster, member, member.Spec.PodTemplate, secrets, bundle)
 	if err != nil {
 		t.Fatalf("pure state: %v", err)
 	}
@@ -165,7 +164,7 @@ func TestDesiredMemberPodStateWithoutTrustBundle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("desired state without a trust bundle: %v", err)
 	}
-	want, err := testMemberPodState(t, cluster, member, member.Spec.PodTemplate, secrets, nil)
+	want, err := testMemberPodState(cluster, member, member.Spec.PodTemplate, secrets, nil)
 	if err != nil {
 		t.Fatalf("pure state: %v", err)
 	}
