@@ -132,30 +132,6 @@ func TestNextRecreateTokenNeverRepeatsAReusedToken(t *testing.T) {
 	}
 }
 
-// The ready template hash is recorded once per template and answers whether
-// the member came up on the template its spec names.
-func TestMemberReadyTemplateHashTransition(t *testing.T) {
-	member := &etcdv1alpha1.EtcdMember{}
-	if readyTemplateHash(member) != "" {
-		t.Errorf("a member with no record should carry the empty hash, got %q", readyTemplateHash(member))
-	}
-	if !recordReadyTemplateHash(member, "template-1") {
-		t.Fatal("recording the template hash should change it once")
-	}
-	if got := readyTemplateHash(member); got != "template-1" {
-		t.Errorf("ready template hash: want template-1, got %q", got)
-	}
-	if !readyOnTemplate(member, "template-1") || readyOnTemplate(member, "template-2") {
-		t.Error("the member should be Ready on template-1 and on no other template")
-	}
-	if recordReadyTemplateHash(member, "template-1") {
-		t.Error("recording the same template hash again should change nothing")
-	}
-	if got := readyTemplateHash(member); got != "template-1" {
-		t.Errorf("ready template hash after the second record: want template-1, got %q", got)
-	}
-}
-
 // The Pod template hash annotation is written by the Pod builder and read
 // back by both controllers.
 func TestPodTemplateHashAnnotation(t *testing.T) {

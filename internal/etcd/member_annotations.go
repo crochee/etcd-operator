@@ -12,9 +12,8 @@ import (
 
 // The annotation protocol between the EtcdCluster controller and the
 // EtcdMember controller: the cluster controller marks a member removed once
-// etcd no longer lists it, writes the restart token of the member — the Pod
-// hash it wants the member's Pod to be built from, or recreate-<n> — and
-// records the template hash the member last answered under; the member
+// etcd no longer lists it and writes the restart token of the member — the Pod
+// hash it wants the member's Pod to be built from, or recreate-<n>; the member
 // controller stamps the Pod it builds with the token of its member and the
 // hash it was built from, and deletes a Pod that does not carry the token of
 // its member. This module owns the keys, how they are read and how they move;
@@ -109,29 +108,6 @@ func restartRequested(member *etcdv1alpha1.EtcdMember, pod *corev1.Pod) bool {
 // stampPodToken tells the Pod which token of its member it starts with.
 func stampPodToken(pod *corev1.Pod, member *etcdv1alpha1.EtcdMember) {
 	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdRestartAnnotation, memberToken(member))
-}
-
-// readyTemplateHash returns the Pod template hash the member last answered
-// the etcd protocol under.
-func readyTemplateHash(member *etcdv1alpha1.EtcdMember) string {
-	return member.Annotations[etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation]
-}
-
-// readyOnTemplate reports whether the member last answered the etcd protocol
-// under the Pod template hash.
-func readyOnTemplate(member *etcdv1alpha1.EtcdMember, hash string) bool {
-	return readyTemplateHash(member) == hash
-}
-
-// recordReadyTemplateHash records the Pod template hash the member last
-// answered under and reports whether it changed it; the caller patches the
-// member.
-func recordReadyTemplateHash(member *etcdv1alpha1.EtcdMember, hash string) bool {
-	if readyOnTemplate(member, hash) {
-		return false
-	}
-	setAnnotation(&member.Annotations, etcdv1alpha1.EtcdMemberReadyTemplateHashAnnotation, hash)
-	return true
 }
 
 // podTemplateHash returns the Pod template hash the Pod was built with.

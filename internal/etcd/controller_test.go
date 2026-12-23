@@ -898,7 +898,7 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 			t.Fatalf("the Pod template of %s should render", stored.Name)
 		}
 		if !readyOnTemplate(stored, hash) {
-			t.Fatalf("the member %s should have answered on its template, got %q", stored.Name, readyTemplateHash(stored))
+			t.Fatalf("the member %s should have answered on its template, got %q", stored.Name, stored.Status.ReadyTemplateHash)
 		}
 		templates[stored.Name] = hash
 	}

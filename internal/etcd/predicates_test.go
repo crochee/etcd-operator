@@ -78,6 +78,7 @@ func TestMemberUpdatesForTheMemberController(t *testing.T) {
 	ready := old.DeepCopy()
 	ready.Status.Ready = true
 	ready.Status.Phase = etcdv1alpha1.EtcdMemberPhaseReady
+	ready.Status.ReadyTemplateHash = "the template the member answered on"
 	ready.Status.Conditions = []metav1.Condition{{Type: etcdv1alpha1.ConditionReady}}
 	if p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: ready}) {
 		t.Error("health-only status updates must not wake the member controller")

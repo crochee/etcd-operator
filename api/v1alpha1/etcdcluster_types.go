@@ -75,14 +75,6 @@ const EtcdMemberRemovedAnnotation = "etcd.crochee.io/removed-from-etcd"
 // member's spec.
 const EtcdRestartAnnotation = "etcd.crochee.io/restart"
 
-// EtcdMemberReadyTemplateHashAnnotation is the hash of the Pod template the
-// member was last observed answering the etcd protocol under, as its member
-// spec named it then. A member whose annotation names another hash, or none,
-// has not been Ready once since its template last changed: its Pod does not
-// come up on the template it was given, so the operator neither recreates nor
-// replaces the member.
-const EtcdMemberReadyTemplateHashAnnotation = "etcd.crochee.io/ready-template-hash"
-
 // EtcdPodTemplateHashAnnotation is on every member Pod: it identifies what the
 // Pod was made of when it started, the Pod template the operator rendered
 // from the spec of its EtcdCluster together with the certificate data of

@@ -859,8 +859,10 @@ func defragmentOrder(listed []Member) []Member {
 }
 
 // syncMembers writes the observed status of every non-terminating member
-// when it differs. In a paused pass only the observed fields and the Ready
-// condition move; the phase and recreate count stay as they are.
+// when it differs: the observed fields, the Ready condition, and the hash of
+// the Pod template a member answered under when this pass observed it answer
+// on the template its spec names. In a paused pass only the observed fields
+// and the Ready condition move; the phase and recreate count stay as they are.
 func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 	for _, member := range p.membership.nonTerminating() {
 		if owner := foreignOwner(member, p.cluster); owner != nil {
@@ -922,14 +924,17 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 				}
 			}
 		}
+		if p.membership.isLive() && listed && entry.Ready {
+			// The member answers from a Pod built from the template its spec
+			// names now: it answered under that template, and the memory of it
+			// goes with this status write.
+			if hash, answered := p.answeredOnTemplate(ctx, member); answered {
+				desired.ReadyTemplateHash = hash
+			}
+		}
 		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
-		}
-		if p.membership.isLive() && listed && entry.Ready {
-			if err := p.recordReadyTemplate(ctx, member); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
