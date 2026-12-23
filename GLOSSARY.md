@@ -53,7 +53,7 @@ _Avoid_: unmanaged member, foreign member（那是被别的 controller 拥有的
 _Avoid_: auto-upgrade, forced roll
 
 **Client CA Secret**:
-命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。
+命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。它是用户自有的对象，不进 manager 缓存，直连 API server 列举；列举结果存在进程内的一张表里（全部命名空间的 Client CA Secret，按名字排序），每个稳态周期（见 **Settled requeue**）至多列举一次：新增或删除一个 Client CA Secret 最晚一个稳态周期后进信任包或从信任包消失，与原来每轮 pass 列举一次的上限相同。
 _Avoid_: EtcdClient, consumer CR, trust secret
 
 **Finalizer hold**:
@@ -141,8 +141,16 @@ _Avoid_: disruption budget（泛称时）
 _Avoid_: suspended, frozen
 
 **Live refresh**:
-每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。
+每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；告警探测先在主连接上问一次，再对每个有 client URL 的列出成员并行拨号、各带 3 秒超时，结果去重，拨号失败的成员跳过——一个成员失联只让这轮 pass 多等 3 秒。状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。etcd 整体不可达时的节奏见 **Unreachable backoff**。
 _Avoid_: status cache, snapshot（指状态时）
+
+**Settled requeue**:
+一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期与 Client CA Secret 变化被看到的最长期限；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。稳态 pass 不请求 API server、不写任何对象，每个周期只付 3 + 2m 次 etcd RPC（m 个成员，连接来自 **Protocol client pool**）。
+_Avoid_: poll interval, reconcile interval, idle period（泛称时）
+
+**Unreachable backoff**:
+etcd 整体不可达（这轮 pass 的实时 `MemberList` 失败）的 `EtcdCluster` 的重排队节奏：第 n 轮连续不可达的 pass 以 5 秒 × 2^(n-1) 重排队——5、10、20、40、80、120 秒——封顶 2 分钟；之后哪一轮 pass 可达就清零，集群不存在（`NotFound`）时遗忘。它只是重排队提示，不是决策输入：Pod 事件照旧立即唤醒集群，pass 里的判断不看它。只有 `MemberList` 失败才算不可达：部分成员失联但 `MemberList` 成功的集群不退避，仍是 5 秒重排队（扩容时等 learner 追上依赖它）。表在 reconciler 的内存里，不落盘。
+_Avoid_: error backoff, retry penalty, failure counter
 
 **Membership**:
 一个 `EtcdCluster` 的成员在三个视角下的一致视图：该集群的 `EtcdMember`、etcd 实时列出的成员、`status.members` 记录的观测；还包括哪些成员这一轮可以动作（未终止、不被外部 controller 拥有）与哪些是 **Manual member**。etcd 未应答时成员是否被列出是「未知」，区别于「etcd 未列出」。
@@ -155,6 +163,10 @@ _Avoid_: state（与 `status.state` 的 learner/voter 混淆时）
 **Operator embed**:
 `kcm-operator` 通过 `github.com/crochee/etcd-operator/controller` 把 etcd 控制器注册进自己的 manager，默认单进程运行；`--etcd-operator=external` 时不注册，由独立的 `etcd-operator` 接管。
 _Avoid_: sidecar, in-process mode
+
+**Protocol client pool**:
+包在 operator 自带 etcd dialer 外面的有界连接池（`ClientPool`）：键是排序后的 endpoints 加身份（CA、证书、私钥）的 SHA-256，值是内层 dialer 开出的客户端。`Dial` 返回的 `Protocol` 是一次租用，`Close()` 只归还、不关连接，下一轮 pass 同一个键直接复用——稳态不再做 TLS 握手；证书续期或 CA 轮换后身份变了就是另一个键，旧条目空闲后回收。空闲超过 90 秒的客户端由随 manager 启停的清扫循环关闭，manager 停止时全部关闭；池里最多 4096 个客户端（在用的加空闲的），满了按 LRU 关闭最久未归还的；同一个键的并发获取只拨一次。只在调用方没有注入 `Dial` 时建立，只在 leader 副本上运行：备机副本不持有 etcd 连接。指标无对象标签：命中、未命中、淘汰三个计数与当前条目数（`etcd_operator_client_pool_*`）；1000 集群 × 3 成员约 4000 个客户端，淘汰计数持续上涨说明到了上限，该按 `--namespace` 拆分。
+_Avoid_: connection pool（泛指时）, keep-alive, session cache
 
 **Trusted CA bundle**:
 `<cluster>-trusted-ca` ConfigMap：`ca.crt` 是成员校验客户端与 peer 的信任包（自建 CA 加所有 Client CA Secret 的证书），`own.crt` 是本集群自己的 CA 部分；`kcm` 读取这两个键。

@@ -52,7 +52,9 @@ etcd clusters that behave the way etcd's protocol requires:
   `etcd.crochee.io/snapshot`, no ownerRef so the data outlives the CR); the
   cluster controller creates scheduled snapshots with label
   `etcd.crochee.io/scheduled=true` from `EtcdCluster.spec.backup` and prunes
-  per member. `status` carries `phase` (`Pending`/`Running`/`Succeeded`/`Failed`),
+  per member; both list a cluster's snapshots by the selectable field
+  `spec.cluster`, which `kubectl` accepts too (`kubectl get etcdsnapshots
+  --field-selector spec.cluster=<name>`, see ADR 0017). `status` carries `phase` (`Pending`/`Running`/`Succeeded`/`Failed`),
   `reason`, `location`, `sizeBytes`, `revision`. Deleting an `EtcdSnapshot`
   keeps the data unless it carries `etcd.crochee.io/prune=true`; the finalizer
   `etcd.crochee.io/snapshot-data` enforces that order. Restore stays
@@ -104,7 +106,9 @@ stamps it on the Pod it starts and deletes a Pod that does not carry it;
 from, and `etcd.crochee.io/removed-from-etcd` says the member is out of etcd
 and its data may go. Every pass of the cluster controller
 refreshes live state from etcd first (`MemberList`, per-member `Status`,
-`AlarmList`, `AuthEnabled`, cluster ID); status observation fields are never
+`AlarmList` on the main connection and then once per member in parallel
+under 3s each, `AuthEnabled`, cluster ID) over clients of the protocol
+client pool; status observation fields are never
 decision inputs, except a member's own `status.readyTemplateHash`: the
 operator's memory of the template the member last answered under, not an
 observation field. Scaling adds one learner at a time and promotes it only when
@@ -121,6 +125,18 @@ one, the cluster refuses with `RetainedDataUnavailable` until the user sets
 restart followers first and the leader last; CORRUPT and NOSPACE alarms are
 remediated ahead of everything else; `Paused` stops mutations but not
 observation.
+
+The three controllers share one concurrency (`MaxConcurrentReconciles`, zero
+takes 4): as many EtcdClusters, as many EtcdMembers and as many EtcdSnapshots
+reconcile at once; one object always serializes its own passes. Every pass
+carries a deadline (`ReconciliationTimeout`, zero takes 5m, above the 2m bound
+of one S3 delete): a pass still running when it is over returns an error and
+the workqueue tries it again from what the pass kept. A cluster whose live
+`MemberList` fails backs off 5s → 2m and is reset by its next live pass; a
+settled cluster is looked at every settled period (30s, also the
+NOSPACE / CORRUPT alarm probe cadence). The standalone flags are
+`--max-concurrent-reconciles`, `--reconciliation-timeout` and
+`--settled-requeue`; `kcm` passes the same three through `controller.Options`.
 
 The module is both a standalone operator (`cmd/etcd-operator`) and a library
 (`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
@@ -144,7 +160,21 @@ operator with `--etcd-operator=external`.
    headless Service named after the cluster, the trust bundle ConfigMap,
    labelled client CAs, PDB) and then runs the live refresh against etcd with the
    admin certificate and trust bundle (see
-   `docs/adr/0008-user-pod-template-and-claim-templates.md`).
+   `docs/adr/0008-user-pod-template-and-claim-templates.md`). The PKI objects
+   the operator owns carry the cluster label — its Issuers and Certificates,
+   the Secrets cert-manager issues for them (`<cluster>-ca`, `<cluster>-admin`,
+   `<member>-peer`, `<member>-server`) and the signer Secret it writes — and
+   are read through the label-scoped manager cache (`Options.PKI`); writes go
+   straight to the API server. User-owned PKI objects are never in that cache
+   and are read straight from the API server (`directReader()`): the Issuer
+   named by `spec.ca.issuerRef`, its CA Secret, Client CA Secrets, the
+   credentials and CA Secret of a snapshot. So is every read before an
+   irreversible decision (deleting a cluster's or a member's Secrets and
+   Certificates, the ownership check after a create collision, asking
+   cert-manager to reissue). The Client CA Secrets are listed through a
+   process-wide list refreshed at most once per settled period. A settled pass
+   therefore makes no request to the API server (see
+   `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`).
 2. Priority of actions, first match wins: `Paused` (status only) → unusable
    retained data refusal (with `replicas > 0` and a retained claim gone or
    deleting, or a live cluster ID that differs from the latch: stop, report
@@ -229,7 +259,11 @@ operator with `--etcd-operator=external`.
    `etcd.crochee.io/snapshot=<name>` but no `etcd.crochee.io/cluster`: the
    member Services select on that cluster label and must not pick the Job Pod.
    Snapshots of one cluster serialize: a snapshot waits as `Pending` with
-   `AnotherSnapshotRunning` while an earlier one is not terminal. On deletion,
+   `AnotherSnapshotRunning` while an earlier one is not terminal. Both this
+   check and the backup schedule list a cluster's snapshots with
+   `MatchingFields{spec.cluster}`: the field index on the manager cache, or
+   the CRD's selectable field sent to the API server by a direct client or
+   `kubectl` (ADR 0017). On deletion,
    the finalizer `etcd.crochee.io/snapshot-data` releases only after pruning
    S3 objects or the claim when `etcd.crochee.io/prune=true`; without the
    annotation the data is kept and `status.location` remains the pointer.
@@ -256,8 +290,8 @@ The packages, with the direction imports go:
 
 ```
 cmd/etcd-operator          flags, manager wiring, subcommands snapshot-restore, snapshot-save and copy-self
-  ├─ controller            the public embedding entry: Options, SetupWithManager (what kcm imports)
-  │    └─ internal/etcd    the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule, live protocol client, renderers, CA rotation
+  ├─ controller            the public embedding entry: Options, CacheOptions, SetupWithManager (what kcm imports), a thin mapping onto internal/etcd.SetupWithManager
+  │    └─ internal/etcd    the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule, live protocol client and its pool, renderers, CA rotation
   │         ├─ api/v1alpha1    EtcdCluster, EtcdMember, EtcdSnapshot types and constants
   │         └─ certificate     cert-manager Certificate state and rotation helpers (public, shared with kcm)
   └─ internal/snapshot     S3 SigV4 GET/PUT/DELETE client, snapshot-save agent and etcdutl snapshot restore agent
@@ -274,8 +308,8 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | Path | Purpose |
 |---|---|
 | `api/v1alpha1/` | the `EtcdCluster`, `EtcdMember`, `EtcdSnapshot` APIs: spec, status, phases, CEL rules and printer columns as markers |
-| `controller/` | the public `Options` and `SetupWithManager` `kcm` embeds |
-| `internal/etcd/` | the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule and retention, protocol client, renderers, lifecycle decisions, CA rotation and their tests |
+| `controller/` | the public `Options`, `CacheOptions` and `SetupWithManager` `kcm` embeds |
+| `internal/etcd/` | the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule and retention, protocol client and its pool, renderers, lifecycle decisions, CA rotation, their tests, the fleet and scale tests |
 | `internal/snapshot/` | S3 SigV4 GET/PUT/DELETE, `snapshot-save`, `copy-self`, `snapshot-restore` |
 | `certificate/` | cert-manager `Certificate` state (`StateOf`) and rotation helpers shared with `kcm` |
 | `cmd/etcd-operator/` | the `main` package and subcommand dispatch |
@@ -291,7 +325,7 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | Path | Purpose |
 |---|---|
 | `go.mod` | module `github.com/crochee/etcd-operator`; the `go` floor; every tool pinned by a `tool` directive |
-| `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup` |
+| `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup scale` |
 | `api/v1alpha1/etcdcluster_types.go`, `etcdsnapshot_types.go`, `etcdclient_types.go`, `carotation.go` | edit these, never the generated files |
 | `api/v1alpha1/zz_generated.deepcopy.go`, `config/crd/bases/*.yaml`, `config/rbac/cluster_role.yaml` | generated by `make manifests`; commit the result unchanged |
 | `internal/etcd/etcdcluster_controller.go`, `member_controller.go` | the cluster and member reconcilers: where a pass of each starts, the conditions, the RBAC markers |
@@ -299,6 +333,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `internal/snapshot/save.go`, `s3.go` | the `snapshot-save` agent and the streaming SigV4 PUT/DELETE client |
 | `internal/etcd/lifecycle.go` | pure quorum arithmetic, victim and roll selection, phase decisions |
 | `internal/etcd/client.go`, `membership.go` | the etcd protocol interface and its `client/v3` implementation |
+| `internal/etcd/pool.go` | the protocol client pool behind the operator's dialer: key, lease and release, idle sweep, cap with LRU eviction, metrics |
+| `controller/cache.go` | `CacheOptions`: the manager cache scoped to the operator's labels, the PKI the operator owns included |
+| `internal/etcd/fleet_test.go` | the fleet N settled clusters are built with (real renderers, a real manager with the three controllers, a per-cluster fake etcd protocol); what the steady-state budget test and the scale test run on |
+| `internal/etcd/scale_test.go` | `TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
 | `internal/etcd/ca_rotation.go` | self-signed CA rotation |
 | `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
@@ -327,15 +365,21 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 
 | Seam | What it proves | Command |
 |---|---|---|
-| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization, backup schedule and retention, zero-write settled pass | `make test` (or `make test-envtest`) |
+| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms (probed per member in parallel), unreachable backoff sequence, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization by `spec.cluster` (another cluster's snapshots are not listed), backup schedule and retention, Client CA freshness, zero-write settled pass; a real manager with the three controllers: their shared concurrency, the deadline on a pass | `make test` (or `make test-envtest`) |
+| steady-state budget | envtest, a real manager with the three controllers and a per-cluster fake etcd protocol: 5 settled clusters, settled requeue 1s; once settled, a pass makes no request to the API server — GET and write deltas 0, LIST delta at most one per period (the Client CA list), the member and snapshot controllers reconcile nothing, the pool misses nothing | `make test` |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS: status, cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
-| unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state | `make test` |
+| unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
+| scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors) | `make scale` (`-tags scale`; not in `make test`) |
 | kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
 
 - `make test` runs `go test -race -shuffle=on ./...` with `KUBEBUILDER_ASSETS`
   set, so the suites must not depend on their order: every object is named
   after its test (`objectName(t)`), and nothing is shared between tests except
   what a test cleans up itself.
+- `make scale` is the one test `make test` leaves out: it builds
+  `internal/etcd/scale_test.go` with `-tags scale`, so the regular suite never
+  pays for a fleet. `SCALE_CLUSTERS` (default 300) and `SCALE_WINDOW` (default
+  40s) size the run.
 - Per change: `make fmt`, `make vet`, `make lint`, `make manifests` (no diff)
   and `go mod tidy -diff` (empty), then `crapper .` and `dryer .` from the
   repository root, which must both pass; they report under `.metrics/`, which
@@ -346,7 +390,11 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 - Change `api/v1alpha1` or a marker, then run `make manifests`; never edit a
   generated file by hand.
 - The RBAC of the operator is its markers in `internal/etcd` plus the table
-  test in `internal/etcd/rbac_test.go`: a new verb goes into both.
+  test in `internal/etcd/rbac_test.go`: a new verb goes into both. A kind the
+  operator reads through the manager cache needs `list;watch` (Secrets,
+  Certificates and Issuers are read from the cache by the cluster label); a
+  field the operator lists by goes into the CRD as a selectable field and
+  gets its index in `SetupWithManager`.
 - Spec, tickets, code and docs use the words of `GLOSSARY.md`; a term that
   settles is added there in the same change. A decision is an ADR in
   `docs/adr/`, one file per decision: `status`, the decision, the options
@@ -426,6 +474,10 @@ drift repair. Never assert API semantics on the fake client.
 - [ ] `go test -race -shuffle=on ./...` passes; envtest suites pass with `KUBEBUILDER_ASSETS`
       set.
 - [ ] A second reconcile performs zero writes (asserted, not assumed).
+- [ ] A settled pass makes no request to the API server (asserted by the
+      steady-state budget test, not assumed).
+- [ ] Every `MatchingFields` has its index on the manager cache and its
+      selectable field in the CRD.
 - [ ] Every `return` in the diff is classified: done, requeue duration, transient error, or
       condition.
 - [ ] RBAC diff reviewed: no new `*`, no new cluster-scoped write without a reason.
