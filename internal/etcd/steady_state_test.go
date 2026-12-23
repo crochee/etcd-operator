@@ -13,6 +13,12 @@ import (
 
 // The steady-state budget of a fleet: what its passes ask the API server.
 
+// inFlightSlack is how far the cross-check of a requestCounter may be off:
+// the transport of the manager counts a request when it starts, client-go's
+// rest_client_requests_total when its response came, so a request in flight
+// at an edge of a window is in one count and not the other.
+const inFlightSlack = 3
+
 // nonWatchRequests sums rest_client_requests_total over every client of the
 // process and every verb but WATCH, over every host and status code. It is
 // the cross-check of a requestCounter: a request it did not see was made by
@@ -158,10 +164,11 @@ func TestASettledFleetAsksTheAPIServerForNothing(t *testing.T) {
 			passes, clusters, periods)
 	}
 	// Nothing else asked the API server: what the clients of the process
-	// count is what the transport of the manager saw.
-	if counted := int64(nonWatchRequests(t) - countedBefore); counted != asked.gets+asked.lists+asked.writes {
+	// count is what the transport of the manager saw, give or take the
+	// requests in flight at the edges of the window.
+	if counted, seen := int64(nonWatchRequests(t)-countedBefore), asked.gets+asked.lists+asked.writes; counted-seen > inFlightSlack || seen-counted > inFlightSlack {
 		t.Errorf("every request should come from the manager: %d were made, the transport of the manager saw %d",
-			counted, asked.gets+asked.lists+asked.writes)
+			counted, seen)
 	}
 	if errors := counterValue(t, "controller_runtime_reconcile_errors_total") - errorsBefore; errors != 0 {
 		t.Errorf("no pass over a settled fleet should fail, %d did", int64(errors))

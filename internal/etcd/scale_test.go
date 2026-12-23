@@ -200,10 +200,11 @@ func TestScaleSteadyState(t *testing.T) {
 			clusters, budget, window, asked.gets+asked.lists+asked.writes, asked.gets, asked.lists, asked.writes)
 	}
 	// Nothing else asked the API server: what the clients of the process
-	// count is what the transport of the manager saw.
-	if all := int64(after.allRequests - before.allRequests); all != asked.gets+asked.lists+asked.writes {
+	// count is what the transport of the manager saw, give or take the
+	// requests in flight at the edges of the window (inFlightSlack).
+	if all, seen := int64(after.allRequests-before.allRequests), asked.gets+asked.lists+asked.writes; all-seen > inFlightSlack || seen-all > inFlightSlack {
 		t.Errorf("every request of the window should come from the manager: the process made %d, its transport saw %d",
-			all, asked.gets+asked.lists+asked.writes)
+			all, seen)
 	}
 	// Every cluster keeps its pass per period: the count of a window is the
 	// fleet's size times the periods it holds, give or take the phase of
