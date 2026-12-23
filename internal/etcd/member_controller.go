@@ -128,24 +128,40 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		// carries none; writing it brings this member back here.
 		return ctrl.Result{}, nil
 	}
-	state, err := desiredMemberPodState(ctx, r.Client, r.PKI, cluster, member, member.Spec.PodTemplate)
-	if err != nil {
-		var notReady *notReadyError
-		if errors.As(err, &notReady) {
-			return ctrl.Result{RequeueAfter: memberRequeue}, nil
+	// The Pod of the member is read once, here: the state a Pod is built from
+	// (the certificate Secrets, the trust bundle, the rendered template and
+	// its two hashes) is computed only when there is no Pod to leave alone.
+	pod := &corev1.Pod{}
+	podErr := r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod)
+	if podErr != nil && !apierrors.IsNotFound(podErr) {
+		return ctrl.Result{}, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, podErr)
+	}
+	var state memberPodState
+	if podErr != nil {
+		// No Pod to leave alone: the state the member starts one from is what
+		// its spec, its certificate Secrets and the trust bundle give now. A
+		// member that runs a Pod reads none of it, so a template in its spec
+		// that cannot be rendered is reported by the cluster controller on
+		// the cluster, not here.
+		state, err = desiredMemberPodState(ctx, r.Client, r.PKI, cluster, member, member.Spec.PodTemplate)
+		if err != nil {
+			var notReady *notReadyError
+			if errors.As(err, &notReady) {
+				return ctrl.Result{RequeueAfter: memberRequeue}, nil
+			}
+			var invalid *invalidTemplateError
+			if errors.As(err, &invalid) {
+				// Nothing else wakes this member while the template that breaks
+				// it stays, and a Pod it lost in the meantime comes back only by
+				// looking again: the cluster controller reports the invalid
+				// template on the cluster, and the recorder folds the repeated
+				// event into one.
+				r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
+					"the Pod template of %s is invalid: %v", member.Name, err)
+				return ctrl.Result{RequeueAfter: settledRequeue}, nil
+			}
+			return ctrl.Result{}, err
 		}
-		var invalid *invalidTemplateError
-		if errors.As(err, &invalid) {
-			// Nothing else wakes this member while the template that breaks
-			// it stays, and a Pod it lost in the meantime comes back only by
-			// looking again: the cluster controller reports the invalid
-			// template on the cluster, and the recorder folds the repeated
-			// event into one.
-			r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
-				"the Pod template of %s is invalid: %v", member.Name, err)
-			return ctrl.Result{RequeueAfter: settledRequeue}, nil
-		}
-		return ctrl.Result{}, err
 	}
 
 	// The claims first, one per claim template. A member etcd listed before
@@ -196,9 +212,8 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		return ctrl.Result{RequeueAfter: memberRequeue}, nil
 	}
 
-	pod := &corev1.Pod{}
-	switch err := r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
-	case err == nil:
+	if podErr == nil {
+		// The Pod the member runs, read above: none of it is rebuilt here.
 		if !pod.DeletionTimestamp.IsZero() {
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
@@ -229,8 +244,6 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
 		return ctrl.Result{}, nil
-	case !apierrors.IsNotFound(err):
-		return ctrl.Result{}, fmt.Errorf("reading the Pod of EtcdMember %s: %w", member.Name, err)
 	}
 
 	// No Pod: start it from the template the member's spec carries. A member
