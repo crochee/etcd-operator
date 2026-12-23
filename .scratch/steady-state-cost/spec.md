@@ -137,7 +137,17 @@ Status: resolved
 - 测试 harness 用直连 client，API server 不认这个 field selector：harness client 上的 interceptor 把
   这一个键翻译成 label selector（仅测试）。`EtcdSnapshot` 的 `spec.cluster` 字段选择器由 selectable
   field 支撑，不翻译。
-- 新 ADR 修订 ADR 0007 对 cache field index 的判断。
+- 新 ADR 修订 ADR 0007 对 cache field index 的判断（ADR 0020）。
+
+**每个成员一条池化连接承载它的 Status 与告警（票据 09，规模实测后追加）**
+
+- 票据 07 实测：clientv3 v3.7.5 的 `Status(ctx, endpoint)` 每次调用新开一条 TLS 连接，稳态 pass 仍是
+  m 次握手（1000 个集群每秒 100 次）。改后：每个列出成员从连接池租一条单端点连接，先 `Status` 后告警，
+  再归还；主连接只剩 `MemberList` 与 `AuthStatus`；失 quorum 时的回退探测同样走池化连接。稳态握手为 0，
+  etcd RPC 从 3 + 2m 降到 2 + m。
+- `Protocol`：`Members` 只列成员；新增 `Status`；删除 `MemberStatuses`；告警收集并入逐成员探测。
+- 连接池上限可配：`MaxEtcdClients` / `--max-etcd-clients`（默认 4096）。每条真实连接有内存成本
+  （主连接 281 KiB、单端点 100 KiB），一个进程的容量由它和内存上限共同决定。
 
 **告警并行与不可达退避（票据 05）**
 

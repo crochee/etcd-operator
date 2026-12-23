@@ -85,23 +85,26 @@ spec:
           #           member (the pool holds 4096): measured at 281KiB for a
           #           main client (three connections) and 100KiB for an alarm
           #           client (one), 1000 x 281KiB + 3000 x 100KiB
-          #         = 958MiB. The request is that rounded up; the limit leaves
-          #           half as much again for event storms, the transients of
-          #           the first pass and what the run left out.
+          #         = 958MiB. The limit leaves half as much again for event
+          #           storms, the transients of the first pass and what the
+          #           run left out.
           #   cpu     0.2 core on average in that run, plus the etcd traffic
           #           it faked: measured on a real client, a Status per member
           #           costs 2-3ms of CPU (clientv3 opens a TLS connection for
           #           each one) and the six other RPCs of a pass about 1.5ms,
           #           so 33 passes/s x 3 members come to about 0.3 core more:
-          #           about 0.5 core. The request is twice that; the limit
-          #           lets the start-up burst, about 30 core-seconds for the
-          #           4000 dials (2-17ms of CPU each), the cache fill and the
-          #           first pass over 1000 clusters, use two cores.
-          # A smaller fleet can lower both.
+          #           about 0.5 core. The limit lets the start-up burst, about
+          #           30 core-seconds for the 4000 dials (2-17ms of CPU each),
+          #           the cache fill and the first pass over 1000 clusters, use
+          #           two cores.
+          # The requests reserve what a fleet of about 400 clusters needs, so
+          # a small cluster can schedule both replicas. A fleet near the
+          # target raises them to its expected usage (1 CPU, 1Gi), or its
+          # pods are the first evicted under node memory pressure.
           resources:
             requests:
-              cpu: "1"
-              memory: 1Gi
+              cpu: 250m
+              memory: 512Mi
             limits:
               cpu: "2"
               memory: 1536Mi
