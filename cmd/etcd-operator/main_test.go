@@ -15,16 +15,19 @@ func TestOptionsValidate(t *testing.T) {
 		memberReadyTimeout:      time.Minute,
 		maxRecreates:            3,
 		maxConcurrentReconciles: 4,
+		reconciliationTimeout:   5 * time.Minute,
 	}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("valid options were refused: %v", err)
 	}
 	for name, mutate := range map[string]func(*options){
-		"zero ready timeout":     func(o *options) { o.memberReadyTimeout = 0 },
-		"negative ready timeout": func(o *options) { o.memberReadyTimeout = -time.Second },
-		"zero recreates":         func(o *options) { o.maxRecreates = 0 },
-		"negative concurrency":   func(o *options) { o.maxConcurrentReconciles = -1 },
-		"zero concurrency":       func(o *options) { o.maxConcurrentReconciles = 0 },
+		"zero ready timeout":              func(o *options) { o.memberReadyTimeout = 0 },
+		"negative ready timeout":          func(o *options) { o.memberReadyTimeout = -time.Second },
+		"zero recreates":                  func(o *options) { o.maxRecreates = 0 },
+		"negative concurrency":            func(o *options) { o.maxConcurrentReconciles = -1 },
+		"zero concurrency":                func(o *options) { o.maxConcurrentReconciles = 0 },
+		"zero reconciliation timeout":     func(o *options) { o.reconciliationTimeout = 0 },
+		"negative reconciliation timeout": func(o *options) { o.reconciliationTimeout = -time.Second },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := valid
@@ -41,6 +44,7 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 		memberReadyTimeout:      time.Nanosecond,
 		maxRecreates:            1,
 		maxConcurrentReconciles: 1,
+		reconciliationTimeout:   time.Nanosecond,
 	}
 	if err := smallest.validate(); err != nil {
 		t.Errorf("the smallest values are valid: %v", err)

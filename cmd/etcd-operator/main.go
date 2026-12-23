@@ -53,6 +53,7 @@ type options struct {
 	memberReadyTimeout      time.Duration
 	maxRecreates            int
 	maxConcurrentReconciles int
+	reconciliationTimeout   time.Duration
 	snapshotAgentImage      string
 }
 
@@ -67,6 +68,9 @@ func (o options) validate() error {
 	}
 	if o.maxConcurrentReconciles < 1 {
 		return fmt.Errorf("--max-concurrent-reconciles must be at least 1, got %d", o.maxConcurrentReconciles)
+	}
+	if o.reconciliationTimeout <= 0 {
+		return fmt.Errorf("--reconciliation-timeout must be positive, got %s", o.reconciliationTimeout)
 	}
 	return nil
 }
@@ -90,7 +94,9 @@ func main() {
 	fs.IntVar(&o.maxRecreates, "max-recreates", 3,
 		"How many Pod recreates a member gets before it is replaced at the same ordinal.")
 	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
-		"How many EtcdClusters reconcile in parallel; one cluster serializes its own passes.")
+		"How many EtcdClusters, EtcdMembers and EtcdSnapshots reconcile in parallel; one object serializes its own passes.")
+	fs.DurationVar(&o.reconciliationTimeout, "reconciliation-timeout", 5*time.Minute,
+		"How long one pass over an EtcdCluster, an EtcdMember or an EtcdSnapshot may run before it returns an error and is retried.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	zapOpts := zap.Options{Development: false}
@@ -163,6 +169,7 @@ func run(o options) error {
 		MaxRecreates:            int32(o.maxRecreates),
 		SnapshotAgentImage:      o.snapshotAgentImage,
 		MaxConcurrentReconciles: o.maxConcurrentReconciles,
+		ReconciliationTimeout:   o.reconciliationTimeout,
 	}); err != nil {
 		return err
 	}

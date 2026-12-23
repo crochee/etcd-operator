@@ -11,9 +11,9 @@ context 带 deadline（新增 `etcd.Options.ReconciliationTimeout`，零取默�
 
 **Status:** ready-for-agent
 
-- [ ] envtest + 真 manager（`controller.SetupWithManager`）：三个 EtcdMember 的第一次读各等到三个同时在飞
+- [x] envtest + 真 manager（`controller.SetupWithManager`）：三个 EtcdMember 的第一次读各等到三个同时在飞
       才放行，并发度 3 时三个成员都收敛；同样的事对三个 EtcdSnapshot 成立
-- [ ] envtest + 真 manager：dialer 收到的 context 带 deadline，与配置的 `ReconciliationTimeout` 一致
-- [ ] 并发度与超时未配置时取默认值；`controller.Options` 把两者传到三个 controller
-- [ ] `Options.MaxConcurrentReconciles` 的文档从「多少个集群并行」改成「多少个对象并行」
-- [ ] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过
+- [x] envtest + 真 manager：dialer 收到的 context 带 deadline，与配置的 `ReconciliationTimeout` 一致
+- [x] 并发度与超时未配置时取默认值；`controller.Options` 把两者传到三个 controller
+- [x] `Options.MaxConcurrentReconciles` 的文档从「多少个集群并行」改成「多少个对象并行」
+- [x] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过

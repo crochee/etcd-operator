@@ -78,11 +78,14 @@ type EtcdSnapshotReconciler struct {
 // SetupWithManager registers the snapshot reconciler: each EtcdSnapshot and
 // the Job it owns. The claim of a snapshot has no owner reference on purpose
 // so its data outlives the snapshot, so it is not watched; pruning comes
-// back on its own requeue while the claim is still there.
+// back on its own requeue while the claim is still there. Snapshots reconcile
+// in parallel, Options.MaxConcurrentReconciles at a time, one pass per
+// snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
 func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }
 
