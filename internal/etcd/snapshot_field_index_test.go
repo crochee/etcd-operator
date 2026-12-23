@@ -10,7 +10,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
@@ -44,18 +43,11 @@ func TestTheClientOfAManagerListsSnapshotsByTheirClusterField(t *testing.T) {
 	if err != nil {
 		t.Fatalf("creating the manager: %v", err)
 	}
-	// What controller.SetupWithManager registers; the package cannot be
-	// imported from here, it imports this one.
-	options := Options{Client: mgr.GetClient(), PKI: c, Scheme: etcdScheme,
-		Recorder: events.NewFakeRecorder(16), SnapshotAgentImage: testSnapshotAgentImage}
-	for _, reconciler := range []interface{ SetupWithManager(ctrl.Manager) error }{
-		&EtcdClusterReconciler{Options: options},
-		&EtcdMemberReconciler{Options: options},
-		&EtcdSnapshotReconciler{Options: options},
-	} {
-		if err := reconciler.SetupWithManager(mgr); err != nil {
-			t.Fatalf("registering %T: %v", reconciler, err)
-		}
+	// What controller.SetupWithManager registers, the package cannot be
+	// imported from here: it imports this one.
+	options := Options{Client: mgr.GetClient(), PKI: c, SnapshotAgentImage: testSnapshotAgentImage}
+	if err := SetupWithManager(mgr, options); err != nil {
+		t.Fatalf("registering the reconcilers: %v", err)
 	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- mgr.Start(ctx) }()

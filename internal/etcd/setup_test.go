@@ -1,4 +1,4 @@
-package controller
+package etcd
 
 import (
 	"context"
@@ -7,8 +7,6 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
-
-	"github.com/crochee/etcd-operator/internal/etcd"
 )
 
 // recordingAdder is the manager as far as the dialer is concerned: it notes
@@ -27,20 +25,31 @@ func (a *recordingAdder) Add(runnable manager.Runnable) error {
 	return nil
 }
 
-// poolMisses reads the misses of the protocol client pools from the
+// poolMissCount reads the misses of the protocol client pools from the
 // controller-runtime registry.
-func poolMisses(t *testing.T) float64 {
+func poolMissCount(t *testing.T) float64 {
+	t.Helper()
+	return counterValue(t, "etcd_operator_client_pool_misses_total")
+}
+
+// counterValue sums a counter of the controller-runtime registry over its
+// label sets; a counter nobody registered yet reads zero.
+func counterValue(t *testing.T, name string) float64 {
 	t.Helper()
 	families, err := metrics.Registry.Gather()
 	if err != nil {
 		t.Fatalf("gathering the registry: %v", err)
 	}
+	var total float64
 	for _, family := range families {
-		if family.GetName() == "etcd_operator_client_pool_misses_total" {
-			return family.GetMetric()[0].GetCounter().GetValue()
+		if family.GetName() != name {
+			continue
+		}
+		for _, metric := range family.GetMetric() {
+			total += metric.GetCounter().GetValue()
 		}
 	}
-	return 0
+	return total
 }
 
 // The reconcilers dial through a protocol client pool the manager starts and
@@ -52,7 +61,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 	t.Run("injected dialer", func(t *testing.T) {
 		errInjected := errors.New("the dialer the host injected")
 		calls := 0
-		injected := func(context.Context, []string, etcd.Identity) (etcd.Protocol, error) {
+		injected := func(context.Context, []string, Identity) (Protocol, error) {
 			calls++
 			return nil, errInjected
 		}
@@ -62,7 +71,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		if err != nil {
 			t.Fatalf("dialer: %v", err)
 		}
-		if _, err := dial(ctx, nil, etcd.Identity{}); !errors.Is(err, errInjected) {
+		if _, err := dial(ctx, nil, Identity{}); !errors.Is(err, errInjected) {
 			t.Fatalf("dialing returned %v, want the error of the injected dialer", err)
 		}
 		if calls != 1 || len(adder.added) != 0 {
@@ -87,14 +96,14 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 
 		// An empty identity makes the operator's dialer fail, and every
 		// attempt through the pool is a miss.
-		missesBefore := poolMisses(t)
+		missesBefore := poolMissCount(t)
 		for range 2 {
-			_, err := dial(ctx, []string{"https://c-0.cluster.ns.svc:2379"}, etcd.Identity{})
+			_, err := dial(ctx, []string{"https://c-0.cluster.ns.svc:2379"}, Identity{})
 			if err == nil {
 				t.Fatal("dialing with an empty identity should fail")
 			}
 		}
-		if misses := poolMisses(t) - missesBefore; misses != 2 {
+		if misses := poolMissCount(t) - missesBefore; misses != 2 {
 			t.Fatalf("the reconcilers' dialer made %d pool misses, want 2: it should dial through the pool", int64(misses))
 		}
 	})

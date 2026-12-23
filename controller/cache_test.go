@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
@@ -14,8 +15,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// CacheOptions scopes every high-cardinality kind the operator reads to the
-// labels it puts on its own objects, and strips managed fields everywhere.
+// CacheOptions scopes every kind the operator reads in a settled pass to the
+// labels it puts on its own objects, and strips managed fields everywhere. The
+// PKI kinds are scoped the same way: the Secrets cert-manager issues for the
+// operator's Certificates carry the cluster label, and a Client CA Secret a
+// consumer declared, or a Secret of any other owner, stays out of the cache.
 func TestCacheOptionsScopesHighCardinalityKinds(t *testing.T) {
 	opts, err := CacheOptions()
 	if err != nil {
@@ -82,6 +86,31 @@ func TestCacheOptionsScopesHighCardinalityKinds(t *testing.T) {
 	}, {
 		name:   "disruption budgets",
 		object: &policyv1.PodDisruptionBudget{},
+		labels: []map[string]string{
+			{"etcd.crochee.io/cluster": "east"},
+			{"app": "unrelated"},
+		},
+		want: []bool{true, false},
+	}, {
+		name:   "secrets",
+		object: &corev1.Secret{},
+		labels: []map[string]string{
+			{"etcd.crochee.io/cluster": "east", "etcd.crochee.io/member": "east-0"},
+			{"etcd.crochee.io/client-ca": "true"},
+			{"app": "unrelated"},
+		},
+		want: []bool{true, false, false},
+	}, {
+		name:   "certificates",
+		object: &certmanagerv1.Certificate{},
+		labels: []map[string]string{
+			{"etcd.crochee.io/cluster": "east", "etcd.crochee.io/member": "east-0"},
+			{"app": "unrelated"},
+		},
+		want: []bool{true, false},
+	}, {
+		name:   "issuers",
+		object: &certmanagerv1.Issuer{},
 		labels: []map[string]string{
 			{"etcd.crochee.io/cluster": "east"},
 			{"app": "unrelated"},

@@ -4,15 +4,12 @@
 package controller
 
 import (
-	"fmt"
 	"time"
 
-	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/crochee/etcd-operator/internal/etcd"
 )
@@ -22,8 +19,12 @@ type Options struct {
 	// Client reads and writes the management cluster through the cache of the
 	// manager: the EtcdClusters, their EtcdMembers, the objects they own.
 	Client client.Client
-	// PKI reads and writes the Secrets, Issuers and Certificates of an
-	// EtcdCluster straight to the API server. Left nil, Client is used.
+	// PKI reads the Secrets, Issuers and Certificates of an EtcdCluster and
+	// writes them. Left nil, Client is used: the operator's own PKI objects
+	// carry the cluster label, so a cache merged with CacheOptions holds
+	// them and a settled pass asks the API server for nothing. A client that
+	// talks straight to the API server keeps every PKI read a request, as a
+	// host that filters Secrets by another label may want.
 	PKI client.Client
 	// Scheme knows the types whose owner references are set. Left nil,
 	// options.Scheme of the manager is used.
@@ -49,8 +50,8 @@ type Options struct {
 	// EtcdSnapshot.
 	SnapshotAgentImage string
 	// MaxConcurrentReconciles is how many objects the three controllers
-	// reconcile in parallel: as many EtcdClusters, as many EtcdMembers and as
-	// many EtcdSnapshots at once. Zero takes the default (4). One object
+	// reconcile in parallel: as many EtcdClusters, as many EtcdMembers and
+	// as many EtcdSnapshots at once. Zero takes the default (4). One object
 	// always serializes its own passes.
 	MaxConcurrentReconciles int
 	// ReconciliationTimeout bounds every pass of the three controllers: a
@@ -58,75 +59,32 @@ type Options struct {
 	// later by the workqueue, from what the pass kept. Zero takes the default
 	// (5m).
 	ReconciliationTimeout time.Duration
+	// SettledRequeue is how long a cluster that is Ready, scaled to zero, or
+	// held by another finalizer waits before its next pass, and a member
+	// whose Pod template cannot be rendered: the pace NOSPACE and CORRUPT
+	// alarms are probed at. Zero takes the default (30s).
+	SettledRequeue time.Duration
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
-// reconcilers and their watches on mgr, and the protocol client pool behind
-// their dialer when opts.Dial is nil.
+// reconcilers and their watches on mgr, the protocol client pool behind their
+// dialer when opts.Dial is nil, and the cache of the Client CA Secrets. The
+// operator's own PKI objects are read through Client and PKI: merge
+// CacheOptions into the cache of mgr, or pass a client that talks straight to
+// the API server as PKI.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
-	if opts.Client == nil {
-		return fmt.Errorf("the etcd operator needs a client")
-	}
-	pki := opts.PKI
-	if pki == nil {
-		pki = opts.Client
-	}
-	scheme := opts.Scheme
-	if scheme == nil {
-		scheme = mgr.GetScheme()
-	}
-	recorder := opts.Recorder
-	if recorder == nil {
-		recorder = mgr.GetEventRecorder("etcd-operator")
-	}
-	dial, err := dialer(opts.Dial, mgr)
-	if err != nil {
-		return err
-	}
-	reconciler := &etcd.EtcdClusterReconciler{Options: etcd.Options{
+	return etcd.SetupWithManager(mgr, etcd.Options{
 		Client:                  opts.Client,
-		PKI:                     pki,
-		Scheme:                  scheme,
-		Recorder:                recorder,
-		Dial:                    dial,
+		PKI:                     opts.PKI,
+		Scheme:                  opts.Scheme,
+		Recorder:                opts.Recorder,
+		Dial:                    opts.Dial,
 		Now:                     opts.Now,
-		APIReader:               mgr.GetAPIReader(),
 		MemberReadyTimeout:      opts.MemberReadyTimeout,
 		MaxRecreates:            opts.MaxRecreates,
 		SnapshotAgentImage:      opts.SnapshotAgentImage,
 		MaxConcurrentReconciles: opts.MaxConcurrentReconciles,
 		ReconciliationTimeout:   opts.ReconciliationTimeout,
-	}}
-	if err := reconciler.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdCluster controller: %w", err)
-	}
-	members := &etcd.EtcdMemberReconciler{Options: reconciler.Options}
-	if err := members.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdMember controller: %w", err)
-	}
-	snapshots := &etcd.EtcdSnapshotReconciler{Options: reconciler.Options}
-	if err := snapshots.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdSnapshot controller: %w", err)
-	}
-	return nil
-}
-
-// runnableAdder is what the protocol client pool needs from the manager: to
-// be registered, so the manager starts and stops it with the controllers.
-type runnableAdder interface {
-	Add(manager.Runnable) error
-}
-
-// dialer returns the DialFunc the reconcilers use: the one the host
-// injected, as it is; left out, the operator's own dialer behind a protocol
-// client pool registered on mgr.
-func dialer(injected etcd.DialFunc, mgr runnableAdder) (etcd.DialFunc, error) {
-	if injected != nil {
-		return injected, nil
-	}
-	pool := etcd.NewClientPool(etcd.Dialer(zap.NewNop()), 0, 0)
-	if err := mgr.Add(pool); err != nil {
-		return nil, fmt.Errorf("registering the protocol client pool: %w", err)
-	}
-	return pool.Dial, nil
+		SettledRequeue:          opts.SettledRequeue,
+	})
 }

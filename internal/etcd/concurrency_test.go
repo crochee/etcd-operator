@@ -11,12 +11,9 @@ import (
 
 	batchv1 "k8s.io/api/batch/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
-	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/config"
-	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -146,30 +143,7 @@ func (b *readBarrier) requireReached(t *testing.T) {
 // cache is synced.
 func startManager(t *testing.T, namespace string, register func(ctrl.Manager) error) {
 	t.Helper()
-	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{
-		Scheme:  etcdScheme,
-		Metrics: metricsserver.Options{BindAddress: "0"},
-		Cache:   cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}},
-		// The managers of this package register controllers of the same names;
-		// a unique controller name only keeps the metrics of one apart.
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
-	})
-	if err != nil {
-		t.Fatalf("creating the manager: %v", err)
-	}
-	if err := register(mgr); err != nil {
-		t.Fatalf("registering the controllers: %v", err)
-	}
-	stopped := make(chan error, 1)
-	go func() { stopped <- mgr.Start(t.Context()) }()
-	t.Cleanup(func() {
-		if err := <-stopped; err != nil {
-			t.Errorf("stopping the manager: %v", err)
-		}
-	})
-	if !mgr.GetCache().WaitForCacheSync(t.Context()) {
-		t.Fatal("the cache of the manager did not sync")
-	}
+	startManagerWithCache(t, testCfg, cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}, register)
 }
 
 // The member controller reconciles as many EtcdMembers at once as

@@ -21,7 +21,6 @@ import (
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -54,6 +53,7 @@ type options struct {
 	maxRecreates            int
 	maxConcurrentReconciles int
 	reconciliationTimeout   time.Duration
+	settledRequeue          time.Duration
 	snapshotAgentImage      string
 }
 
@@ -71,6 +71,9 @@ func (o options) validate() error {
 	}
 	if o.reconciliationTimeout <= 0 {
 		return fmt.Errorf("--reconciliation-timeout must be positive, got %s", o.reconciliationTimeout)
+	}
+	if o.settledRequeue < time.Second {
+		return fmt.Errorf("--settled-requeue must be at least 1s, got %s", o.settledRequeue)
 	}
 	return nil
 }
@@ -97,6 +100,8 @@ func main() {
 		"How many EtcdClusters, EtcdMembers and EtcdSnapshots reconcile in parallel; one object serializes its own passes.")
 	fs.DurationVar(&o.reconciliationTimeout, "reconciliation-timeout", 5*time.Minute,
 		"How long one pass over an EtcdCluster, an EtcdMember or an EtcdSnapshot may run before it returns an error and is retried.")
+	fs.DurationVar(&o.settledRequeue, "settled-requeue", 30*time.Second,
+		"How long a settled EtcdCluster, one that is Ready, scaled to zero or held by another finalizer, waits before its next pass; the pace NOSPACE and CORRUPT alarms are probed at.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	zapOpts := zap.Options{Development: false}
@@ -155,21 +160,20 @@ func run(o options) error {
 	if err != nil {
 		return fmt.Errorf("starting the manager: %w", err)
 	}
-	// The PKI reads and writes Secrets straight to the API server; the cache
-	// does not hold Secrets.
-	pki, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return fmt.Errorf("the client for the certificates of an EtcdCluster: %w", err)
-	}
+	// The PKI objects are read through the client of the manager, and so a
+	// settled pass asks the API server for nothing: the operator's own carry
+	// the cluster label and sit in the cache CacheOptions scopes, and the
+	// user's own, the Issuer spec.ca.issuerRef names and its CA Secret, are
+	// read through the API reader of the manager.
 	if err := controller.SetupWithManager(mgr, controller.Options{
 		Client:                  mgr.GetClient(),
-		PKI:                     pki,
 		Scheme:                  scheme,
 		MemberReadyTimeout:      o.memberReadyTimeout,
 		MaxRecreates:            int32(o.maxRecreates),
 		SnapshotAgentImage:      o.snapshotAgentImage,
 		MaxConcurrentReconciles: o.maxConcurrentReconciles,
 		ReconciliationTimeout:   o.reconciliationTimeout,
+		SettledRequeue:          o.settledRequeue,
 	}); err != nil {
 		return err
 	}

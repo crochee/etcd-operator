@@ -16,6 +16,7 @@ func TestOptionsValidate(t *testing.T) {
 		maxRecreates:            3,
 		maxConcurrentReconciles: 4,
 		reconciliationTimeout:   5 * time.Minute,
+		settledRequeue:          30 * time.Second,
 	}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("valid options were refused: %v", err)
@@ -28,6 +29,11 @@ func TestOptionsValidate(t *testing.T) {
 		"zero concurrency":                func(o *options) { o.maxConcurrentReconciles = 0 },
 		"zero reconciliation timeout":     func(o *options) { o.reconciliationTimeout = 0 },
 		"negative reconciliation timeout": func(o *options) { o.reconciliationTimeout = -time.Second },
+		// The settled requeue is the alarm probe pace: a sub-second one would
+		// hammer etcd and the API server for nothing.
+		"sub-second settled requeue": func(o *options) { o.settledRequeue = 500 * time.Millisecond },
+		"zero settled requeue":       func(o *options) { o.settledRequeue = 0 },
+		"negative settled requeue":   func(o *options) { o.settledRequeue = -time.Second },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := valid
@@ -45,6 +51,7 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 		maxRecreates:            1,
 		maxConcurrentReconciles: 1,
 		reconciliationTimeout:   time.Nanosecond,
+		settledRequeue:          time.Second,
 	}
 	if err := smallest.validate(); err != nil {
 		t.Errorf("the smallest values are valid: %v", err)

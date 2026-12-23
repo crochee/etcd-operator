@@ -497,11 +497,12 @@ func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap 
 	if region == "" {
 		region = "us-east-1"
 	}
-	// The credentials and CA are read through the direct client: the cache
-	// of the manager does not watch Secrets.
+	// The credentials and the CA are the user's own Secrets: they carry no
+	// cluster label, sit in no cache scoped by it, and are read straight from
+	// the API server.
 	credentials := &corev1.Secret{}
 	key := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CredentialsSecret.Name}
-	if err := r.PKI.Get(ctx, key, credentials); err != nil {
+	if err := r.directReader().Get(ctx, key, credentials); err != nil {
 		return fmt.Errorf("reading the credentials Secret %s of EtcdSnapshot %s: %w", key, snap.Name, err)
 	}
 	accessKeyID := strings.TrimSpace(string(credentials.Data["accessKeyID"]))
@@ -513,7 +514,7 @@ func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap 
 	if s3.CACertSecret != nil {
 		caSecret := &corev1.Secret{}
 		caKey := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CACertSecret.Name}
-		if err := r.PKI.Get(ctx, caKey, caSecret); err != nil {
+		if err := r.directReader().Get(ctx, caKey, caSecret); err != nil {
 			return fmt.Errorf("reading the S3 CA Secret %s of EtcdSnapshot %s: %w", caKey, snap.Name, err)
 		}
 		caCert = caSecret.Data["ca.crt"]

@@ -11,13 +11,13 @@
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;patch
-// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;create;patch
-// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;create;patch;delete
+// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=patch
 
 package etcd
@@ -51,9 +51,10 @@ import (
 const (
 	// memberRequeue comes back after a change or while waiting for etcd.
 	memberRequeue = 5 * time.Second
-	// settledRequeue looks again at a settled cluster: certificate Secrets
-	// are read straight from the API server, where no watch sees a renewal.
-	settledRequeue = 30 * time.Second
+	// defaultSettledRequeue is how long a settled cluster waits for its next
+	// pass when Options.SettledRequeue is left out: the pace the NOSPACE and
+	// CORRUPT alarms are probed at too, etcd having no alarm push.
+	defaultSettledRequeue = 30 * time.Second
 	// retryDelay comes back after a failure nothing the operator does fixes.
 	retryDelay = time.Minute
 
@@ -111,11 +112,21 @@ type Options struct {
 	// APIReader reads straight from the API server, outside the cache of the
 	// manager. The operator uses it where a cached read does not see an object
 	// whose name it must converge or clean up: a collision with an object of
-	// another owner, or a Pod whose create raced. Left nil, Client is used.
+	// another owner, or a Pod whose create raced; for the PKI objects a user
+	// owns, which carry no cluster label; and before every irreversible
+	// decision on a PKI object, a delete, an adoption or a request to
+	// re-issue. Left nil, PKI is read through, and Client when that is left
+	// out too.
 	APIReader client.Reader
-	// PKI reads and writes the Secrets, the Issuers and the Certificates of
-	// an EtcdCluster straight to the API server: a manager embedding this
-	// operator may filter Secrets by another label.
+	// PKI reads the PKI objects the operator created and labelled for their
+	// EtcdCluster: the Issuers, the Certificates and the Secrets cert-manager
+	// issues for them. It writes every PKI object. It may be the client of the
+	// manager once its cache is scoped by CacheOptions: the operator's own PKI
+	// objects carry the cluster label, and a settled pass then asks the API
+	// server for nothing. The PKI objects a user owns are never read through
+	// it: see APIReader. A client that talks straight to the API server keeps
+	// every read a request, as a host that filters Secrets by another label
+	// may want. Left nil, Client is used.
 	PKI client.Client
 	// Scheme knows the types whose owner references the reconciler sets.
 	Scheme *runtime.Scheme
@@ -148,6 +159,16 @@ type Options struct {
 	// next pass carries on from there. Zero takes the default,
 	// defaultReconciliationTimeout.
 	ReconciliationTimeout time.Duration
+	// SettledRequeue is how long a pass that found nothing to do comes back:
+	// a Ready cluster, one scaled to zero, one being deleted that another
+	// finalizer holds, and a member whose Pod template cannot be rendered. It
+	// is also the pace certificate renewals and Client CA Secrets are noticed
+	// at. Zero takes the default, defaultSettledRequeue.
+	SettledRequeue time.Duration
+	// ClientCAs caches the Client CA Secrets of every namespace, listed again
+	// at most once per its TTL instead of once per pass. Nil, every pass
+	// lists the Secrets of the namespace of its cluster.
+	ClientCAs *clientCAStore
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
@@ -219,10 +240,15 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return p.run(ctx)
 }
 
-// directReader returns the reader that bypasses the cache of the manager.
+// directReader returns the reader that bypasses the cache of the manager:
+// what a user owns, and what an irreversible decision is about to act on,
+// are read through it.
 func (o *Options) directReader() client.Reader {
 	if o.APIReader != nil {
 		return o.APIReader
+	}
+	if o.PKI != nil {
+		return o.PKI
 	}
 	return o.Client
 }
@@ -271,7 +297,7 @@ func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key cl
 func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	members []*etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
 	if len(cluster.Finalizers) > 1 {
-		return ctrl.Result{RequeueAfter: settledRequeue}, nil
+		return ctrl.Result{RequeueAfter: r.settledRequeue()}, nil
 	}
 	if !slices.Contains(cluster.Finalizers, etcdv1alpha1.EtcdClusterFinalizer) {
 		return ctrl.Result{}, nil
@@ -289,13 +315,14 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	// reference by default, so nothing deletes them with the Certificates:
 	// they hold the private keys of an etcd cluster that is going, and go
 	// here. Only Secrets carrying the cluster's label are the cluster's: a
-	// user's Secret that merely shares the name is left alone. They are read
-	// and deleted straight through the PKI client, which does not cache
-	// Secrets.
+	// user's Secret that merely shares the name is left alone. Each is read
+	// straight from the API server before it goes, whatever the cache holds:
+	// a delete is not undone. The write itself goes through PKI like every
+	// write.
 	for _, suffix := range []string{caSuffix, caRotatingSuffix, adminSuffix} {
 		secret := &corev1.Secret{}
 		key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + suffix}
-		switch err := r.PKI.Get(ctx, key, secret); {
+		switch err := r.directReader().Get(ctx, key, secret); {
 		case apierrors.IsNotFound(err):
 			continue
 		case err != nil:
@@ -381,10 +408,11 @@ func failed(reason, format string, args ...any) stage {
 		message: fmt.Sprintf(format, args...), requeue: retryDelay}
 }
 
-// ready is a settled pass.
-func readyStage(format string, args ...any) stage {
+// readyStage is a settled pass: the cluster is Ready and comes back after the
+// settled requeue.
+func (r *EtcdClusterReconciler) readyStage(format string, args ...any) stage {
 	return stage{phase: etcdv1alpha1.EtcdClusterPhaseReady, reason: etcdv1alpha1.ReasonEtcdMembersReady,
-		message: fmt.Sprintf(format, args...), requeue: settledRequeue}
+		message: fmt.Sprintf(format, args...), requeue: r.settledRequeue()}
 }
 
 // stopped reports a pass that ended over an error of the cluster's objects:
@@ -536,6 +564,14 @@ func (r *EtcdClusterReconciler) maxRecreates() int32 {
 	return defaultMaxRecreates
 }
 
+// settledRequeue returns how long a settled pass comes back after.
+func (o *Options) settledRequeue() time.Duration {
+	if o.SettledRequeue > 0 {
+		return o.SettledRequeue
+	}
+	return defaultSettledRequeue
+}
+
 // controllerOptions is what the three controllers ask of controller-runtime:
 // the same concurrency and the same bound on a pass for each, an option left
 // unset taking its default.
@@ -555,10 +591,10 @@ func (o *Options) controllerOptions() controller.Options {
 
 // SetupWithManager registers the reconciler with its watches: the
 // EtcdClusters, their EtcdMembers (mapped by the cluster label), the Pods
-// and claims of the members (mapped by the cluster label), and the Secrets
-// labelled as client CAs. Different clusters reconcile in parallel,
-// Options.MaxConcurrentReconciles at a time; one cluster reconciles one pass
-// at a time, each pass bounded by Options.ReconciliationTimeout.
+// and claims of the members (mapped by the cluster label). Different clusters
+// reconcile in parallel, Options.MaxConcurrentReconciles at a time; one
+// cluster reconciles one pass at a time, each pass bounded by
+// Options.ReconciliationTimeout.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
 	return ctrl.NewControllerManagedBy(mgr).
