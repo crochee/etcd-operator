@@ -149,6 +149,34 @@ func TestDesiredMemberPodStateInvalidTemplate(t *testing.T) {
 	}
 }
 
+// The entry that reads nothing classifies an unrenderable template the same
+// way: the never-ready verdict branches on its error, so a template without
+// the etcd container and a template that sets a protected flag both come back
+// as an invalidTemplateError through it.
+func TestMemberTemplateHashInvalidTemplate(t *testing.T) {
+	cluster := testCluster()
+	member := testPodStateMember(cluster)
+	missing := testPodTemplate()
+	missing.Spec.Containers = nil
+	protected := testPodTemplate()
+	protected.Spec.Containers[0].Args = []string{"--name=events-0"}
+	for _, tc := range []struct {
+		name     string
+		template *corev1.PodTemplateSpec
+	}{
+		{"a template without the etcd container", missing},
+		{"a template that sets a protected flag", protected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := memberTemplateHash(cluster, member, tc.template)
+			var invalid *invalidTemplateError
+			if !errors.As(err, &invalid) {
+				t.Errorf("memberTemplateHash should answer an invalidTemplateError for %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
 // A missing trust bundle leaves the Pod hash computed from the template and
 // the Secrets alone, as the readers do.
 func TestDesiredMemberPodStateWithoutTrustBundle(t *testing.T) {
