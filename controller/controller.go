@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	"github.com/crochee/etcd-operator/internal/etcd"
 )
@@ -30,7 +31,10 @@ type Options struct {
 	// Recorder records the events of the EtcdClusters. Left nil, the
 	// manager's event recorder is used.
 	Recorder events.EventRecorder
-	// Dial opens the etcd protocol. Left nil, the client/v3 dialer is used.
+	// Dial opens the etcd protocol. Left nil, the client/v3 dialer is used
+	// behind a protocol client pool that the manager starts and stops: a
+	// client stays open for the next pass of the same endpoints and
+	// identity.
 	Dial etcd.DialFunc
 	// Now is the clock condition times count on; nil takes time.Now.
 	Now func() time.Time
@@ -57,7 +61,8 @@ type Options struct {
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
-// reconcilers and their watches on mgr.
+// reconcilers and their watches on mgr, and the protocol client pool behind
+// their dialer when opts.Dial is nil.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
@@ -74,9 +79,9 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if recorder == nil {
 		recorder = mgr.GetEventRecorder("etcd-operator")
 	}
-	dial := opts.Dial
-	if dial == nil {
-		dial = etcd.Dialer(zap.NewNop())
+	dial, err := dialer(opts.Dial, mgr)
+	if err != nil {
+		return err
 	}
 	reconciler := &etcd.EtcdClusterReconciler{Options: etcd.Options{
 		Client:                  opts.Client,
@@ -104,4 +109,24 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		return fmt.Errorf("registering the EtcdSnapshot controller: %w", err)
 	}
 	return nil
+}
+
+// runnableAdder is what the protocol client pool needs from the manager: to
+// be registered, so the manager starts and stops it with the controllers.
+type runnableAdder interface {
+	Add(manager.Runnable) error
+}
+
+// dialer returns the DialFunc the reconcilers use: the one the host
+// injected, as it is; left out, the operator's own dialer behind a protocol
+// client pool registered on mgr.
+func dialer(injected etcd.DialFunc, mgr runnableAdder) (etcd.DialFunc, error) {
+	if injected != nil {
+		return injected, nil
+	}
+	pool := etcd.NewClientPool(etcd.Dialer(zap.NewNop()), 0, 0)
+	if err := mgr.Add(pool); err != nil {
+		return nil, fmt.Errorf("registering the protocol client pool: %w", err)
+	}
+	return pool.Dial, nil
 }
