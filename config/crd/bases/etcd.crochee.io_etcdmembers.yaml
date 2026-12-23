@@ -9022,6 +9022,15 @@ spec:
                   Ready reports whether the member answers the etcd protocol. It is
                   stored even when false: the columns of kubectl read it.
                 type: boolean
+              readyTemplateHash:
+                description: |-
+                  ReadyTemplateHash is the hash of the Pod template the member was last
+                  observed answering the etcd protocol under, as its spec named it then.
+                  A member whose readyTemplateHash names another hash, or none, has not
+                  been Ready once since the Pod template in its spec was last set: its Pod
+                  does not come up on the template it was given, so the operator neither
+                  recreates nor replaces it, and the EtcdCluster reports MemberNeverReady.
+                type: string
               recreateCount:
                 description: |-
                   RecreateCount is how many times the operator restarted the member's Pod

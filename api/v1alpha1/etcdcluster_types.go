@@ -761,6 +761,15 @@ type EtcdMemberStatus struct {
 	// +optional
 	PeerURL string `json:"peerURL,omitempty"`
 
+	// ReadyTemplateHash is the hash of the Pod template the member was last
+	// observed answering the etcd protocol under, as its spec named it then.
+	// A member whose readyTemplateHash names another hash, or none, has not
+	// been Ready once since the Pod template in its spec was last set: its Pod
+	// does not come up on the template it was given, so the operator neither
+	// recreates nor replaces it, and the EtcdCluster reports MemberNeverReady.
+	// +optional
+	ReadyTemplateHash string `json:"readyTemplateHash,omitempty"`
+
 	// Conditions report the member: Ready says whether it answers the etcd
 	// protocol as a voter.
 	// +listType=map
