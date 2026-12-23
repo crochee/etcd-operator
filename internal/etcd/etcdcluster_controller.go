@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -51,6 +52,10 @@ import (
 const (
 	// memberRequeue comes back after a change or while waiting for etcd.
 	memberRequeue = 5 * time.Second
+	// unreachableRequeueMax is the longest a cluster etcd does not answer
+	// waits between two passes: the wait doubles with every unreachable pass
+	// in a row and stops there.
+	unreachableRequeueMax = 2 * time.Minute
 	// settledRequeue looks again at a settled cluster: certificate Secrets
 	// are read straight from the API server, where no watch sees a renewal.
 	settledRequeue = 30 * time.Second
@@ -155,17 +160,22 @@ type Options struct {
 // cluster, different clusters reconcile in parallel.
 type EtcdClusterReconciler struct {
 	Options
+	// unreachable is the backoff of the clusters etcd stopped answering; its
+	// zero value is ready.
+	unreachable unreachableBackoff
 }
 
 // Reconcile converges the EtcdCluster named in req. It is level-triggered: it
 // reads the EtcdCluster and its EtcdMembers, refreshes live state from etcd,
 // recomputes everything and writes only what differs. A deleted EtcdCluster
-// that is gone is a finished reconcile; one whose members are orphaned by a
-// cluster that no longer exists has their finalizers released.
+// that is gone is a finished reconcile that forgets the cluster; one whose
+// members are orphaned by a cluster that no longer exists has their
+// finalizers released.
 func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var cluster etcdv1alpha1.EtcdCluster
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.unreachable.forget(req.NamespacedName)
 			return ctrl.Result{}, r.releaseOrphanMembers(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, fmt.Errorf("reading EtcdCluster %s: %w", req.NamespacedName, err)
@@ -217,6 +227,46 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		now:        r.now(),
 	}
 	return p.run(ctx)
+}
+
+// unreachableBackoff remembers, per EtcdCluster, how many passes in a row
+// its member list did not come back from etcd: the wait of such a pass
+// doubles with every one of them, at most unreachableRequeueMax. It is a
+// requeue hint only — a Pod event wakes the cluster at once — and its zero
+// value is ready to use.
+type unreachableBackoff struct {
+	mu     sync.Mutex
+	misses map[client.ObjectKey]uint
+}
+
+// next counts one more unreachable pass of the cluster and returns how long
+// that pass waits before it comes back.
+func (b *unreachableBackoff) next(key client.ObjectKey) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.misses == nil {
+		b.misses = map[client.ObjectKey]uint{}
+	}
+	b.misses[key]++
+	wait := memberRequeue
+	// Doubling stops at the cap: every pass after it waits the same.
+	for range b.misses[key] - 1 {
+		if wait >= unreachableRequeueMax {
+			break
+		}
+		wait *= 2
+	}
+	return min(wait, unreachableRequeueMax)
+}
+
+// reset forgets the unreachable passes of a cluster etcd answered again.
+func (b *unreachableBackoff) reset(key client.ObjectKey) { b.forget(key) }
+
+// forget drops the cluster from the table: it no longer exists.
+func (b *unreachableBackoff) forget(key client.ObjectKey) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.misses, key)
 }
 
 // directReader returns the reader that bypasses the cache of the manager.
