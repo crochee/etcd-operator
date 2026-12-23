@@ -1,5 +1,6 @@
 ---
 status: accepted
+note: 「不带标签的 EtcdMember 不属于任何集群，operator 不读它」被 ADR 0016 收窄为「没有 controller ownerRef 的成员」；带 ownerRef 的成员被认领回来，标签由 operator 补上
 ---
 
 # EtcdMember 归属集群只认 `etcd.crochee.io/cluster` 标签；删除 `spec.cluster`
