@@ -53,11 +53,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 		}
 		if message != "" {
-			if acceptsEmptyCluster(p.cluster) {
-				return p.acceptEmptyCluster(ctx)
-			}
-			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
-				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+			return p.refuseRetainedData(ctx, message)
 		}
 	}
 	if s, err := p.prepare(ctx); err != nil || s != nil {
@@ -70,11 +66,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	p.refresh(ctx)
 	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
 		if message := p.retainedClusterIDMismatch(); message != "" {
-			if acceptsEmptyCluster(p.cluster) {
-				return p.acceptEmptyCluster(ctx)
-			}
-			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
-				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+			return p.refuseRetainedData(ctx, message)
 		}
 	}
 
@@ -138,6 +130,19 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		return p.finish(ctx, s, err)
 	}
 	return p.finish(ctx, readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
+}
+
+// refuseRetainedData is the one answer to a non-empty message from a
+// retained-data check: the user accepted an empty cluster, so the unusable
+// data is discarded, or the cluster reports RetainedDataUnavailable and the
+// pass stops. The two checks stay two calls: the cluster ID one needs live
+// etcd, and the claim one must refuse before etcd is reachable.
+func (p *pass) refuseRetainedData(ctx context.Context, message string) (ctrl.Result, error) {
+	if acceptsEmptyCluster(p.cluster) {
+		return p.acceptEmptyCluster(ctx)
+	}
+	return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+		etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
 }
 
 // prepare runs the PKI and object convergence of an unpaused pass and
