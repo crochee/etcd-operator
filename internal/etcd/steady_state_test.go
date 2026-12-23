@@ -93,6 +93,10 @@ func TestASettledFleetAsksTheAPIServerForNothing(t *testing.T) {
 	pool := NewClientPool(f.dial, 0, 0)
 	// What the manager asks the API server, seen at its transport.
 	requests := &requestCounter{}
+	// The passes are counted from before the manager starts: the controllers
+	// may have made their first passes by the time the manager's informers
+	// are synced.
+	started := readReconcileCounts(t)
 	startManagerWithCache(t, requests.wrap(testCfg), fleetCacheOptions(t, f.namespace), func(mgr ctrl.Manager) error {
 		if err := mgr.Add(pool); err != nil {
 			return fmt.Errorf("registering the protocol client pool: %w", err)
@@ -102,7 +106,6 @@ func TestASettledFleetAsksTheAPIServerForNothing(t *testing.T) {
 
 	// Settle: every cluster has had three passes and every member one, and
 	// nothing has been written for two settled periods.
-	started := readReconcileCounts(t)
 	var quietSince time.Time
 	var lastWrites int64 = -1
 	err := wait.PollUntilContextTimeout(t.Context(), 20*time.Millisecond, 3*barrierTimeout, true,

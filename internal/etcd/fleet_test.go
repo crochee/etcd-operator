@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/rest"
@@ -24,8 +26,19 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
+
+// fleetKinds is every kind a manager over a fleet has in its cache: the three
+// custom resources its controllers watch, and what a pass reads through its
+// client, the kinds CacheOptions scopes.
+var fleetKinds = []client.Object{
+	&etcdv1alpha1.EtcdCluster{}, &etcdv1alpha1.EtcdMember{}, &etcdv1alpha1.EtcdSnapshot{},
+	&corev1.Pod{}, &corev1.PersistentVolumeClaim{}, &corev1.ConfigMap{}, &corev1.Service{},
+	&policyv1.PodDisruptionBudget{}, &batchv1.Job{}, &corev1.Secret{},
+	&certmanagerv1.Certificate{}, &certmanagerv1.Issuer{},
+}
 
 // The fleet: settled EtcdClusters in one namespace, written with the renderers
 // of the operator the way the reconcilers leave them, each answering from a
@@ -454,7 +467,12 @@ func fleetCacheOptions(t *testing.T, namespace string) cache.Options {
 
 // startManagerWithCache runs a manager on cfg with cacheOptions until the
 // test ends, with the controllers register adds to it, and returns once the
-// cache is synced.
+// cache is synced and every kind of fleetKinds has its synced informer. The
+// controllers start their sources after it. A source that is still waiting
+// for its informer when the test ends reports the cancellation as a failure
+// to get it, and its WaitForSync may return that failure instead of ending:
+// an informer already synced leaves a source the milliseconds between its
+// start and the sync of its handler, instead of the time a list takes.
 func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Options,
 	register func(ctrl.Manager) error) ctrl.Manager {
 	t.Helper()
@@ -481,6 +499,14 @@ func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Op
 	})
 	if !mgr.GetCache().WaitForCacheSync(t.Context()) {
 		t.Fatal("the cache of the manager did not sync")
+	}
+	// WaitForCacheSync covers the informers that exist by then; the sources
+	// of the controllers are still creating theirs. Getting each kind's
+	// informer creates it and returns once it is synced.
+	for _, kind := range fleetKinds {
+		if _, err := mgr.GetCache().GetInformer(t.Context(), kind); err != nil {
+			t.Fatalf("syncing the informer of %T: %v", kind, err)
+		}
 	}
 	return mgr
 }
