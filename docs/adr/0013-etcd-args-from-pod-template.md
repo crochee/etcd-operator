@@ -39,12 +39,12 @@ note: ready-template-hash 注解被 ADR 0015 替换为 EtcdMember.status.readyTe
   等）一律放行，不按 etcd 版本做白名单校验。
 - **当前模板下从未 Ready 的成员不被重建或替换**：成员上的注解
   `etcd.crochee.io/ready-template-hash` 记录它最近一次应答 etcd 协议时、其 spec 模板叠加后的
-  hash。若成员当前 spec 模板的 hash 与该注解不符（或没有注解、或模板无法渲染），说明自上次
-  模板变更以来它从未 Ready 过；这类成员不进 recreate 阶梯，超过就绪超时并达到 `MaxRecreates`
-  也不会被重建 Pod 或替换成员，数据 claim 保持不动。超过就绪超时后集群报 `Ready=False`、
-  reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后，该成员取新模板并重启
-  Pod（手工成员取自己改后的模板），恢复 Ready 并清零 `recreateCount`；数据丢失、CORRUPT、
-  告警等其他替换路径不受影响。
+  hash（该注解已被 ADR 0015 替换为 `EtcdMember.status.readyTemplateHash`）。若成员当前 spec 模板的
+  hash 与该注解不符（或没有注解、或模板无法渲染），说明自上次模板变更以来它从未 Ready 过；这类
+  成员不进 recreate 阶梯，超过就绪超时并达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据
+  claim 保持不动。超过就绪超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名
+  成员。集群模板改成可用值后，该成员取新模板并重启 Pod（手工成员取自己改后的模板），恢复 Ready
+  并清零 `recreateCount`；数据丢失、CORRUPT、告警等其他替换路径不受影响。
 
 ## Considered Options
 
@@ -73,8 +73,8 @@ note: ready-template-hash 注解被 ADR 0015 替换为 EtcdMember.status.readyTe
 - 成员在当前模板下从未 Ready 时超过就绪超时后集群报 `MemberNeverReady`，该成员不被重建、
   不被替换、数据 claim 不动；代价是一个真正坏掉的成员会留在 etcd 配置中等待用户修正模板
   而不是被自动替换——这是为避免配置错误变成数据丢失的刻意取舍。修正模板后成员恢复 Ready。
-- 持久状态只多成员上的 `etcd.crochee.io/ready-template-hash` 注解；模板无法渲染时按从未
-  Ready 处理。
+- 持久状态只多成员上的 `etcd.crochee.io/ready-template-hash` 注解（该注解已被 ADR 0015 替换为
+  `EtcdMember.status.readyTemplateHash`）；模板无法渲染时按从未 Ready 处理。
 - 合并、拒绝清单、滚动顺序与 never-ready 护栏由 `internal/etcd` 的纯函数单测与 envtest 覆盖；
   kind e2e 用真实 etcd 证明额外 flag 能起来、未知 flag 不被替换且数据还在、改回可用值后恢复
   Ready。

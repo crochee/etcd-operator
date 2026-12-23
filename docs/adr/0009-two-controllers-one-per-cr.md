@@ -19,9 +19,10 @@ note: 协调协议被 ADR 0015 修订：restart-hash 与 restart-token 合并为
 两个 controller 通过 member 上的 annotation 协调，没有共享内存或锁：
 
 - `etcd.crochee.io/restart-hash`：cluster controller 在 quorum 预检后给**一个**成员设成目标
-  生效模板 hash；member controller 只在 annotation 等于自己算出的 hash 时才删旧 Pod。
+  生效模板 hash；member controller 只在 annotation 等于自己算出的 hash 时才删旧 Pod（该键已被
+  ADR 0015 替换为成员与 Pod 共用的 `etcd.crochee.io/restart`）。
 - `etcd.crochee.io/restart-token`：cluster controller 为 recreate 阶梯递增该 token；Pod 携带创建
-  时的 token，不匹配即删。
+  时的 token，不匹配即删（该键已被 ADR 0015 替换为成员与 Pod 共用的 `etcd.crochee.io/restart`）。
 - `etcd.crochee.io/removed-from-etcd`：cluster controller 做完 `MemberRemove`（或删集群时）置
   `true`；member controller 在此之前不删 Pod/claim（仍在 etcd 的成员的数据不删），之后删
   Pod/claim 并放行 finalizer。
