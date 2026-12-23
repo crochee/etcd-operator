@@ -499,6 +499,16 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   `make scale` at `SCALE_CLUSTERS=1000`, then `config/manager/deployment.yaml`
   resized by the arithmetic in its comments.
 
+- A test that starts a manager starts it through `startManagerWithCache`
+  (`internal/etcd/fleet_test.go`) and registers the controllers through
+  `etcd.SetupWithManager`: every watched kind's informer is synced and every
+  cache index is registered before it returns. A manager stopped while one of
+  its sources still waits for its informer fails at random: the source's
+  `WaitForSync` races the test's cancellation against the failure to get it.
+  Controller names are process-global, so such a manager is created with
+  `SkipNameValidation`. A number about what a pass costs comes from a counter
+  (the steady-state budget test, `make scale`), never from reading the code.
+
 ## Agent skills
 
 ### Issue tracker
