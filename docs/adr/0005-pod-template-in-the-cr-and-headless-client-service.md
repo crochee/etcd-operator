@@ -42,8 +42,9 @@ note: 模板渲染部分被 ADR 0008 替换：spec.podTemplate 是用户输入�
   成员跑的是哪份模板在 API 里都看不到；多一个对象、多一次读写，快照/回滚也无从对比。
 - **模板只放 `EtcdCluster.status`（考虑过的替代）**：期望模板可见，但 status 是观测结果，
   controller 还得把它当决策输入（roll/ensurePods 据此建 Pod），违背「status 观测字段不作为决策
-  输入」；且升级中途 status 里只有期望值，没有成员正在跑的旧值，读者分不清「集群要的」与
-  「成员正在用的」。放进 spec 后：集群 spec = 期望，成员 spec = 每个成员当前的模板。
+  输入」（唯一的例外是 ADR 0015 的 `EtcdMember.status.readyTemplateHash`：operator 自己的记忆，
+  不是观测字段）；且升级中途 status 里只有期望值，没有成员正在跑的旧值，读者分不清「集群要的」
+  与「成员正在用的」。放进 spec 后：集群 spec = 期望，成员 spec = 每个成员当前的模板。
 - **用户提供模板（`spec.podTemplate`，考虑的替代）**：字段位置相同，但把 etcd 的参数（TLS-only、
   探针、最小权限、身份注入、快照恢复 initContainer）与证书挂载交给用户就无法保证协议要求，
   升级语义也不再由 operator 定义；因此该字段由 controller 渲染并维持，不是用户输入。

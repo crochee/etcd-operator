@@ -25,15 +25,19 @@ _Avoid_: root password, admin key
 _Avoid_: Pod template ConfigMap, template in EtcdCluster status
 
 **Member Pod state**:
-一个成员 Pod 的期望状态：**Pod template** 的生效模板（用户模板叠加协议必需项与合并后的 etcd args），以及两个摘要——覆盖生效模板、成员证书 Secret 与信任包的 Pod hash，和只覆盖生效模板的 template hash；两个 controller 靠成员与 Pod 上的 annotation 就「Pod 是否已是该状态、成员是否曾在当前模板上 Ready」达成一致。证书未就绪与模板无效在 **Member Pod state** 中分类。
+一个成员 Pod 的期望状态：**Pod template** 的生效模板（用户模板叠加协议必需项与合并后的 etcd args），以及两个摘要——覆盖生效模板、成员证书 Secret 与信任包的 Pod hash，和只覆盖生效模板的 template hash。Pod 是否已过期看 Pod 上的 `etcd.crochee.io/pod-template-hash` 是否等于当前状态的 Pod hash，Pod 是否该重启看 **Restart token**，成员是否曾在当前模板上 Ready 看 `EtcdMember.status.readyTemplateHash`（见 **Never-ready member**）。证书未就绪与模板无效在 **Member Pod state** 中分类。
 _Avoid_: pod spec, member checksum, hash cache
+
+**Restart token**:
+成员与其 Pod 上同一个 annotation `etcd.crochee.io/restart`：cluster controller 一次只给一个成员写（roll、证书轮换、never-ready 交接写该成员期望的 Pod hash；recreate 阶梯写 `recreate-<n>`，n 超过成员 token 与运行中 Pod 已携带的编号，token 不复用），member controller 启动 Pod 时盖上成员当时的 token，Pod 上的 token 与成员不同即删 Pod。`etcd.crochee.io/removed-from-etcd`（授权删除成员数据）与 Pod 上的 `etcd.crochee.io/pod-template-hash`（过期检测）不属于它。
+_Avoid_: restart-hash, restart-token, recreate token
 
 **Protected etcd args**:
 `api/v1alpha1.EtcdProtectedArgs` 显式列出的 etcd flag：成员身份、数据目录、监听与广播地址、initial cluster 与 TLS 设置（`--name`、`--data-dir`、`--listen-peer-urls`、`--initial-cluster`、`--cert-file` 等 17 个）。用户 Pod 模板的 `etcd` 容器 `args` 命中清单（`--flag value`、`--flag=value` 或无值写法）时模板被永久拒绝：集群 `Ready=False`、reason `ProtectedFlag`、message 点名 flag；不改成员模板、不删 Pod、不动数据，不静默丢弃也不覆盖，没有逃生口（已叠加生效模板自带的 operator 受保护 flag 除外，保证幂等）。清单之外的 flag（`--feature-gates`、`--experimental-*`、`--quota-backend-bytes` 等）一律放行，不按 etcd 版本做白名单校验。
 _Avoid_: reserved flags, locked flags
 
 **Never-ready member**:
-在其 spec 当前 Pod 模板下从未应答过 etcd 协议的成员：成员注解 `etcd.crochee.io/ready-template-hash` 不指向当前模板叠加后的 hash，或没有注解、模板无法渲染。这类成员不进 recreate 阶梯，超过就绪超时、达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据 claim 保持不动；超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后它取新模板并重启 Pod（手工成员重启自己的模板），恢复 Ready 并使 `recreateCount` 清零；数据丢失、CORRUPT 告警等其他替换路径不受影响。
+在其 spec 当前 Pod 模板下从未应答过 etcd 协议的成员：`EtcdMember.status.readyTemplateHash` 不等于其 spec 模板叠加后的 template hash（含字段为空），或模板无法渲染。这份记忆随成员每轮一次的 status 写落盘。这类成员不进 recreate 阶梯，超过就绪超时、达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据 claim 保持不动；超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后它取新模板并重启 Pod（手工成员重启自己的模板），恢复 Ready 并使 `recreateCount` 清零；数据丢失、CORRUPT 告警等其他替换路径不受影响。
 _Avoid_: stuck member, bad member
 
 **Manual member**:
@@ -133,7 +137,7 @@ _Avoid_: disruption budget（泛称时）
 _Avoid_: suspended, frozen
 
 **Live refresh**:
-每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入。
+每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。
 _Avoid_: status cache, snapshot（指状态时）
 
 **Membership**:

@@ -25,7 +25,8 @@ etcd clusters that behave the way etcd's protocol requires:
   the admin certificate and the trust bundle stay cluster-level.
 - **`EtcdMember`** carries the member's persisted lifecycle state: `phase`,
   `recreateCount`, `memberID`, `state` (learner/voter), `ready`,
-  `peerURL` and conditions, and, in `spec.podTemplate`, the current template
+  `readyTemplateHash` (the template hash it last answered the etcd protocol
+  under), `peerURL` and conditions, and, in `spec.podTemplate`, the current template
   of its Pod (what the member distributes to its Pod). The operator creates
   `EtcdMember`s and is their only writer: users do not edit them. A user may create an `EtcdMember` by hand (no controller ownerRef to the cluster, carrying the `etcd.crochee.io/cluster` label) to join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
   rolled to the cluster's), is not counted against `spec.replicas` and is
@@ -90,14 +91,19 @@ every`, immediately when none exists; the tick name is
 `<cluster>-<member>-<unix seconds>`) and enforces per-member `retention`:
 excess scheduled snapshots are annotated `etcd.crochee.io/prune=true` before
 deletion; manual snapshots are never pruned. `Paused` and deletion skip the
-backup branch. Cluster and member controllers coordinate through annotations of the member:
-`etcd.crochee.io/restart-hash` lets one member at a time restart to the
-template hash the cluster controller chose, `etcd.crochee.io/restart-token`
-bumps a recreate, and `etcd.crochee.io/removed-from-etcd` says the member is
-out of etcd and its data may go. Every pass of the cluster controller
+backup branch. Cluster and member controllers coordinate through one token on
+the member and its Pod, `etcd.crochee.io/restart`: the cluster controller
+writes it on one member at a time (the Pod hash it wants that member's Pod
+built from, or `recreate-<n>` to recreate the Pod), the member controller
+stamps it on the Pod it starts and deletes a Pod that does not carry it;
+`etcd.crochee.io/pod-template-hash` on the Pod says what the Pod was built
+from, and `etcd.crochee.io/removed-from-etcd` says the member is out of etcd
+and its data may go. Every pass of the cluster controller
 refreshes live state from etcd first (`MemberList`, per-member `Status`,
 `AlarmList`, `AuthEnabled`, cluster ID); status observation fields are never
-decision inputs. Scaling adds one learner at a time and promotes it only when
+decision inputs, except a member's own `status.readyTemplateHash`: the
+operator's memory of the template the member last answered under, not an
+observation field. Scaling adds one learner at a time and promotes it only when
 etcd's own `MemberPromote` accepts it; scale-down removes the highest ordinal
 whose removal keeps quorum, moving the leader first; scaling to zero retains
 the last operator-managed member's `data` claim (owned by the `EtcdCluster`,
@@ -154,12 +160,12 @@ operator with `--etcd-operator=external`.
    gate → resume retained data (from zero: recreate the member named by
    `status.retainedDataClaim`, start its Pod on the retained claim without
    `MemberAddAsLearner`, then return the claim to the member once it is a
-   healthy voter) → scale up (next missing ordinal: PVC before
-   `MemberAddAsLearner`, Pod after it is listed; seed bootstrap uses
-   `--initial-cluster-state=new`) → scale down (highest ordinal that keeps
+   healthy voter) → scale down (highest ordinal that keeps
    quorum, leader moved first, `MemberRemove`, delete `EtcdMember`
    foreground; scaling to zero retains the last member's `data` claim to the
-   cluster and stops it without `MemberRemove`) → roll (a member whose spec template differs from the
+   cluster and stops it without `MemberRemove`) → scale up (next missing
+   ordinal: PVC before `MemberAddAsLearner`, Pod after it is listed; seed
+   bootstrap uses `--initial-cluster-state=new`) → roll (a member whose spec template differs from the
    cluster's desired one or whose Pod hash is stale: the member's spec takes
    the desired template first, then its Pod restarts, followers first,
    leader last; a member with an empty template is backfilled without a

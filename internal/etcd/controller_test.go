@@ -834,6 +834,182 @@ func TestArgChangeRollsMembersOneByOneLeadersLast(t *testing.T) {
 	}
 }
 
+// A roll moves one member at a time: the pass writes the Pod hash it wants on
+// the token of one member, the member controller restarts that Pod and leaves
+// the Pods of the other members alone.
+func TestRollRestartsOnlyTheAuthorizedMember(t *testing.T) {
+	h := newHarness(t)
+	cluster, members := h.readyCluster("east", 3)
+	uids := map[string]string{}
+	for i := range members {
+		pod := h.pod(&members[i])
+		if pod == nil {
+			t.Fatalf("member %s has no Pod", members[i].Name)
+		}
+		uids[members[i].Name] = string(pod.UID)
+	}
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	cluster.Spec.PodTemplate.Spec.Containers[0].Args = []string{"--quota-backend-bytes", "1024"}
+	cluster = h.reupdate(cluster)
+	h.counter.deletes = nil
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+
+	var deleted []string
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			deleted = append(deleted, d.name)
+		}
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("one pass should restart exactly one Pod, got %v", deleted)
+	}
+	restarted := h.storedMember(memberByName(t, h.members(cluster), deleted[0]))
+	if got, want := memberToken(restarted), h.podTemplateHashOf(cluster, restarted.Name, restarted.Spec.PodTemplate); got != want {
+		t.Errorf("the token of the restarted member should be the Pod hash the pass wants, got %q want %q", got, want)
+	}
+	pod := h.pod(restarted)
+	if pod == nil || pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != memberToken(restarted) {
+		t.Errorf("the restarted Pod should carry the token of its member, got %+v", pod)
+	}
+	for name, uid := range uids {
+		if name == deleted[0] {
+			continue
+		}
+		if pod := h.pod(memberByName(t, h.members(cluster), name)); pod == nil || string(pod.UID) != uid {
+			t.Errorf("the Pod of %s should not have been restarted, got %+v", name, pod)
+		}
+	}
+}
+
+// A member that already carries the token the roll wants is not asked again.
+// A Pod may carry the token of its member and still be built from another
+// hash than the pass computes: the pass keeps reporting the roll, and a pass
+// that reports what it reported before writes nothing, the token included.
+// The member is one a user created by hand: the roll of a member the operator
+// manages rewrites its template on every pass, the roll of a manual member
+// has the token as the only thing it could write.
+func TestRollDoesNotPatchAMemberThatAlreadyCarriesTheToken(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	ctx := context.Background()
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 4)
+	member := h.storedMember(manual)
+	pod := h.pod(member)
+	if pod == nil {
+		t.Fatalf("member %s has no Pod", member.Name)
+	}
+	// The Pod carries the token of its member, yet was built from another
+	// hash than the one the pass computes for the template of the member.
+	token := h.podTemplateHashOf(cluster, member.Name, member.Spec.PodTemplate)
+	base := member.DeepCopy()
+	requestToken(member, token)
+	if err := h.client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		t.Fatalf("writing the token of the member: %v", err)
+	}
+	podBase := pod.DeepCopy()
+	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdRestartAnnotation, token)
+	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdPodTemplateHashAnnotation, "another-template")
+	if err := h.client.Patch(ctx, pod, client.MergeFrom(podBase)); err != nil {
+		t.Fatalf("stamping the Pod with the token of its member: %v", err)
+	}
+	// The first pass reports the stale Pod as a roll in progress; the next
+	// one has nothing new to say.
+	h.reconcile(cluster)
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	if h.counter.writes != 0 {
+		t.Errorf("a member that already carries its token should not be patched again, made %d writes", h.counter.writes)
+	}
+	if got := memberToken(h.storedMember(member)); got != token {
+		t.Errorf("the token of the member should stay %q, got %q", token, got)
+	}
+}
+
+// A renewed certificate is not a template change: the Secrets the Pod mounts
+// change, so every member's Pod is out of date and is restarted one member at
+// a time, while the template hash each member last answered under stays what
+// it was.
+func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, members := h.readyCluster("east", 3)
+	templates := map[string]string{}
+	for i := range members {
+		stored := h.storedMember(&members[i])
+		hash, err := memberTemplateHash(cluster, stored, stored.Spec.PodTemplate)
+		if err != nil {
+			t.Fatalf("the Pod template of %s should render", stored.Name)
+		}
+		if !readyOnTemplate(stored, hash) {
+			t.Fatalf("the member %s should have answered on its template, got %q", stored.Name, stored.Status.ReadyTemplateHash)
+		}
+		templates[stored.Name] = hash
+	}
+	// cert-manager renews the peer certificate of every member.
+	for i := range members {
+		secret := &corev1.Secret{}
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: members[i].Name + peerSuffix}
+		if err := h.client.Get(ctx, key, secret); err != nil {
+			t.Fatalf("reading the peer Secret of %s: %v", members[i].Name, err)
+		}
+		base := secret.DeepCopy()
+		secret.Data["tls.crt"] = []byte("a renewed peer certificate of " + members[i].Name)
+		if err := h.client.Patch(ctx, secret, client.MergeFrom(base)); err != nil {
+			t.Fatalf("renewing the peer certificate of %s: %v", members[i].Name, err)
+		}
+	}
+	h.counter.deletes = nil
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	var deleted []string
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			deleted = append(deleted, d.name)
+		}
+	}
+	if len(deleted) != 1 {
+		t.Fatalf("a renewed certificate should restart one member per pass, got %v", deleted)
+	}
+	cluster, members = h.settle(cluster)
+	restarted := 0
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			restarted++
+		}
+	}
+	if restarted != 3 {
+		t.Errorf("every member should be restarted once for the renewed certificate, got %d Pod deletes", restarted)
+	}
+	for i := range members {
+		stored := h.storedMember(&members[i])
+		hash, err := memberTemplateHash(cluster, stored, stored.Spec.PodTemplate)
+		if err != nil {
+			t.Fatalf("the Pod template of %s should render", stored.Name)
+		}
+		if hash != templates[stored.Name] {
+			t.Errorf("a renewed certificate is not a template change: the template hash of %s should stay %q, got %q",
+				stored.Name, templates[stored.Name], hash)
+		}
+		if !readyOnTemplate(stored, hash) {
+			t.Errorf("the member %s should still be recorded as having answered on its template", stored.Name)
+		}
+		pod := h.pod(stored)
+		if pod == nil || pod.Annotations[etcdv1alpha1.EtcdPodTemplateHashAnnotation] !=
+			h.podTemplateHashOf(cluster, stored.Name, stored.Spec.PodTemplate) {
+			t.Errorf("the Pod of %s should be built from the renewed certificates, got %+v", stored.Name, pod)
+		}
+	}
+}
+
 // A template that tries to set a flag the operator owns is a permanent
 // failure: the cluster reports the stable reason naming the flag, and the
 // members, their Pods and their claims are left as they were.

@@ -66,29 +66,14 @@ const EtcdClientCAKey = "ca.crt"
 // finalizer.
 const EtcdMemberRemovedAnnotation = "etcd.crochee.io/removed-from-etcd"
 
-// EtcdMemberRestartHashAnnotation is the Pod template hash the EtcdCluster
-// controller lets a member be restarted to reach: the member controller
-// restarts the Pod of the member when it is not at the hash yet, and waits
-// while the annotation names another hash. It is how a roll or a renewed
-// certificate moves one member at a time.
-const EtcdMemberRestartHashAnnotation = "etcd.crochee.io/restart-hash"
-
-// EtcdMemberRestartAnnotation is the token of a recreate of the member's Pod:
-// the EtcdCluster controller advances it, and the member controller deletes a
-// Pod that does not carry the same token.
-const EtcdMemberRestartAnnotation = "etcd.crochee.io/restart-token"
-
-// EtcdMemberReadyTemplateHashAnnotation is the hash of the Pod template the
-// member was last observed answering the etcd protocol under, as its member
-// spec named it then. A member whose annotation names another hash, or none,
-// has not been Ready once since its template last changed: its Pod does not
-// come up on the template it was given, so the operator neither recreates nor
-// replaces the member.
-const EtcdMemberReadyTemplateHashAnnotation = "etcd.crochee.io/ready-template-hash"
-
-// EtcdPodRestartTokenAnnotation is on the Pod of a member: the value of the
-// restart annotation of its EtcdMember when the Pod was started.
-const EtcdPodRestartTokenAnnotation = "etcd.crochee.io/restart-token"
+// EtcdRestartAnnotation is the one token the two controllers coordinate
+// with, on the EtcdMember and on its Pod: the EtcdCluster controller writes
+// it on one member at a time — the Pod hash it wants the member's Pod to be
+// built from (a roll, a renewed certificate) or recreate-<n> (a recreate) —
+// and the member controller stamps it on the Pod it starts. A Pod whose token
+// is not the one its member carries is deleted and started again from the
+// member's spec.
+const EtcdRestartAnnotation = "etcd.crochee.io/restart"
 
 // EtcdPodTemplateHashAnnotation is on every member Pod: it identifies what the
 // Pod was made of when it started, the Pod template the operator rendered
@@ -767,6 +752,15 @@ type EtcdMemberStatus struct {
 	// PeerURL is where the other members reach this one.
 	// +optional
 	PeerURL string `json:"peerURL,omitempty"`
+
+	// ReadyTemplateHash is the hash of the Pod template the member was last
+	// observed answering the etcd protocol under, as its spec named it then.
+	// A member whose readyTemplateHash names another hash, or none, has not
+	// been Ready once since the Pod template in its spec was last set: its Pod
+	// does not come up on the template it was given, so the operator neither
+	// recreates nor replaces it, and the EtcdCluster reports MemberNeverReady.
+	// +optional
+	ReadyTemplateHash string `json:"readyTemplateHash,omitempty"`
 
 	// Conditions report the member: Ready says whether it answers the etcd
 	// protocol as a voter.

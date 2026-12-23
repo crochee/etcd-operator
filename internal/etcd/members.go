@@ -155,29 +155,19 @@ func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha
 	return nil
 }
 
-// bumpRestart advances the recreate token of the member: the member
-// controller deletes the Pod that carries the older token, and starts a new
-// one from the template and certificates of the pass.
-func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
+// requestRestart writes the token of the member: the member controller
+// deletes the Pod that does not carry it, and starts a new one from the
+// template and certificates of the pass. The cluster controller calls it for
+// one member at a time, after the quorum precheck, with the Pod hash it wants
+// the Pod built from or with the token of a recreate. A member that already
+// carries the token is not patched.
+func (p *pass) requestRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
 	base := member.DeepCopy()
-	requestRecreate(member, token)
-	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("asking for the Pod of EtcdMember %s to be recreated: %w", member.Name, err)
-	}
-	return nil
-}
-
-// authorizeRestart lets the member controller restart the Pod of the member
-// to reach hash: the cluster controller calls it for one member at a time,
-// after the quorum precheck.
-func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, hash string) error {
-	if restartAuthorized(member, hash) {
+	if !requestToken(member, token) {
 		return nil
 	}
-	base := member.DeepCopy()
-	authorizeRestartHash(member, hash)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("letting EtcdMember %s restart to the new template hash: %w", member.Name, err)
+		return fmt.Errorf("asking for the Pod of EtcdMember %s to be restarted: %w", member.Name, err)
 	}
 	return nil
 }
@@ -423,7 +413,7 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return true, stage{}, err
 		}
-		if err := p.bumpRestart(ctx, member, nextRecreateToken(member, desired.RecreateCount)); err != nil {
+		if err := p.requestRestart(ctx, member, nextRecreateToken(member, pod, desired.RecreateCount)); err != nil {
 			return true, stage{}, err
 		}
 		delete(p.pods, member.Name)
@@ -627,20 +617,20 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != member.UID {
 			continue
 		}
-		hash, hashErr := p.memberHash(ctx, member)
+		state, stateErr := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 		if isManualMember(member) {
 			// A manual member keeps the template its user gave it: its Pod is
 			// restarted when that template with the protocol overlaid, the
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
-			if hashErr != nil || member.Spec.PodTemplate == nil ||
-				!podBuiltFrom(pod, hash) {
+			if stateErr != nil || member.Spec.PodTemplate == nil ||
+				!podBuiltFrom(pod, state.PodHash) {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			hashErr != nil || !podBuiltFrom(pod, hash) {
+			stateErr != nil || !podBuiltFrom(pod, state.PodHash) {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -676,11 +666,11 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 	}
-	hash, err := p.memberHash(ctx, member)
+	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 	if err != nil {
 		return true, stage{}, err
 	}
-	if err := p.authorizeRestart(ctx, member, hash); err != nil {
+	if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
 		return true, stage{}, err
 	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
@@ -868,8 +858,10 @@ func defragmentOrder(listed []Member) []Member {
 }
 
 // syncMembers writes the observed status of every non-terminating member
-// when it differs. In a paused pass only the observed fields and the Ready
-// condition move; the phase and recreate count stay as they are.
+// when it differs: the observed fields, the Ready condition, and the hash of
+// the Pod template a member answered under when this pass observed it answer
+// on the template its spec names. In a paused pass only the observed fields
+// and the Ready condition move; the phase and recreate count stay as they are.
 func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 	for _, member := range p.membership.nonTerminating() {
 		if owner := foreignOwner(member, p.cluster); owner != nil {
@@ -931,14 +923,17 @@ func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
 				}
 			}
 		}
+		if p.membership.isLive() && listed && entry.Ready {
+			// The member answers from a Pod built from the template its spec
+			// names now: it answered under that template, and the memory of it
+			// goes with this status write.
+			if hash, answered := p.answeredOnTemplate(ctx, member); answered {
+				desired.ReadyTemplateHash = hash
+			}
+		}
 		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return err
-		}
-		if p.membership.isLive() && listed && entry.Ready {
-			if err := p.recordReadyTemplate(ctx, member); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -960,11 +955,11 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 			pod := &corev1.Pod{}
 			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
 			case err == nil:
-				hash, hashErr := p.memberPodHash(ctx, member, p.template)
-				if hashErr != nil {
-					return true, stage{}, hashErr
+				state, stateErr := p.podStateOf(ctx, member, p.template)
+				if stateErr != nil {
+					return true, stage{}, stateErr
 				}
-				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, hash) {
+				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, state.PodHash) {
 					continue
 				}
 			case !apierrors.IsNotFound(err):

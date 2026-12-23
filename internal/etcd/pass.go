@@ -53,11 +53,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 		}
 		if message != "" {
-			if acceptsEmptyCluster(p.cluster) {
-				return p.acceptEmptyCluster(ctx)
-			}
-			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
-				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+			return p.refuseRetainedData(ctx, message)
 		}
 	}
 	if s, err := p.prepare(ctx); err != nil || s != nil {
@@ -70,11 +66,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	p.refresh(ctx)
 	if p.cluster.Spec.Replicas > 0 && p.cluster.Status.RetainedDataClaim != "" {
 		if message := p.retainedClusterIDMismatch(); message != "" {
-			if acceptsEmptyCluster(p.cluster) {
-				return p.acceptEmptyCluster(ctx)
-			}
-			return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
-				etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
+			return p.refuseRetainedData(ctx, message)
 		}
 	}
 
@@ -138,6 +130,19 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		return p.finish(ctx, s, err)
 	}
 	return p.finish(ctx, readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
+}
+
+// refuseRetainedData is the one answer to a non-empty message from a
+// retained-data check: the user accepted an empty cluster, so the unusable
+// data is discarded, or the cluster reports RetainedDataUnavailable and the
+// pass stops. The two checks stay two calls: the cluster ID one needs live
+// etcd, and the claim one must refuse before etcd is reachable.
+func (p *pass) refuseRetainedData(ctx context.Context, message string) (ctrl.Result, error) {
+	if acceptsEmptyCluster(p.cluster) {
+		return p.acceptEmptyCluster(ctx)
+	}
+	return p.r.report(ctx, p.cluster, *p.status, p.block, failed(
+		etcdv1alpha1.ReasonEtcdRetainedDataUnavailable, "%s", message))
 }
 
 // prepare runs the PKI and object convergence of an unpaused pass and
@@ -263,21 +268,14 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
-// memberPodHash returns what a Pod of member built from template is annotated
-// with: the Pod hash of the desired Pod state of the member.
-func (p *pass) memberPodHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
-	template *corev1.PodTemplateSpec) (string, error) {
-	state, err := desiredMemberPodState(ctx, p.r.Client, p.r.PKI, p.cluster, member, template)
-	if err != nil {
-		return "", err
-	}
-	return state.PodHash, nil
-}
-
-// memberHash returns what a Pod built from the template in the spec of member
-// is annotated with.
-func (p *pass) memberHash(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, error) {
-	return p.memberPodHash(ctx, member, member.Spec.PodTemplate)
+// podStateOf returns the desired Pod state of member from template: the
+// effective template and its two hashes, the certificate Secrets and the
+// trust bundle read through the clients of the reconciler. It is the one
+// place the pass reads for a digest: a caller picks the hash it needs from
+// the state, and a caller that needs no Secret calls memberTemplateHash.
+func (p *pass) podStateOf(ctx context.Context, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (memberPodState, error) {
+	return desiredMemberPodState(ctx, p.r.Client, p.r.PKI, p.cluster, member, template)
 }
 
 // refresh queries live etcd through the membership module: the member list

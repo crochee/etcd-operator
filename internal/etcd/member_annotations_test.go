@@ -40,108 +40,95 @@ func TestMemberRemovedMarkTransition(t *testing.T) {
 	}
 }
 
-// The recreate token is advanced by the cluster controller and copied onto
-// the Pod at creation; a Pod carrying another token requests a recreate.
-func TestMemberRecreateTokenTransition(t *testing.T) {
+// The one token of a member and of its Pod: the cluster controller writes it
+// on the member, the member controller stamps it on the Pod it starts, and a
+// Pod that does not carry the token of its member is restarted. A roll writes
+// the Pod hash the pass wants on the same token a recreate writes on.
+func TestMemberTokenTransition(t *testing.T) {
 	member := &etcdv1alpha1.EtcdMember{}
 	pod := &corev1.Pod{}
-	if recreateToken(member) != "" {
-		t.Errorf("a member with no token should carry the empty token, got %q", recreateToken(member))
+	if memberToken(member) != "" {
+		t.Errorf("a member with no token should carry the empty token, got %q", memberToken(member))
 	}
-	if !requestRecreate(member, "recreate-1") {
-		t.Fatal("requesting a recreate should change the token once")
+	if !requestToken(member, "recreate-1") {
+		t.Fatal("writing a token should change the member once")
 	}
-	if got := recreateToken(member); got != "recreate-1" {
-		t.Errorf("token: want recreate-1, got %q", got)
+	if got := member.Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
+		t.Errorf("the member should carry its token under %s, got %q", etcdv1alpha1.EtcdRestartAnnotation, got)
 	}
-	if requestRecreate(member, "recreate-1") {
-		t.Error("requesting the same recreate token again should change nothing")
+	if requestToken(member, "recreate-1") {
+		t.Error("writing the same token again should change nothing")
 	}
-	if !recreateRequested(member, pod) {
-		t.Error("a Pod without the member's token should request a recreate")
+	if !restartRequested(member, pod) {
+		t.Error("a Pod without the token of its member should be restarted")
 	}
-	stampPodRecreateToken(pod, member)
-	if got := podRecreateToken(pod); got != "recreate-1" {
-		t.Errorf("the Pod should carry recreate-1, got %q", got)
+	stampPodToken(pod, member)
+	if got := pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
+		t.Errorf("the Pod should carry the token of its member under %s, got %q", etcdv1alpha1.EtcdRestartAnnotation, got)
 	}
-	if recreateRequested(member, pod) {
-		t.Error("a Pod carrying the member's token should not request a recreate")
+	if restartRequested(member, pod) {
+		t.Error("a Pod carrying the token of its member should not be restarted")
+	}
+	if !requestToken(member, "pod-hash-2") {
+		t.Fatal("a roll should write the Pod hash it wants on the same token")
+	}
+	if !restartRequested(member, pod) {
+		t.Error("a Pod carrying an older token than its member should be restarted")
 	}
 }
 
-// The token of a recreate never repeats one the member already carries: the
-// recreate budget starts over when the member is Ready again, the token of
-// its running Pod does not.
-func TestNextRecreateTokenNeverRepeatsTheOneTheMemberCarries(t *testing.T) {
+// One token is the whole restart protocol: a roll writes the Pod hash the
+// member's Pod must be built from, a recreate writes recreate-<n>, and a
+// token the member already carries is not written again. No second channel
+// survives beside it.
+func TestMemberTokenIsTheOnlyRestartChannel(t *testing.T) {
+	member := &etcdv1alpha1.EtcdMember{}
+	if !requestToken(member, "hash-1") {
+		t.Fatal("writing the Pod hash a roll wants should change the member once")
+	}
+	if !requestToken(member, "hash-2") {
+		t.Fatal("writing another Pod hash should change the token")
+	}
+	if got := memberToken(member); got != "hash-2" {
+		t.Errorf("token: want hash-2, got %q", got)
+	}
+	if requestToken(member, "hash-2") {
+		t.Error("writing the same Pod hash again should change nothing")
+	}
+	if len(member.Annotations) != 1 {
+		t.Errorf("the member should carry the token and nothing else, got %v", member.Annotations)
+	}
+}
+
+// The token of a recreate never repeats one the member or its running Pod
+// already carries: the budget starts over when the member is Ready again, and
+// a roll may have replaced the token of the member with a Pod hash since, so
+// the token of the Pod is what a reused number would go unnoticed by.
+func TestNextRecreateTokenNeverRepeatsAReusedToken(t *testing.T) {
 	for _, tc := range []struct {
-		name, current, want string
-		count               int32
+		name, member, pod, want string
+		count                   int32
 	}{
-		{"a member with no token", "", "recreate-1", 1},
-		{"the budget ahead of the token", "recreate-1", "recreate-3", 3},
-		{"the budget reset behind the token", "recreate-1", "recreate-2", 1},
-		{"a token that is not a recreate", "roll-7", "recreate-1", 1},
+		{"no token anywhere", "", "", "recreate-1", 1},
+		{"the budget ahead of both tokens", "recreate-1", "recreate-1", "recreate-3", 3},
+		{"the budget reset behind the token of the member", "recreate-1", "recreate-1", "recreate-2", 1},
+		{"the budget reset behind the token of the Pod", "pod-hash-7", "recreate-2", "recreate-3", 1},
+		{"the Pod ahead of the member", "recreate-1", "recreate-4", "recreate-5", 2},
+		{"a token that is not a recreate counts as zero", "pod-hash-7", "", "recreate-1", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			member := &etcdv1alpha1.EtcdMember{}
-			if tc.current != "" {
-				requestRecreate(member, tc.current)
+			if tc.member != "" {
+				requestToken(member, tc.member)
 			}
-			if got := nextRecreateToken(member, tc.count); got != tc.want {
+			pod := &corev1.Pod{}
+			if tc.pod != "" {
+				setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdRestartAnnotation, tc.pod)
+			}
+			if got := nextRecreateToken(member, pod, tc.count); got != tc.want {
 				t.Errorf("want %q, got %q", tc.want, got)
 			}
 		})
-	}
-}
-
-// The restart authorization names the Pod hash the member may restart to; it
-// is idempotent and independent of the recreate token.
-func TestMemberRestartHashTransition(t *testing.T) {
-	member := &etcdv1alpha1.EtcdMember{}
-	if restartHash(member) != "" {
-		t.Errorf("a member with no authorization should carry the empty hash, got %q", restartHash(member))
-	}
-	if !authorizeRestartHash(member, "hash-1") {
-		t.Fatal("authorizing a restart should change the hash once")
-	}
-	if got := restartHash(member); got != "hash-1" {
-		t.Errorf("restart hash: want hash-1, got %q", got)
-	}
-	if !restartAuthorized(member, "hash-1") || restartAuthorized(member, "hash-2") {
-		t.Error("the member should be authorized to restart to hash-1 and to no other hash")
-	}
-	if authorizeRestartHash(member, "hash-1") {
-		t.Error("authorizing the same hash again should change nothing")
-	}
-	if !authorizeRestartHash(member, "hash-2") {
-		t.Fatal("authorizing another hash should change it")
-	}
-	if got := restartHash(member); got != "hash-2" {
-		t.Errorf("restart hash: want hash-2, got %q", got)
-	}
-}
-
-// The ready template hash is recorded once per template and answers whether
-// the member came up on the template its spec names.
-func TestMemberReadyTemplateHashTransition(t *testing.T) {
-	member := &etcdv1alpha1.EtcdMember{}
-	if readyTemplateHash(member) != "" {
-		t.Errorf("a member with no record should carry the empty hash, got %q", readyTemplateHash(member))
-	}
-	if !recordReadyTemplateHash(member, "template-1") {
-		t.Fatal("recording the template hash should change it once")
-	}
-	if got := readyTemplateHash(member); got != "template-1" {
-		t.Errorf("ready template hash: want template-1, got %q", got)
-	}
-	if !readyOnTemplate(member, "template-1") || readyOnTemplate(member, "template-2") {
-		t.Error("the member should be Ready on template-1 and on no other template")
-	}
-	if recordReadyTemplateHash(member, "template-1") {
-		t.Error("recording the same template hash again should change nothing")
-	}
-	if got := readyTemplateHash(member); got != "template-1" {
-		t.Errorf("ready template hash after the second record: want template-1, got %q", got)
 	}
 }
 

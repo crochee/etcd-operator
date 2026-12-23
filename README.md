@@ -52,7 +52,9 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   objects and kubelet Pod status churn the controller cannot act on; a settled
   pass performs zero writes.
 - Every pass refreshes live etcd state first; status observation fields are
-  never decision inputs.
+  never decision inputs, except a member's own `status.readyTemplateHash`: the
+  operator's memory of the template the member last answered under, not an
+  observation field.
 - Promotion relies on etcd's own learner catch-up check.
 - Scale-down removes the highest ordinal whose removal keeps quorum; the leader
   is moved first. Scaling to zero (`spec.replicas: 0`) stops the last

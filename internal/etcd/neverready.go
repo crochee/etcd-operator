@@ -2,10 +2,8 @@ package etcd
 
 import (
 	"context"
-	"fmt"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -14,34 +12,26 @@ import (
 // template it was just given — a bad etcd flag, typically — must not enter
 // the recreate ladder, and must never be replaced for it: recreating the Pod
 // cannot fix the template, and replacing the member would delete its data.
-// The member's readiness is remembered as the template hash it last answered
-// under (EtcdMemberReadyTemplateHashAnnotation).
+// The readiness of the member is remembered in its status, as the template
+// hash it last answered under (EtcdMemberStatus.ReadyTemplateHash).
 
-// memberPodTemplateHash returns the hash of the Pod template in the spec of
-// the member as the member controller renders it: the template with what the
-// etcd protocol requires overlaid, without the Secrets and the trust bundle
-// its Pod mounts — a renewed certificate is not a template change. The second
-// result is false when the member has no template in its spec or the template
-// cannot be rendered: no Pod comes up on it.
-func memberPodTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) (string, bool) {
-	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
-	if err != nil {
-		return "", false
-	}
-	return hash, true
+// readyOnTemplate reports whether the member last answered the etcd protocol
+// under the Pod template hash: the status of the member names it.
+func readyOnTemplate(member *etcdv1alpha1.EtcdMember, hash string) bool {
+	return member.Status.ReadyTemplateHash == hash
 }
 
 // neverReadyOnTemplate reports whether the member has not answered the etcd
-// protocol once since the Pod template in its spec was last set: the
-// annotation names the template hash the member last answered under, and a
-// member whose annotation names another hash, or none, never came up on the
-// template it was given.
+// protocol once since the Pod template in its spec was last set: the status
+// names the template hash the member last answered under, and a member whose
+// status names another hash, or none, never came up on the template it was
+// given.
 func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
 	if member.Spec.PodTemplate == nil {
 		return false
 	}
-	hash, ok := memberPodTemplateHash(cluster, member)
-	if !ok {
+	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
+	if err != nil {
 		// A template that cannot be rendered starts no Pod: the member never
 		// comes up on it.
 		return true
@@ -49,38 +39,38 @@ func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha
 	return !readyOnTemplate(member, hash)
 }
 
-// recordReadyTemplate writes on the member the hash of the Pod template it
-// answered the etcd protocol under, when the annotation does not name it yet.
-// A member still answering from a Pod built from an earlier template — the
-// roll handed it a new template and its Pod has not restarted on it yet — is
-// left alone: the template it is Ready on is not the one its spec names.
-func (p *pass) recordReadyTemplate(ctx context.Context, member *etcdv1alpha1.EtcdMember) error {
-	hash, ok := memberPodTemplateHash(p.cluster, member)
-	if !ok {
-		return nil
+// answeredOnTemplate returns the hash of the Pod template in the spec of
+// member when this pass observed the member answer the etcd protocol under
+// it, and false otherwise. A member still answering from a Pod built from an
+// earlier template — the roll handed it a new template and its Pod has not
+// restarted on it yet — answers under the earlier one: the template it is
+// Ready on is not the one its spec names. Nothing is read from the API server
+// while the status of the member names the hash already or the member has no
+// Pod to answer from; the Secrets and the trust bundle are read for the one
+// member whose status lacks the hash, and both digests come from that one
+// state. The caller writes the hash it returns into the status of the member.
+func (p *pass) answeredOnTemplate(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, bool) {
+	hash, err := memberTemplateHash(p.cluster, member, member.Spec.PodTemplate)
+	if err != nil {
+		return "", false
 	}
 	if readyOnTemplate(member, hash) {
-		return nil
+		return "", false
 	}
 	pod := p.pods[member.Name]
 	if pod == nil || !pod.DeletionTimestamp.IsZero() {
-		return nil
+		return "", false
 	}
 	// The hash the Pod carries names the template, the Secrets and the trust
 	// bundle it was built from: only a Pod at the hash of the member's
 	// template now answers under that template.
-	if full, err := p.memberHash(ctx, member); err != nil ||
-		!podBuiltFrom(pod, full) {
+	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
+	if err != nil || !podBuiltFrom(pod, state.PodHash) {
 		// The Secrets are not issued yet or the Pod is still the old one: this
 		// pass observed nothing that makes the member Ready on its template.
-		return nil
+		return "", false
 	}
-	base := member.DeepCopy()
-	recordReadyTemplateHash(member, hash)
-	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("recording the template EtcdMember %s last answered on: %w", member.Name, err)
-	}
-	return nil
+	return state.TemplateHash, true
 }
 
 // rollNeverReady restarts a member that has not answered once on the Pod
@@ -103,13 +93,13 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
 			return true, stage{}, err
 		}
-		hash, err := p.memberHash(ctx, member)
+		state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 		if err != nil {
 			return true, stage{}, err
 		}
 		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
-			!podBuiltFrom(pod, hash) {
-			if err := p.authorizeRestart(ctx, member, hash); err != nil {
+			!podBuiltFrom(pod, state.PodHash) {
+			if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
 				return true, stage{}, err
 			}
 		}
@@ -118,16 +108,16 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 	}
 	// A manual member keeps the template its user gave it: when the user
 	// changed it, its Pod is restarted on that template.
-	hash, err := p.memberHash(ctx, member)
+	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 	if err != nil {
 		return true, stage{}, err
 	}
 	pod := p.pods[member.Name]
 	if pod == nil || !pod.DeletionTimestamp.IsZero() ||
-		podBuiltFrom(pod, hash) {
+		podBuiltFrom(pod, state.PodHash) {
 		return false, stage{}, nil
 	}
-	if err := p.authorizeRestart(ctx, member, hash); err != nil {
+	if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
 		return true, stage{}, err
 	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,

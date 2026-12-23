@@ -78,6 +78,7 @@ func TestMemberUpdatesForTheMemberController(t *testing.T) {
 	ready := old.DeepCopy()
 	ready.Status.Ready = true
 	ready.Status.Phase = etcdv1alpha1.EtcdMemberPhaseReady
+	ready.Status.ReadyTemplateHash = "the template the member answered on"
 	ready.Status.Conditions = []metav1.Condition{{Type: etcdv1alpha1.ConditionReady}}
 	if p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: ready}) {
 		t.Error("health-only status updates must not wake the member controller")
@@ -96,7 +97,7 @@ func TestMemberUpdatesForTheMemberController(t *testing.T) {
 	}
 
 	restarted := old.DeepCopy()
-	restarted.Annotations = map[string]string{etcdv1alpha1.EtcdMemberRestartAnnotation: "recreate-1"}
+	restarted.Annotations = map[string]string{etcdv1alpha1.EtcdRestartAnnotation: "recreate-1"}
 	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: restarted}) {
 		t.Error("an annotation change must wake the member controller")
 	}

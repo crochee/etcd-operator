@@ -168,6 +168,33 @@ func TestEtcdMemberStatusKeepsPhaseAndRecreateCount(t *testing.T) {
 	}
 }
 
+// The status of an EtcdMember remembers the hash of the Pod template it last
+// answered the etcd protocol under: it is written through the status
+// subresource and survives as written.
+func TestEtcdMemberStatusKeepsTheReadyTemplateHash(t *testing.T) {
+	c := newClient(t, nil)
+	ctx := context.Background()
+	namespace := newNamespace(t, c)
+	member := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: objectName(t), Namespace: namespace},
+	}
+	if err := c.Create(ctx, member); err != nil {
+		t.Fatalf("creating an EtcdMember: %v", err)
+	}
+	const hash = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+	member.Status.ReadyTemplateHash = hash
+	if err := c.Status().Update(ctx, member); err != nil {
+		t.Fatalf("setting the status: %v", err)
+	}
+	stored := &etcdv1alpha1.EtcdMember{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(member), stored); err != nil {
+		t.Fatalf("reading the status back: %v", err)
+	}
+	if stored.Status.ReadyTemplateHash != hash {
+		t.Errorf("readyTemplateHash should survive as written, got %q", stored.Status.ReadyTemplateHash)
+	}
+}
+
 // The status of an EtcdCluster carries where clients reach it; the spec of an
 // EtcdCluster carries the desired Pod template and the spec of an EtcdMember
 // the template the member hands to its Pod.

@@ -139,9 +139,6 @@ func TestDesiredMemberPodStateInvalidTemplate(t *testing.T) {
 	if !errors.As(err, &invalid) {
 		t.Fatalf("a template without the etcd container should be an invalidTemplateError, got %v", err)
 	}
-	if _, err := memberTemplateHash(cluster, member, missing); !errors.As(err, &invalid) {
-		t.Errorf("template hash should classify an invalid template too, got %v", err)
-	}
 
 	protected := testPodTemplate()
 	protected.Spec.Containers[0].Args = []string{"--name=events-0"}
@@ -149,6 +146,34 @@ func TestDesiredMemberPodStateInvalidTemplate(t *testing.T) {
 	var protectedErr *protectedArgError
 	if !errors.As(err, &invalid) || !errors.As(err, &protectedErr) {
 		t.Errorf("a protected flag should stay reachable through the invalidTemplateError, got %v", err)
+	}
+}
+
+// The entry that reads nothing classifies an unrenderable template the same
+// way: the never-ready verdict branches on its error, so a template without
+// the etcd container and a template that sets a protected flag both come back
+// as an invalidTemplateError through it.
+func TestMemberTemplateHashInvalidTemplate(t *testing.T) {
+	cluster := testCluster()
+	member := testPodStateMember(cluster)
+	missing := testPodTemplate()
+	missing.Spec.Containers = nil
+	protected := testPodTemplate()
+	protected.Spec.Containers[0].Args = []string{"--name=events-0"}
+	for _, tc := range []struct {
+		name     string
+		template *corev1.PodTemplateSpec
+	}{
+		{"a template without the etcd container", missing},
+		{"a template that sets a protected flag", protected},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := memberTemplateHash(cluster, member, tc.template)
+			var invalid *invalidTemplateError
+			if !errors.As(err, &invalid) {
+				t.Errorf("memberTemplateHash should answer an invalidTemplateError for %s, got %v", tc.name, err)
+			}
+		})
 	}
 }
 

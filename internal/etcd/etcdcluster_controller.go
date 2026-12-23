@@ -80,7 +80,6 @@ const (
 	eventMemberPromoted  = "MemberPromoted"
 	eventMemberRemoved   = "MemberRemoved"
 	eventMemberRestarted = "MemberRestarted"
-	eventMemberRecreated = "MemberRecreated"
 	eventMemberReplaced  = "MemberReplaced"
 	eventDataRetained    = "DataRetained"
 	eventDataRestored    = "DataRestored"
