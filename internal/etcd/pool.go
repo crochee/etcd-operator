@@ -88,6 +88,9 @@ type ClientPool struct {
 	inflight map[poolKey]*inflightDial
 	// stopped is set when Start returned: nothing is pooled from then on.
 	stopped bool
+	// registerErr is what registering the metrics on the registry of the
+	// process answered when the pool was built; Start returns it.
+	registerErr error
 }
 
 // poolKey is what a client answers for: its endpoints in sorted order and
@@ -133,13 +136,18 @@ func NewClientPool(dial DialFunc, idleTTL time.Duration, maxSize int) *ClientPoo
 	if maxSize <= 0 {
 		maxSize = defaultPoolMaxSize
 	}
+	// The metrics are registered with the first pool of the process, not in
+	// Start: a pool counts from its first dial, and a reader of the registry
+	// must not miss the counts of a pool that is never started. A refused
+	// registration is Start's to report: the pool itself works without it.
 	return &ClientPool{
-		dial:     dial,
-		idleTTL:  idleTTL,
-		maxSize:  maxSize,
-		entries:  map[poolKey]*poolEntry{},
-		idle:     &list.List{},
-		inflight: map[poolKey]*inflightDial{},
+		dial:        dial,
+		idleTTL:     idleTTL,
+		maxSize:     maxSize,
+		entries:     map[poolKey]*poolEntry{},
+		idle:        &list.List{},
+		inflight:    map[poolKey]*inflightDial{},
+		registerErr: registerPoolMetrics(),
 	}
 }
 
@@ -315,8 +323,8 @@ func (p *ClientPool) closeAll() {
 // done, and returns nil after closing every client left: the manager that
 // ran it is stopping, and so are the passes that hold the leases.
 func (p *ClientPool) Start(ctx context.Context) error {
-	if err := registerPoolMetrics(); err != nil {
-		return fmt.Errorf("registering the metrics of the protocol client pools: %w", err)
+	if p.registerErr != nil {
+		return fmt.Errorf("registering the metrics of the protocol client pools: %w", p.registerErr)
 	}
 	ticker := time.NewTicker(p.idleTTL / 3)
 	defer ticker.Stop()

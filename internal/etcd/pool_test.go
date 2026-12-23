@@ -802,6 +802,47 @@ func TestClientPoolPoolsTheOperatorsDialer(t *testing.T) {
 	stop()
 }
 
+// The metrics are in the registry as soon as the first pool exists, before
+// any pool starts: a pool counts from its first dial, and a reader of the
+// registry must not miss the dials of a pool that was never started. With
+// the registration in Start, a test that read the registry between the
+// construction and the Start of its own pool saw none of them.
+func TestPoolMetricsAreRegisteredBeforeAPoolStarts(t *testing.T) {
+	registry := prometheus.NewRegistry()
+	register := registerPoolMetrics
+	registerPoolMetrics = sync.OnceValue(func() error { return registerPoolMetricsOn(registry) })
+	t.Cleanup(func() { registerPoolMetrics = register })
+
+	// The counters are those of the whole process, so the test reads what
+	// this pool adds to them.
+	counts := func() map[string]float64 {
+		t.Helper()
+		families, err := registry.Gather()
+		if err != nil {
+			t.Fatalf("gathering the registry: %v", err)
+		}
+		sums := map[string]float64{}
+		for _, family := range families {
+			for _, sample := range family.GetMetric() {
+				sums[family.GetName()] += sample.GetCounter().GetValue() + sample.GetGauge().GetValue()
+			}
+		}
+		return sums
+	}
+	pool := NewClientPool((&countingDialer{}).dial, time.Hour, 0)
+	before := counts()
+	for _, name := range []string{poolHitsMetric, poolMissesMetric, poolEvictionsMetric, poolEntriesMetric} {
+		if _, there := before[name]; !there {
+			t.Errorf("%s should be in the registry as soon as a pool exists, before any pool starts", name)
+		}
+	}
+	releasePool(t, dialPool(t, pool, poolEndpoints("c-0"), poolIdentity("cert")))
+	after := counts()
+	if misses, entries := after[poolMissesMetric]-before[poolMissesMetric], after[poolEntriesMetric]-before[poolEntriesMetric]; misses != 1 || entries != 1 {
+		t.Errorf("a pool that never started should count its dial in the registry: 1 miss and 1 entry, got %v and %v", misses, entries)
+	}
+}
+
 // The pool counts its hits, misses and evictions, and the clients it
 // holds, in the controller-runtime registry.
 func TestClientPoolMetrics(t *testing.T) {
