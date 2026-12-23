@@ -25,8 +25,8 @@ var unreachableLadder = []time.Duration{
 }
 
 // The backoff counts the unreachable passes of every cluster on its own,
-// starting from its zero value; a pass etcd answers starts the count over,
-// and a cluster that is gone is forgotten.
+// starting from its zero value, and a cluster that is forgotten, etcd
+// having answered it again or it being gone, starts over.
 func TestUnreachableBackoffCountsPerCluster(t *testing.T) {
 	var backoff unreachableBackoff
 	east := client.ObjectKey{Namespace: "ns", Name: "east"}
@@ -40,20 +40,16 @@ func TestUnreachableBackoffCountsPerCluster(t *testing.T) {
 		t.Errorf("the unreachable passes of another cluster count on their own: its first pass should wait %v, got %v",
 			memberRequeue, got)
 	}
-	backoff.reset(east)
+	backoff.forget(east)
 	for pass, want := range unreachableLadder[:2] {
 		if got := backoff.next(east); got != want {
-			t.Errorf("after a pass etcd answered, unreachable pass %d should wait %v, got %v", pass+1, want, got)
+			t.Errorf("unreachable pass %d after the cluster was forgotten should wait %v, got %v", pass+1, want, got)
 		}
-	}
-	backoff.forget(east)
-	if got := backoff.next(east); got != memberRequeue {
-		t.Errorf("a cluster that is gone should start over: its next unreachable pass should wait %v, got %v", memberRequeue, got)
 	}
 }
 
 // Clusters reconcile in parallel: the wait of each cluster is exact while
-// the others are counted, reset and forgotten beside it. Meant to run under
+// the others are counted and forgotten beside it. Meant to run under
 // -race.
 func TestUnreachableBackoffIsSafeUnderConcurrentUse(t *testing.T) {
 	var backoff unreachableBackoff
@@ -71,10 +67,6 @@ func TestUnreachableBackoffIsSafeUnderConcurrentUse(t *testing.T) {
 			backoff.forget(key)
 			if got := backoff.next(key); got != memberRequeue {
 				t.Errorf("%s: a forgotten cluster should start over, got %v", key.Name, got)
-			}
-			backoff.reset(key)
-			if got := backoff.next(key); got != memberRequeue {
-				t.Errorf("%s: a cluster that answered should start over, got %v", key.Name, got)
 			}
 		}()
 	}

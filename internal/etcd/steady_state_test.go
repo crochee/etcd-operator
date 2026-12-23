@@ -87,9 +87,9 @@ func (c reconcileCounts) since(before reconcileCounts) reconcileCounts {
 // Ready clusters in one namespace, a settled requeue of a second, their
 // passes reading the PKI from the cache of the manager and dialing through a
 // protocol client pool: five settled periods go by with no GET and no write,
-// at most one LIST of the Client CA Secrets per period for the whole process,
-// no pass of the member or the snapshot controller, and no miss of the pool,
-// while every cluster kept its pass per period.
+// at most one LIST of the Client CA Secrets per period and namespace (one
+// namespace here), no pass of the member or the snapshot controller, and no
+// miss of the pool, while every cluster kept its pass per period.
 func TestASettledFleetAsksTheAPIServerForNothing(t *testing.T) {
 	const clusters, periods = 5, 5
 	const period = time.Second
@@ -152,7 +152,7 @@ func TestASettledFleetAsksTheAPIServerForNothing(t *testing.T) {
 			asked.gets, asked.writes)
 	}
 	if asked.lists > periods+1 {
-		t.Errorf("the Client CA Secrets should be listed at most once per period, %d periods: %d LISTs", periods, asked.lists)
+		t.Errorf("the Client CA Secrets of the namespace should be listed at most once per period, %d periods: %d LISTs", periods, asked.lists)
 	}
 	if passes["etcdmember"] != 0 || passes["etcdsnapshot"] != 0 {
 		t.Errorf("nothing should wake the member or the snapshot controller over a settled fleet, got %v", passes)

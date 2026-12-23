@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"fmt"
+	"time"
 
 	"go.uber.org/zap"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -11,10 +12,11 @@ import (
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
 // reconcilers on mgr with opts, and what the three share: the protocol client
 // pool behind their dialer when opts.Dial is nil, holding opts.MaxEtcdClients
-// clients, and the cache of the Client CA Secrets that spares a pass its
+// clients idle for two settled requeues where that is longer than the pool's
+// own default, and the cache of the Client CA Secrets that spares a pass its
 // list. Left out, PKI is the client, the API reader, the scheme and the
 // recorder are the manager's, the pool holds 4096 clients, and the Client CA
-// Secrets are listed again at most once per settled requeue.
+// Secrets of a namespace are listed again at most once per settled requeue.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
@@ -32,14 +34,14 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if options.Recorder == nil {
 		options.Recorder = mgr.GetEventRecorder("etcd-operator")
 	}
-	dial, err := dialer(options.Dial, mgr, options.MaxEtcdClients)
+	dial, err := pooledDialer(options.Dial, mgr, options.MaxEtcdClients, options.settledRequeue())
 	if err != nil {
 		return err
 	}
 	options.Dial = dial
 	if options.ClientCAs == nil {
-		// The Client CA Secrets are noticed at most one settled period late,
-		// the bound a pass listing them every time gave.
+		// A Client CA Secret is noticed within two settled periods: the list
+		// lives one, and a cluster's pass comes once per one.
 		options.ClientCAs = NewClientCAStore(options.settledRequeue(), options.Now)
 	}
 	reconciler := &EtcdClusterReconciler{Options: options}
@@ -63,17 +65,26 @@ type runnableAdder interface {
 	Add(manager.Runnable) error
 }
 
-// dialer returns the DialFunc the reconcilers use: the one the host
+// pooledDialer returns the DialFunc the reconcilers use: the one the host
 // injected, as it is; left out, the operator's own dialer behind a protocol
 // client pool of maxClients clients registered on mgr (zero takes the
-// default, defaultPoolMaxSize).
-func dialer(injected DialFunc, mgr runnableAdder, maxClients int) (DialFunc, error) {
+// default, defaultPoolMaxSize) that keeps a client idle for
+// poolIdleTTL(settledRequeue).
+func pooledDialer(injected DialFunc, mgr runnableAdder, maxClients int, settledRequeue time.Duration) (DialFunc, error) {
 	if injected != nil {
 		return injected, nil
 	}
-	pool := NewClientPool(Dialer(zap.NewNop()), 0, maxClients)
+	pool := NewClientPool(Dialer(zap.NewNop()), poolIdleTTL(settledRequeue), maxClients)
 	if err := mgr.Add(pool); err != nil {
 		return nil, fmt.Errorf("registering the protocol client pool: %w", err)
 	}
 	return pool.Dial, nil
+}
+
+// poolIdleTTL is how long the pool SetupWithManager builds keeps a client
+// idle: its default, or twice the settled requeue where that is longer. A
+// settled pass comes once per settled requeue, and a client swept before
+// the next one comes back through a handshake.
+func poolIdleTTL(settledRequeue time.Duration) time.Duration {
+	return max(defaultPoolIdleTTL, 2*settledRequeue)
 }

@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
@@ -40,6 +44,13 @@ func (c *poolClient) Close() error {
 // closeCount is how often the client was closed.
 func (c *poolClient) closeCount() int64 {
 	return c.closed.Load()
+}
+
+// fail makes the client answer the method with err.
+func (c *poolClient) fail(method string, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failures[method] = err
 }
 
 // countingDialer is the DialFunc the pools wrap in the tests: it counts
@@ -119,8 +130,9 @@ func releasePool(t *testing.T, protocol Protocol) {
 	}
 }
 
-// startPool runs the sweep of the pool until stop is called, from the test
-// or its cleanup, and fails the test when Start returns an error.
+// startPool starts the pool the way a manager does, registering the metrics
+// of the pools, and runs its sweep until stop is called, from the test or
+// its cleanup; it fails the test when Start returns an error.
 func startPool(t *testing.T, pool *ClientPool) (stop func()) {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -151,6 +163,32 @@ func poolEventually(t *testing.T, what string, cond func() bool) {
 	if err != nil {
 		t.Fatalf("waiting for %s: %v", what, err)
 	}
+}
+
+// pooled is how many clients the pool holds, leased and idle.
+func pooled(t *testing.T, pool *ClientPool) int {
+	t.Helper()
+	pool.mu.Lock()
+	defer pool.mu.Unlock()
+	return len(pool.entries)
+}
+
+// poolMetricNames are the names under which the pool metrics are gathered.
+var poolMetricNames = []string{poolHitsMetric, poolMissesMetric, poolEvictionsMetric, poolEntriesMetric}
+
+// gatheredMetricNames returns the names of the metric families the
+// controller-runtime registry gathers.
+func gatheredMetricNames(t *testing.T) []string {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	names := make([]string, 0, len(families))
+	for _, family := range families {
+		names = append(names, family.GetName())
+	}
+	return names
 }
 
 // poolMetricValues is what the four pool metrics read.
@@ -332,6 +370,52 @@ func TestClientPoolStartReturnsWhenStopped(t *testing.T) {
 	}
 }
 
+// The metrics of the pools reach the controller-runtime registry when a
+// pool starts: the second pool of a process finds them registered and
+// starts as well.
+func TestAClientPoolStartRegistersTheMetricsOnce(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for range 2 {
+		if err := NewClientPool((&countingDialer{}).dial, 0, 0).Start(ctx); err != nil {
+			t.Fatalf("starting a pool: %v", err)
+		}
+	}
+	for _, name := range poolMetricNames {
+		if !slices.Contains(gatheredMetricNames(t), name) {
+			t.Errorf("the registry of controller-runtime should gather %s once a pool started", name)
+		}
+	}
+}
+
+// A host that registered a metric of the same name keeps the pools of the
+// process from starting: Start answers the error the registration was
+// refused with, the first pool's as every later one's, where the
+// constructor used to panic.
+func TestAClientPoolAnswersAHostMetricOfTheSameName(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	// The registry of a host holding a metric of the name of the pools. The
+	// one registration of the process is aimed at it: what it refuses is
+	// what every pool's Start answers.
+	registry := prometheus.NewRegistry()
+	registry.MustRegister(prometheus.NewCounter(prometheus.CounterOpts{Name: poolHitsMetric, Help: "the count of the host"}))
+	var refused error
+	register := registerPoolMetrics
+	registerPoolMetrics = sync.OnceValue(func() error {
+		refused = registerPoolMetricsOn(registry)
+		return refused
+	})
+	t.Cleanup(func() { registerPoolMetrics = register })
+
+	for range 2 {
+		err := NewClientPool((&countingDialer{}).dial, 0, 0).Start(ctx)
+		if refused == nil || !errors.Is(err, refused) {
+			t.Errorf("starting a pool over a metric of the host should answer the refused registration %v, got %v", refused, err)
+		}
+	}
+}
+
 // At the cap, a new client takes the place of the least recently released
 // one, which is closed; a client in use is never evicted, so a new client
 // with no place to go is handed out on its own and closed by its caller.
@@ -504,6 +588,183 @@ func TestClientPoolLeasedProtocolReachesTheClient(t *testing.T) {
 	}
 }
 
+// A lease whose call ran into its deadline is not pooled again: the member
+// the client reaches may be gone without the connection having said so, and
+// the next pass handed the client would stall on it the same way. Once the
+// lease is released the pool holds nothing of it, the client is closed, and
+// the next dial goes through the dialer.
+func TestAClientThatLetACallRunOutOfTimeIsNotPooledAgain(t *testing.T) {
+	inner := &countingDialer{}
+	pool := NewClientPool(inner.dial, time.Hour, 0)
+	endpoints, identity := poolEndpoints("c-0"), poolIdentity("cert")
+
+	stalled := dialPool(t, pool, endpoints, identity)
+	client := inner.client(0)
+	client.fail("Alarms", context.DeadlineExceeded)
+	if _, err := stalled.Alarms(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("asking the alarms of a member that let the call run out of time: %v", err)
+	}
+	if held := pooled(t, pool); held != 1 {
+		t.Fatalf("a lease in use keeps its client in the pool: %d clients", held)
+	}
+
+	releasePool(t, stalled)
+	if closes := client.closeCount(); closes != 1 {
+		t.Fatalf("the client a call stalled on should be closed once its lease is released, closed %d times", closes)
+	}
+	if held := pooled(t, pool); held != 0 {
+		t.Fatalf("the pool should hold no client after a stalled lease, holds %d", held)
+	}
+
+	releasePool(t, dialPool(t, pool, endpoints, identity))
+	if dials := inner.dials.Load(); dials != 2 {
+		t.Fatalf("the dial after a stalled lease should dial again: %d dials in all, want two", dials)
+	}
+}
+
+// The deadline of a call reaches the lease as the error of the context or as
+// the status gRPC answers such a call with, wrapped by the client: either
+// one stalls the lease. Any other error is the business of the pass: a
+// learner not in sync, a user the cluster refuses, or a call the member
+// refuses, leaves the client pooled.
+func TestOnlyADeadlineStallsALease(t *testing.T) {
+	ctx := context.Background()
+	alarms := func(protocol Protocol) error {
+		_, err := protocol.Alarms(ctx)
+		return err
+	}
+	authEnabled := func(protocol Protocol) error {
+		_, err := protocol.AuthEnabled(ctx)
+		return err
+	}
+	promote := func(protocol Protocol) error { return protocol.Promote(ctx, 7) }
+	rootUser := func(protocol Protocol) error { return protocol.EnsureRootUser(ctx, "root") }
+	list := func(protocol Protocol) error {
+		_, _, err := protocol.Members(ctx)
+		return err
+	}
+	for _, tc := range []struct {
+		name   string
+		method string
+		err    error
+		call   func(Protocol) error
+		stalls bool
+	}{
+		{name: "the deadline of the context", method: "Alarms", err: context.DeadlineExceeded, call: alarms, stalls: true},
+		{name: "the status of gRPC", method: "AuthEnabled",
+			err:  fmt.Errorf("asking for the status of authentication: %w", status.Error(codes.DeadlineExceeded, "context deadline exceeded")),
+			call: authEnabled, stalls: true},
+		{name: "a learner not in sync", method: "Promote", err: ErrLearnerNotReady, call: promote},
+		{name: "a user the cluster refuses", method: "EnsureRootUser", err: rpctypes.ErrAuthFailed, call: rootUser},
+		{name: "a call the member refuses", method: "Members", err: rpctypes.ErrRequestTooLarge, call: list},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &countingDialer{}
+			pool := NewClientPool(inner.dial, time.Hour, 0)
+			endpoints, identity := poolEndpoints("c-0"), poolIdentity("cert")
+
+			protocol := dialPool(t, pool, endpoints, identity)
+			client := inner.client(0)
+			client.fail(tc.method, tc.err)
+			if err := tc.call(protocol); !errors.Is(err, tc.err) {
+				t.Fatalf("the call should answer the error it was given, got %v", err)
+			}
+			releasePool(t, protocol)
+			if closes := client.closeCount(); (closes == 1) != tc.stalls {
+				t.Fatalf("stalls %t: the client should be closed exactly then, closed %d times", tc.stalls, closes)
+			}
+			if held := pooled(t, pool); (held == 0) != tc.stalls {
+				t.Fatalf("stalls %t: the pool should hold no client exactly then, holds %d", tc.stalls, held)
+			}
+
+			releasePool(t, dialPool(t, pool, endpoints, identity))
+			if dials := inner.dials.Load(); (dials == 2) != tc.stalls {
+				t.Fatalf("stalls %t: exactly then the next dial dials again, %d dials in all", tc.stalls, dials)
+			}
+		})
+	}
+}
+
+// A lease that stalled while another held the same client stalls the client
+// for both: the client stays while a lease holds it, and goes, closed, when
+// the last lease is released.
+func TestAClientStalledUnderTwoLeasesGoesWithTheLastLease(t *testing.T) {
+	inner := &countingDialer{}
+	pool := NewClientPool(inner.dial, time.Hour, 0)
+	endpoints, identity := poolEndpoints("c-0"), poolIdentity("cert")
+
+	stalled := dialPool(t, pool, endpoints, identity)
+	held := dialPool(t, pool, endpoints, identity)
+	if inner.dials.Load() != 1 {
+		t.Fatalf("two leases of one key dialed %d times, want once", inner.dials.Load())
+	}
+	client := inner.client(0)
+	client.fail("Alarms", context.DeadlineExceeded)
+	if _, err := stalled.Alarms(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("asking the alarms: %v", err)
+	}
+	releasePool(t, stalled)
+	if closes := client.closeCount(); closes != 0 {
+		t.Fatalf("a client another lease still holds was closed %d times", closes)
+	}
+	if count := pooled(t, pool); count != 1 {
+		t.Fatalf("a client another lease still holds should stay pooled: %d clients", count)
+	}
+
+	releasePool(t, held)
+	if closes := client.closeCount(); closes != 1 {
+		t.Fatalf("the client a lease stalled on should be closed with the last lease, closed %d times", closes)
+	}
+	if count := pooled(t, pool); count != 0 {
+		t.Fatalf("the pool should hold no client once the last lease of a stalled one is released, holds %d", count)
+	}
+	releasePool(t, dialPool(t, pool, endpoints, identity))
+	if dials := inner.dials.Load(); dials != 2 {
+		t.Fatalf("the dial after the last lease should dial again: %d dials in all, want two", dials)
+	}
+}
+
+// A member that lets the Status asked of it run into its deadline stalls the
+// client dialed to it: the operator's own client reports the deadline, and
+// the pool closes the client instead of idling it for the next pass, which
+// dials it again. The client of the member that answered stays pooled. A
+// member accepts the connection of the client of the cluster beside the one
+// of its probe: clientv3 holds one per endpoint.
+func TestAMemberThatStallsItsProbeIsDialedAgain(t *testing.T) {
+	fake := startFakeEtcd(t)
+	fake.members[1].answering = true
+	fake.members[1].statusBlocks = true
+	pool := NewClientPool(Dialer(zap.NewNop()), time.Hour, 0)
+	stop := startPool(t, pool)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*memberStatusTimeout)
+	defer cancel()
+	listed := listThroughPool(t, ctx, pool, fake)
+	before := readPoolMetrics(t)
+
+	for pass := range 2 {
+		probed, _ := probeMembers(ctx, pool.Dial, fake.identity(), listed)
+		if !probed[0].Ready || probed[1].Ready {
+			t.Fatalf("pass %d: alpha should answer and beta should not: %+v", pass+1, probed)
+		}
+		// Each member accepted the connection of the client of the cluster
+		// too, which the pool keeps for both.
+		if connections := fake.members[1].handshakes(); connections != int64(pass+2) {
+			t.Errorf("pass %d: beta accepted %d connections, want %d: the client that stalled on it is dialed again", pass+1, connections, pass+2)
+		}
+		if connections := fake.members[0].handshakes(); connections != 2 {
+			t.Errorf("pass %d: alpha accepted %d connections, want 2: those of the client of the cluster and of its own, both kept", pass+1, connections)
+		}
+	}
+	if misses := readPoolMetrics(t).misses - before.misses; misses != 3 {
+		t.Errorf("two passes made %d dials, want three: the client of alpha once, of beta once per pass", int64(misses))
+	}
+	if entries := readPoolMetrics(t).entries - before.entries; entries != 1 {
+		t.Errorf("the pool should hold one client more than the client of the cluster: the one of alpha, and not the stalled one of beta, holds %d more",
+			int64(entries))
+	}
+	stop()
+}
+
 // The operator's own dialer goes through the pool the way the operator runs
 // it: the client the first pass dialed answers the second, and once the
 // sweep closed it the next pass dials again.
@@ -546,6 +807,7 @@ func TestClientPoolPoolsTheOperatorsDialer(t *testing.T) {
 func TestClientPoolMetrics(t *testing.T) {
 	inner := &countingDialer{}
 	pool := NewClientPool(inner.dial, 0, 1)
+	startPool(t, pool)
 	identity := poolIdentity("cert")
 
 	before := readPoolMetrics(t)
@@ -578,6 +840,7 @@ func TestClientPoolMetrics(t *testing.T) {
 func TestNewClientPoolTakesTheDefaultsForZeros(t *testing.T) {
 	inner := &countingDialer{}
 	pool := NewClientPool(inner.dial, 0, 0)
+	startPool(t, pool)
 	identity := poolIdentity("cert")
 
 	// A sweep just before the default TTL keeps the idle client; one just

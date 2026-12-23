@@ -176,18 +176,19 @@ func (r *EtcdClusterReconciler) readSecrets(ctx context.Context, cluster *etcdv1
 // its own users and roles. The Secrets carry no cluster label, so no cache of
 // the manager holds them: they are read straight from the API server, through
 // the store of the reconciler when it has one, which lists them again at most
-// once per settled requeue instead of once per pass.
+// once per settled requeue instead of once per pass. The namespace alone is
+// listed: an operator scoped to namespaces holds a Role in each of them,
+// and a List across every namespace is refused.
 func (r *EtcdClusterReconciler) clientCAs(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([][]byte, error) {
+	var cas [][]byte
+	var err error
 	if store := r.ClientCAs; store != nil {
-		cas, err := store.list(ctx, r.directReader(), cluster.Namespace)
-		if err != nil {
-			return nil, fmt.Errorf("listing the client CA Secrets of EtcdCluster %s: %w", cluster.Name, err)
-		}
-		return cas, nil
+		cas, err = store.list(ctx, r.directReader(), cluster.Namespace)
+	} else {
+		cas, err = listClientCAs(ctx, r.directReader(), cluster.Namespace)
 	}
-	entries, err := listClientCAs(ctx, r.directReader(), cluster.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("listing the client CA Secrets of EtcdCluster %s: %w", cluster.Name, err)
 	}
-	return pemsOf(entries, cluster.Namespace), nil
+	return cas, nil
 }
