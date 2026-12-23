@@ -121,6 +121,18 @@ type writeCounter struct {
 	funcs   interceptor.Funcs
 }
 
+// deletedPods returns the names of the Pods the counter recorded as deleted,
+// in the order they were deleted.
+func (w *writeCounter) deletedPods() []string {
+	var names []string
+	for _, d := range w.deletes {
+		if d.kind == "*v1.Pod" {
+			names = append(names, d.name)
+		}
+	}
+	return names
+}
+
 func newWriteCounter() *writeCounter {
 	w := &writeCounter{}
 	count := func(err error) error {

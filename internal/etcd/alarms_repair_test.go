@@ -322,12 +322,7 @@ func TestConsecutiveRecreateRequestsEachRecreateThePod(t *testing.T) {
 		if pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != memberToken(member) {
 			t.Errorf("attempt %d: the recreated Pod should carry the token of its member", attempt)
 		}
-		deleted := 0
-		for _, d := range h.counter.deletes {
-			if d.kind == "*v1.Pod" {
-				deleted++
-			}
-		}
+		deleted := len(h.counter.deletedPods())
 		if deleted != 1 {
 			t.Errorf("attempt %d: the request should delete the Pod once, got %d deletes", attempt, deleted)
 		}
@@ -435,12 +430,7 @@ func TestRecreateAfterARollTokenDoesNotReuseTheTokenOfTheRunningPod(t *testing.T
 	if pod == nil || pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != "recreate-2" {
 		t.Fatalf("the Pod should have been recreated for the token of its member, got %+v", pod)
 	}
-	deleted := 0
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			deleted++
-		}
-	}
+	deleted := len(h.counter.deletedPods())
 	if deleted != 1 {
 		t.Errorf("the token should have deleted the Pod once, got %d deletes", deleted)
 	}

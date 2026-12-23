@@ -239,10 +239,8 @@ func TestEmptyMemberTemplateIsAdoptedWithoutRestartingItsPod(t *testing.T) {
 	if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), adopted.Spec.PodTemplate) {
 		t.Fatalf("the member should be handed the template the cluster renders, got %+v", adopted.Spec.PodTemplate)
 	}
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			t.Errorf("a member whose Pod is already current should not be restarted, deleted %s", d.name)
-		}
+	if deleted := h.counter.deletedPods(); len(deleted) != 0 {
+		t.Errorf("a member whose Pod is already current should not be restarted, deleted %v", deleted)
 	}
 	if pod := h.pod(adopted); pod == nil {
 		t.Error("the Pod of the member should still be there")
@@ -661,12 +659,7 @@ func TestRollOnVersionChangeRestartsFollowersThenLeader(t *testing.T) {
 	cluster = h.reupdate(cluster)
 	h.settle(cluster)
 
-	var deleted []string
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			deleted = append(deleted, d.name)
-		}
-	}
+	deleted := h.counter.deletedPods()
 	if len(deleted) != 3 {
 		t.Fatalf("all 3 Pods should be restarted, got %v", deleted)
 	}
@@ -810,12 +803,7 @@ func TestArgChangeRollsMembersOneByOneLeadersLast(t *testing.T) {
 			t.Errorf("the operator's args should stay first in the Pod of %s, got %v", member.Name, args)
 		}
 	}
-	var deleted []string
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			deleted = append(deleted, d.name)
-		}
-	}
+	deleted := h.counter.deletedPods()
 	if len(deleted) != 3 {
 		t.Fatalf("all 3 Pods should be restarted once, got %v", deleted)
 	}
@@ -855,12 +843,7 @@ func TestRollRestartsOnlyTheAuthorizedMember(t *testing.T) {
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 
-	var deleted []string
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			deleted = append(deleted, d.name)
-		}
-	}
+	deleted := h.counter.deletedPods()
 	if len(deleted) != 1 {
 		t.Fatalf("one pass should restart exactly one Pod, got %v", deleted)
 	}
@@ -970,22 +953,12 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 	h.counter.deletes = nil
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	var deleted []string
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			deleted = append(deleted, d.name)
-		}
-	}
+	deleted := h.counter.deletedPods()
 	if len(deleted) != 1 {
 		t.Fatalf("a renewed certificate should restart one member per pass, got %v", deleted)
 	}
 	cluster, members = h.settle(cluster)
-	restarted := 0
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			restarted++
-		}
-	}
+	restarted := len(h.counter.deletedPods())
 	if restarted != 3 {
 		t.Errorf("every member should be restarted once for the renewed certificate, got %d Pod deletes", restarted)
 	}
@@ -1148,10 +1121,8 @@ func TestPausedStopsMutationsButRefreshesStatus(t *testing.T) {
 	if len(h.members(cluster)) != 3 {
 		t.Errorf("paused should not scale: got %d members", len(h.members(cluster)))
 	}
-	for _, d := range h.counter.deletes {
-		if d.kind == "*v1.Pod" {
-			t.Errorf("paused should not restart Pods, deleted %s", d.name)
-		}
+	if deleted := h.counter.deletedPods(); len(deleted) != 0 {
+		t.Errorf("paused should not restart Pods, deleted %v", deleted)
 	}
 	if ready := h.conditionOf(cluster, etcdv1alpha1.ConditionReady); ready == nil || ready.Status != metav1.ConditionTrue {
 		t.Errorf("paused should still report the observed Ready state, got %+v", ready)
@@ -1387,10 +1358,8 @@ func TestIncompatibleVersionLeavesMembersUntouchedAndReportsUpgradeBlocked(t *te
 					t.Errorf("member %s: the Pod should still be the one it was, got %q want %q", member.Name, got, want)
 				}
 			}
-			for _, d := range h.counter.deletes {
-				if d.kind == "*v1.Pod" {
-					t.Errorf("no Pod should be restarted while the upgrade is blocked, deleted %s", d.name)
-				}
+			if deleted := h.counter.deletedPods(); len(deleted) != 0 {
+				t.Errorf("no Pod should be restarted while the upgrade is blocked, deleted %v", deleted)
 			}
 			blocked := h.conditionOf(cluster, etcdv1alpha1.ConditionUpgradeBlocked)
 			if blocked == nil || blocked.Status != metav1.ConditionTrue || blocked.Reason != etcdv1alpha1.ReasonVersionIncompatible {
