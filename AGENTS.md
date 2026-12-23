@@ -31,7 +31,9 @@ etcd clusters that behave the way etcd's protocol requires:
   `EtcdMember`s and is their only writer: users do not edit them. A user may create an `EtcdMember` by hand (no controller ownerRef to the cluster, carrying the `etcd.crochee.io/cluster` label) to join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
   rolled to the cluster's), is not counted against `spec.replicas` and is
   never removed to scale down (see ADR 0006). The `etcd.crochee.io/cluster`
-  label names the cluster a member belongs to, the way every pass lists it;
+  label names the cluster a member belongs to, the way every pass lists it
+  and its Pod: through the index on the label that the cluster reconciler
+  registers on the cache of the manager (see ADR 0020);
   the controller ownerRef of a member the operator created is the stronger
   statement of the same, and the member controller puts a label that is gone
   or names another cluster back (see ADR 0016). A deleted member is removed
@@ -394,7 +396,9 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   operator reads through the manager cache needs `list;watch` (Secrets,
   Certificates and Issuers are read from the cache by the cluster label); a
   field the operator lists by goes into the CRD as a selectable field and
-  gets its index in `SetupWithManager`.
+  gets its index in `SetupWithManager`. The cluster label of the EtcdMembers
+  and Pods is the exception: its index is registered on the cache alone, and
+  the cache client is the only one that answers it (ADR 0020).
 - Spec, tickets, code and docs use the words of `GLOSSARY.md`; a term that
   settles is added there in the same change. A decision is an ADR in
   `docs/adr/`, one file per decision: `status`, the decision, the options
@@ -476,8 +480,10 @@ drift repair. Never assert API semantics on the fake client.
 - [ ] A second reconcile performs zero writes (asserted, not assumed).
 - [ ] A settled pass makes no request to the API server (asserted by the
       steady-state budget test, not assumed).
-- [ ] Every `MatchingFields` has its index on the manager cache and its
-      selectable field in the CRD.
+- [ ] Every `MatchingFields` has its index on the manager cache, and its
+      selectable field in the CRD wherever a client talking straight to the
+      API server must answer it too (the cluster label of EtcdMembers and
+      Pods is served by the cache alone, ADR 0020).
 - [ ] Every `return` in the diff is classified: done, requeue duration, transient error, or
       condition.
 - [ ] RBAC diff reviewed: no new `*`, no new cluster-scoped write without a reason.

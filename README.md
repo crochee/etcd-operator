@@ -146,6 +146,12 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   members: `MemberList`, one `Status` per member, `AlarmList` on the main
   connection and once per member, `AuthEnabled`) and no TLS handshake. Before,
   the same pass made 13 + 2m direct requests and 1 + m handshakes every 30s.
+  Its EtcdMembers and Pods are listed through the index on the cluster label
+  that the cluster reconciler registers on the cache, so a pass costs the
+  same whatever shares its namespace (see
+  `docs/adr/0020-etcdmembers-and-pods-listed-through-the-cluster-label-index.md`):
+  `make scale` measures a mean pass of 2.6 ms at 300 clusters and 2.5 ms at
+  1000, where the label scan measured 3.7 ms and 6.0 ms.
 - **Knobs.**
   - `--max-concurrent-reconciles`: how many objects each of the three
     controllers reconciles at once (default 4). One object always serializes
@@ -216,9 +222,12 @@ take one of two ways:
   objects are read from the API server on every pass, as before.
 
 Either way `SetupWithManager` registers the `EtcdSnapshot.spec.cluster` index
-on the manager cache (ADR 0017), the protocol client pool behind the dialer
-unless `Options.Dial` is set, and the process-wide Client CA list with the
-settled period as its freshness bound. The knobs of the
+on the manager cache (ADR 0017) and the cluster label index of the EtcdMembers
+and Pods (ADR 0020), the protocol client pool behind the dialer unless
+`Options.Dial` is set, and the process-wide Client CA list with the settled
+period as its freshness bound. The cluster label index is served by that
+cache alone: `Options.Client` is the manager's client, never one talking
+straight to the API server. The knobs of the
 [Scale and cost](#scale-and-cost) section are `controller.Options` fields with
 the same defaults as the flags: `MaxConcurrentReconciles`,
 `ReconciliationTimeout`, `SettledRequeue`.
