@@ -26,18 +26,11 @@ const (
 	listingListed
 )
 
-// memberObserver is what the membership module asks of a dialed etcd
-// protocol: the member list and the status probe that needs no quorum.
-type memberObserver interface {
-	Members(ctx context.Context) ([]Member, uint64, error)
-	MemberStatuses(ctx context.Context, known []Member) []Member
-}
-
 // membership owns the three membership views of one pass: the EtcdMembers of
 // the cluster, what etcd lists live, and the members of the status, together
-// with how live they are. It observes through a dialed protocol and is the
-// only place that joins the views, filters the members an action may touch
-// and mutates the views.
+// with how live they are. It observes live etcd — the member list, and each
+// member probed on its own — and is the only place that joins the views,
+// filters the members an action may touch and mutates the views.
 type membership struct {
 	cluster *etcdv1alpha1.EtcdCluster
 	members []*etcdv1alpha1.EtcdMember
@@ -247,11 +240,13 @@ func (m *membership) create(ctx context.Context, c client.Client, scheme *runtim
 
 // refresh observes live etcd through the protocol dialed on the client URLs
 // of the non-terminating members, and returns the open protocol for the pass
-// to use and close (nil when there was nothing to dial or the dial failed).
-// An answered member list replaces the listed and status views; a failed one
-// records the error and probes the members the status knows, so readiness
-// still moves without quorum.
-func (m *membership) refresh(ctx context.Context, dial DialFunc, identity Identity) Protocol {
+// to use and close (nil when there was nothing to dial or the dial failed)
+// with the alarms the members raised. An answered member list replaces the
+// listed and status views, and every listed member is probed on its own for
+// its status and its alarms; a failed one records the error and probes the
+// members the status knows the same way, so readiness still moves without
+// quorum.
+func (m *membership) refresh(ctx context.Context, dial DialFunc, identity Identity) (Protocol, []Alarm) {
 	m.live = false
 	m.liveErr = nil
 	m.liveClusterID = 0
@@ -261,23 +256,26 @@ func (m *membership) refresh(ctx context.Context, dial DialFunc, identity Identi
 		m.endpoints = append(m.endpoints, ClientURL(m.cluster, member.Name))
 	}
 	if len(m.endpoints) == 0 {
-		return nil
+		return nil, nil
 	}
 	protocol, err := dial(ctx, m.endpoints, identity)
 	if err != nil {
 		m.liveErr = err
-		return nil
+		return nil, nil
 	}
-	m.observe(ctx, protocol)
-	return protocol
+	return protocol, m.observe(ctx, protocol, dial, identity)
 }
 
-// observe refreshes the views from protocol: the member list when etcd
-// answers, or a probe of the members the status knows when it does not.
-func (m *membership) observe(ctx context.Context, protocol memberObserver) {
+// observe refreshes the views from the protocol dialed on the client URLs of
+// the members: the member list and the probes of the listed members when
+// etcd answers, or the probes of the members the status knows when it does
+// not. It returns the alarms the members raised: none when the list did not
+// answer, since nothing is remediated without a quorum.
+func (m *membership) observe(ctx context.Context, protocol Protocol, dial DialFunc, identity Identity) []Alarm {
 	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
 	defer cancel()
 	listed, clusterID, err := protocol.Members(protocolCtx)
+	var alarms []Alarm
 	if err != nil {
 		// No list to report: the members keep the names and IDs the last
 		// pass observed, and each known member is probed on its own because
@@ -289,15 +287,17 @@ func (m *membership) observe(ctx context.Context, protocol memberObserver) {
 			id, _ := strconv.ParseUint(member.MemberID, 10, 64) // a malformed ID only reads as not listed
 			known[i] = Member{ID: id, Name: member.Name, ClientURL: ClientURL(m.cluster, member.Name)}
 		}
-		for i, probed := range protocol.MemberStatuses(protocolCtx, known) {
-			m.status[i].Ready = probed.Ready
+		probed, _ := probeMembers(ctx, dial, identity, known)
+		for i := range probed {
+			m.status[i].Ready = probed[i].Ready
 		}
-		return
+		return nil
 	}
 	m.live = true
-	m.listed = listed
 	m.liveClusterID = clusterID
-	m.status = statusFromListed(m.cluster, m.members, listed)
+	m.listed, alarms = probeMembers(ctx, dial, identity, listed)
+	m.status = statusFromListed(m.cluster, m.members, m.listed)
+	return alarms
 }
 
 // statusFromListed reports what etcd lists as the members of the status,

@@ -81,22 +81,26 @@ spec:
           #   memory  391MiB resident for the operator itself (the manager
           #           cache of about 31000 objects, the queues, the metrics)
           #         + 567MiB for the 4000 clients of the protocol client pool,
-          #           one main client per cluster and one alarm client per
-          #           member (the pool holds 4096): measured at 281KiB for a
-          #           main client (three connections) and 100KiB for an alarm
-          #           client (one), 1000 x 281KiB + 3000 x 100KiB
+          #           one main client per cluster and one client per member,
+          #           which carries that member's Status and alarms (the pool
+          #           holds 4096 by default, -max-etcd-clients): measured at
+          #           281KiB for a main client (three connections) and 100KiB
+          #           for a member's client (one), 1000 x 281KiB + 3000 x 100KiB
           #         = 958MiB. The limit leaves half as much again for event
           #           storms, the transients of the first pass and what the
           #           run left out.
           #   cpu     0.2 core on average in that run, plus the etcd traffic
-          #           it faked: measured on a real client, a Status per member
-          #           costs 2-3ms of CPU (clientv3 opens a TLS connection for
-          #           each one) and the six other RPCs of a pass about 1.5ms,
-          #           so 33 passes/s x 3 members come to about 0.3 core more:
-          #           about 0.5 core. The limit lets the start-up burst, about
-          #           30 core-seconds for the 4000 dials (2-17ms of CPU each),
-          #           the cache fill and the first pass over 1000 clusters, use
-          #           two cores.
+          #           it faked: a settled pass is 2 + 2m RPCs over the warm
+          #           connections the pool keeps (MemberList and AuthStatus on
+          #           the main client, Status and AlarmList on each member's
+          #           own client), and no handshake. Measured on a real
+          #           client, the six RPCs of a pass that were not a Status
+          #           cost about 1.5ms, about 0.25ms each: the eight RPCs of a
+          #           three-member pass come to about 2ms, so 33 passes/s add
+          #           about 0.07 core: about 0.3 core. The limit lets the
+          #           start-up burst, about 30 core-seconds for the 4000 dials
+          #           (2-17ms of CPU each), the cache fill and the first pass
+          #           over 1000 clusters, use two cores.
           # The requests reserve what a fleet of about 400 clusters needs, so
           # a small cluster can schedule both replicas. A fleet near the
           # target raises them to its expected usage (1 CPU, 1Gi), or its

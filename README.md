@@ -61,13 +61,14 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 - Reconcile event filters drop status-only updates of the operator's own
   objects and kubelet Pod status churn the controller cannot act on; a settled
   pass performs zero writes and makes no request to the API server.
-- Every pass refreshes live etcd state first (`MemberList`, `Status` per
-  member, `AlarmList` on the main connection and then once per member in
-  parallel under 3s each, `AuthEnabled`, cluster ID) over connections the
-  protocol client pool keeps between passes; status observation fields are
-  never decision inputs, except a member's own `status.readyTemplateHash`: the
-  operator's memory of the template the member last answered under, not an
-  observation field.
+- Every pass refreshes live etcd state first (`MemberList`, `AuthEnabled` and
+  the cluster ID over the cluster's own client; per member, over a client
+  dialed to that member alone, `Status` then `AlarmList`, the members in
+  parallel under 3s each) over connections the protocol client pool keeps
+  between passes, so a settled pass makes no TLS handshake. Status
+  observation fields are never decision inputs, except a member's own
+  `status.readyTemplateHash`: the operator's memory of the template the
+  member last answered under, not an observation field.
 - Promotion relies on etcd's own learner catch-up check.
 - Scale-down removes the highest ordinal whose removal keeps quorum; the leader
   is moved first. Scaling to zero (`spec.replicas: 0`) stops the last
@@ -146,13 +147,16 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   the label-scoped cache and nothing is written. The steady-state budget test
   (`internal/etcd/steady_state_test.go`: 5 clusters over 5 periods of 1s)
   asserts it: no GET, no write, and at most one LIST per period for the whole
-  process. Per pass a cluster makes 3 + 2m etcd RPCs (m members:
-  `MemberList`, one `Status` per member, `AlarmList` on the main connection
-  and once per member, `AuthEnabled`) and m TLS handshakes: clientv3 opens a
-  connection for every `Status` and closes it, while the other RPCs ride the
-  connections the pool keeps. The one LIST is the Client CA Secrets, listed
-  at most once per settled period per process (`Options.ClientCAs`, a
-  `NewClientCAStore` whose TTL is the settled requeue). Before this work the
+  process. Per pass a cluster makes 2 + 2m etcd RPCs (m members:
+  `MemberList` and `AuthEnabled` on the client of the cluster, `Status` then
+  `AlarmList` on each member's own client) and no TLS handshake: every RPC
+  rides a connection the pool keeps between passes. clientv3's own `Status`
+  opens a connection per call (2-3ms of CPU each, 100 a second at 1000
+  clusters); the operator asks it on the connection dialed to the member,
+  which the probe of the member also asks for its alarms. The one LIST is
+  the Client CA Secrets, listed at most once per settled period per process
+  (`Options.ClientCAs`, a `NewClientCAStore` whose TTL is the settled
+  requeue). Before this work the
   pass of a three-member cluster made 32 GET + 1 LIST (19 Secrets, 10
   Certificates, 2 Issuers, the Client CA list and the legacy pod-template
   ConfigMap) and 9 handshakes every 30s: about 1100 requests and 300
@@ -193,6 +197,12 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     seeing a renewed certificate or a changed Client CA Secret; raising it
     trades slower alarm remediation for fewer etcd RPCs. Above 90s the pool
     sweeps the clients between two passes, so the handshake comes back.
+  - `--max-etcd-clients`: how many etcd clients the protocol client pool
+    holds open at once (default 4096). A cluster of m members holds m + 1:
+    its own client and one per member, which carries that member's `Status`
+    and `AlarmList`. Past the cap the client released longest ago is closed
+    and dialed again on its next pass, a handshake; raise it with the memory
+    limit, since every real client costs about 100KiB.
   - `--reconciliation-timeout`: the deadline of one pass (default 5m, above
     the 2m bound of one S3 delete). A pass still running when it is over
     returns an error and is retried by the workqueue from what it kept;
@@ -205,17 +215,19 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     on the leader only. The Deployment turns it on.
 - **Fixed bounds.** The protocol client pool keeps one etcd client per
   endpoints + identity (a renewed certificate or a rotated CA is another
-  client), closes a client after 90s idle and holds at most 4096, evicting
-  the least recently released. A three-member cluster holds four: the client
-  its pass is dialed with and one per member for the alarm probe, so the cap
-  stands for 1024 three-member clusters, or 682 of five members (six each);
-  past it, an evicted client is dialed again on its next pass. Measured on a
-  real client against a fake etcd, with the fake in another process: an
-  entry of one endpoint costs about 100KiB of resident memory (one
-  connection, 5 goroutines), the client of a three-member cluster about
-  281KiB (one connection per endpoint under clientv3's round robin, 9
-  goroutines); the 4000 of 1000 clusters come to about 567MiB. Alarm probes
-  run per member in parallel under 3s each. A pass whose live `MemberList`
+  client), closes a client after 90s idle and holds at most
+  `--max-etcd-clients` (4096), evicting the least recently released. A
+  three-member cluster holds four: the client its pass is dialed with and
+  one per member, which carries that member's `Status` and `AlarmList`, so
+  the default cap stands for 1024 three-member clusters, or 682 of five
+  members (six each); past it, an evicted client is dialed again on its
+  next pass. Measured on a real client against a fake etcd, with the fake in
+  another process: an entry of one endpoint costs about 100KiB of resident
+  memory (one connection, 5 goroutines), the client of a three-member
+  cluster about 281KiB (one connection per endpoint under clientv3's round
+  robin, 9 goroutines); the 4000 of 1000 clusters come to about 567MiB. The
+  probes of the members run in parallel, 3s for the status of each and 3s
+  for its alarms. A pass whose live `MemberList`
   did not come back backs off 5s → 10s → … → 2m, a paused pass or a cluster
   still forming included, and the next pass `MemberList` answers resets it;
   a cluster with a dead member but a live `MemberList` keeps the 5s requeue.
@@ -230,17 +242,21 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 - **Capacity.** `config/manager/deployment.yaml` is sized from the
   1000-cluster run and the client costs above, with the arithmetic in its
   comments: 391MiB of operator plus 567MiB of etcd clients gives a limit of
-  1536Mi with `GOMEMLIMIT=1280MiB`; the 0.2 core of the run plus the CPU of
-  the etcd traffic it faked, mostly the `Status` handshakes, comes to about
-  half a core and gives a limit of 2. The requests reserve what about 400
-  clusters need (512Mi, 250m CPU) so a small cluster can schedule both
-  replicas; a fleet near the target raises them to its expected usage (1Gi,
-  1 CPU). It passes `-max-concurrent-reconciles=4` and `-warm-standby`.
-  A smaller fleet can lower the requests and the limits.
-- **What to watch.** `etcd_operator_client_pool_entries` near 4096 or a rising
+  1536Mi with `GOMEMLIMIT=1280MiB`; the 0.2 core of the run plus the etcd
+  RPCs it faked (about 0.25ms each over the warm connections, eight in a
+  pass of three members) comes to about 0.3 core and gives a limit of 2.
+  The requests reserve what about 400 clusters need (512Mi, 250m CPU) so a
+  small cluster can schedule both replicas; a fleet near the target raises
+  them to its expected usage (1Gi, 1 CPU). It passes
+  `-max-concurrent-reconciles=4` and `-warm-standby`, and leaves the pool at
+  its default cap (`--max-etcd-clients`). A smaller fleet can lower the
+  requests and the limits.
+- **What to watch.** `etcd_operator_client_pool_entries` near
+  `--max-etcd-clients` (4096) or a rising
   `etcd_operator_client_pool_evictions_total`: the cap is reached, split by
-  `--namespace`. `etcd_operator_client_pool_misses_total`: flat once the
-  fleet is settled (a miss follows a certificate renewal or a CA rotation).
+  `--namespace` or raise the cap together with the memory limit.
+  `etcd_operator_client_pool_misses_total`: flat once the fleet is settled
+  (a miss follows a certificate renewal or a CA rotation).
   `controller_runtime_reconcile_time_seconds` near the reconciliation
   timeout: passes are being cut off. `workqueue_depth{controller}` that
   stays above zero: workers are held by slow passes and healthy objects
@@ -306,7 +322,7 @@ choose: controller-runtime's manager option `EnableWarmup`, which the
 standalone binary passes for `-warm-standby`. The knobs of the
 [Scale and cost](#scale-and-cost) section are `controller.Options` fields with
 the same defaults as the flags: `MaxConcurrentReconciles`,
-`ReconciliationTimeout`, `SettledRequeue`.
+`ReconciliationTimeout`, `SettledRequeue`, `MaxEtcdClients`.
 
 `kcm` imports `github.com/crochee/etcd-operator/api/v1alpha1` and
 `github.com/crochee/etcd-operator/controller`, registers the scheme and calls

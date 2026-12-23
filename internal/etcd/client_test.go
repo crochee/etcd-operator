@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +89,27 @@ type fakeMember struct {
 	// statusBlocks makes Status wait for the context to end, standing for a
 	// member restarting and not answering yet.
 	statusBlocks bool
+	// accepted counts the connections the member accepted: each one is a TLS
+	// handshake a client made.
+	accepted atomic.Int64
+}
+
+// handshakes is how many connections clients opened to the member.
+func (m *fakeMember) handshakes() int64 { return m.accepted.Load() }
+
+// handshakesListener counts the connections accepted on the listener under
+// it: gRPC opens one per connection a client dials.
+type handshakesListener struct {
+	net.Listener
+	accepted *atomic.Int64
+}
+
+func (l *handshakesListener) Accept() (net.Conn, error) {
+	conn, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted.Add(1)
+	}
+	return conn, err
 }
 
 // fakeEtcd is a fake etcd of two members: the first answers and leads, the
@@ -142,7 +164,7 @@ func (m *fakeMember) serve(t *testing.T, serverTLS *tls.Config) string {
 	pb.RegisterAuthServer(server, m)
 	pb.RegisterMaintenanceServer(server, m)
 	pb.RegisterKVServer(server, m)
-	go func() { _ = server.Serve(listener) }() // Serve ends when the cleanup stops the server
+	go func() { _ = server.Serve(&handshakesListener{Listener: listener, accepted: &m.accepted}) }() // Serve ends when the cleanup stops the server
 	t.Cleanup(server.Stop)
 	return m.url
 }
@@ -158,6 +180,7 @@ func (m *fakeMember) record(name string) { m.cluster.record(name) }
 
 // MemberList lists what the cluster holds, whichever member is asked.
 func (m *fakeMember) MemberList(context.Context, *pb.MemberListRequest) (*pb.MemberListResponse, error) {
+	m.record("MemberList")
 	m.cluster.mu.Lock()
 	defer m.cluster.mu.Unlock()
 	return &pb.MemberListResponse{Header: m.header(), Members: slices.Clone(m.cluster.members)}, nil
@@ -437,33 +460,50 @@ func (f *fakeEtcd) identity() Identity {
 	return Identity{CA: f.material.caPEM, Certificate: f.material.certPEM, Key: f.material.keyPEM}
 }
 
-// TestOneSlowMemberStatusDoesNotStarveTheOthers proves that a member that
-// does not answer its Status (a restarting member) only marks itself not
-// ready: it cannot spend the context budget of the members asked after it.
+// A member that does not answer its Status (a restarting member) only marks
+// itself not ready and only costs the probe its own timeout: the member
+// asked beside it gets its status, and the probe ends at that timeout.
 func TestOneSlowMemberStatusDoesNotStarveTheOthers(t *testing.T) {
 	fake := startFakeEtcd(t)
 	fake.members[1].answering = true
 	fake.members[1].statusBlocks = true
-	protocol := dialFake(t, fake, fake.endpoints)
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	pool := NewClientPool(Dialer(zap.NewNop()), time.Hour, 0)
+	stop := startPool(t, pool)
+	ctx := protocolContext(t)
+	listed := listThroughPool(t, ctx, pool, fake)
+
 	started := time.Now()
-	members, _, err := protocol.Members(ctx)
-	if err != nil {
-		t.Fatalf("listing the members: %v", err)
+	probed, alarms := probeMembers(ctx, pool.Dial, fake.identity(), listed)
+	elapsed := time.Since(started)
+	if elapsed > memberStatusTimeout+2*time.Second {
+		t.Errorf("the probe took %s: a stalled member spent the budget of the other (limit %s)", elapsed, memberStatusTimeout)
 	}
-	if elapsed := time.Since(started); elapsed > memberStatusTimeout+2*time.Second {
-		t.Errorf("Members took %s: a stalled member spent the budget of the others (limit %s)", elapsed, memberStatusTimeout)
+	if len(probed) != 2 {
+		t.Fatalf("expected 2 members, got %d", len(probed))
 	}
-	if len(members) != 2 {
-		t.Fatalf("expected 2 members, got %d", len(members))
+	if !probed[0].Ready || probed[0].RaftIndex != 12 {
+		t.Errorf("the answering member alpha should be Ready with its status while beta stalls, got %+v", probed[0])
 	}
-	if !members[0].Ready {
-		t.Error("the answering member alpha should stay Ready while beta stalls")
-	}
-	if members[1].Ready {
+	if probed[1].Ready {
 		t.Error("the stalled member beta should not be Ready")
 	}
+	if len(alarms) != 0 {
+		t.Errorf("a cluster with no alarm should probe none, got %v", alarms)
+	}
+	stop()
+}
+
+// listThroughPool lists the members of the fake through the pool, the way
+// the pass of a cluster does, and releases the client.
+func listThroughPool(t *testing.T, ctx context.Context, pool *ClientPool, fake *fakeEtcd) []Member {
+	t.Helper()
+	protocol := dialPool(t, pool, fake.endpoints, fake.identity())
+	members, clusterID, err := protocol.Members(ctx)
+	releasePool(t, protocol)
+	if err != nil || clusterID != 42 {
+		t.Fatalf("listing the members through the pooled client: cluster %d, %v", clusterID, err)
+	}
+	return members
 }
 
 // dialFake dials the fake etcd with the fake's identity and closes the
@@ -480,6 +520,92 @@ func dialFake(t *testing.T, fake *fakeEtcd, endpoints []string) Protocol {
 		}
 	})
 	return protocol
+}
+
+// A member is probed over one connection: the one dialed to its client URL
+// carries its Status and then its Alarms, and through the pool the probe of
+// the pass after it takes the same one. Over two passes a member accepts two
+// connections, the one the client of the cluster opened and the one of its
+// probe, where clientv3's own Status opened one per call. A pass of a
+// two-member cluster asks 2 + 2m RPCs: MemberList and AuthStatus on the
+// client of the cluster, Status and AlarmList on each member's own.
+func TestAProbeRidesTheConnectionItDialed(t *testing.T) {
+	fake := startFakeEtcd(t)
+	fake.members[1].answering = true
+	fake.cluster.mu.Lock()
+	fake.cluster.alarms = []*pb.AlarmMember{{MemberID: 1, Alarm: pb.AlarmType_NOSPACE}}
+	fake.cluster.mu.Unlock()
+	pool := NewClientPool(Dialer(zap.NewNop()), time.Hour, 0)
+	stop := startPool(t, pool)
+	ctx := protocolContext(t)
+	before := readPoolMetrics(t)
+
+	for pass := range 2 {
+		mark := len(fake.cluster.asked(0))
+		listed := listThroughPool(t, ctx, pool, fake)
+		protocol := dialPool(t, pool, fake.endpoints, fake.identity())
+		if _, err := protocol.AuthEnabled(ctx); err != nil {
+			t.Fatalf("pass %d: asking whether authentication is on: %v", pass+1, err)
+		}
+		releasePool(t, protocol)
+		probed, alarms := probeMembers(ctx, pool.Dial, fake.identity(), listed)
+		if asked := fake.cluster.asked(mark); !slices.Equal(slices.Sorted(slices.Values(asked)),
+			[]string{"Alarm GET", "Alarm GET", "AuthStatus", "MemberList", "Status", "Status"}) {
+			t.Errorf("pass %d: a pass should ask MemberList, AuthStatus and per member Status and AlarmList, etcd was asked %v", pass+1, asked)
+		}
+		if len(probed) != 2 || !probed[0].Ready || !probed[0].Leader || !probed[1].Ready || probed[1].Leader {
+			t.Fatalf("pass %d: both members answer, alpha alone leads: %+v", pass+1, probed)
+		}
+		if alpha := probed[0]; alpha.RaftIndex != 12 || alpha.RaftAppliedIndex != 11 || alpha.DbSize != 4096 ||
+			alpha.DbSizeInUse != 2048 || alpha.DbSizeQuota != 1<<30 || alpha.Version != "3.7.0" {
+			t.Errorf("pass %d: alpha should report its Raft progress, database and version, got %+v", pass+1, alpha)
+		}
+		// Every member reports the alarm of the cluster: it comes once.
+		if diff := cmp.Diff([]Alarm{{Type: "NOSPACE", MemberID: 1}}, alarms); diff != "" {
+			t.Errorf("pass %d: the alarms, diff (-want +got):\n%s", pass+1, diff)
+		}
+	}
+	for _, member := range fake.members {
+		if got := member.handshakes(); got != 2 {
+			t.Errorf("%s accepted %d connections over two passes, want the client of the cluster and the probe of the member", member.url, got)
+		}
+	}
+	if misses := readPoolMetrics(t).misses - before.misses; misses != 3 {
+		t.Errorf("two passes made %d dials, want three: the client of the cluster and one per member, both passes leasing them", int64(misses))
+	}
+	stop()
+}
+
+// A settled pass costs no handshake: the connections a client opened for its
+// first member list carry the lists of every pass after it, through the pool.
+// Members asks nothing of the members themselves: a Status asked through
+// clientv3's own Status opened a connection of its own, one per member and
+// per pass.
+func TestMembersListsWithoutAHandshakePerPass(t *testing.T) {
+	fake := startFakeEtcd(t)
+	fake.members[1].answering = true
+	pool := NewClientPool(Dialer(zap.NewNop()), time.Hour, 0)
+	stop := startPool(t, pool)
+	ctx := protocolContext(t)
+
+	for pass := range 2 {
+		protocol := dialPool(t, pool, fake.endpoints, fake.identity())
+		mark := len(fake.cluster.asked(0))
+		members, _, err := protocol.Members(ctx)
+		if err != nil || len(members) != 2 {
+			t.Fatalf("pass %d: listing the members through the pooled client: %d members, %v", pass+1, len(members), err)
+		}
+		releasePool(t, protocol)
+		if asked := fake.cluster.asked(mark); !slices.Equal(asked, []string{"MemberList"}) {
+			t.Errorf("pass %d: listing the members should only list, etcd was asked %v", pass+1, asked)
+		}
+	}
+	for _, member := range fake.members {
+		if got := member.handshakes(); got != 1 {
+			t.Errorf("%s accepted %d connections over two passes, want the one its client opened", member.url, got)
+		}
+	}
+	stop()
 }
 
 // protocolContext returns a context bounded by protocolTimeout.
@@ -511,13 +637,27 @@ func TestProtocolSpeaksEtcd(t *testing.T) {
 	}
 	alpha, beta := members[0], members[1]
 	if alpha.ID != 1 || alpha.Name != "alpha" || alpha.PeerURL != "https://alpha:2380" ||
-		alpha.ClientURL != fake.endpoints[0] || alpha.Learner || !alpha.Ready || !alpha.Leader ||
-		alpha.RaftIndex != 12 || alpha.RaftAppliedIndex != 11 || alpha.DbSize != 4096 ||
-		alpha.DbSizeInUse != 2048 || alpha.DbSizeQuota != 1<<30 || alpha.Version != "3.7.0" {
-		t.Errorf("the first member should be listed with its status, got %+v", alpha)
+		alpha.ClientURL != fake.endpoints[0] || alpha.Learner || alpha.Ready || alpha.Leader {
+		t.Errorf("the first member should be listed, and asked nothing yet, got %+v", alpha)
 	}
-	if beta.ID != 2 || beta.Name != "beta" || beta.Ready || beta.Leader || beta.Learner || beta.Version != "" {
+	if beta.ID != 2 || beta.Name != "beta" || beta.Ready || beta.Leader || beta.Learner {
 		t.Errorf("the second member answers nothing, got %+v", beta)
+	}
+
+	// The status of a member is asked on the connection dialed to it alone:
+	// alpha leads and reports its Raft progress, its database and its
+	// version; beta, listed but stopped, answers nothing.
+	status, err := dialFake(t, fake, fake.endpoints[:1]).Status(ctx)
+	if err != nil || !status.Leader || status.RaftIndex != 12 || status.RaftAppliedIndex != 11 ||
+		status.DbSize != 4096 || status.DbSizeInUse != 2048 || status.DbSizeQuota != 1<<30 || status.Version != "3.7.0" {
+		t.Errorf("alpha should answer its status with its Raft progress, database and version, got %+v and %v", status, err)
+	}
+	// A member that answers nothing keeps being asked until its context
+	// ends: the probe gives it memberStatusTimeout.
+	stoppedCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if _, err := dialFake(t, fake, fake.endpoints[1:]).Status(stoppedCtx); err == nil {
+		t.Error("the status of a member that answers nothing should fail")
 	}
 
 	// A learner is added as one, and gets the ID etcd gave it.
@@ -530,13 +670,14 @@ func TestProtocolSpeaksEtcd(t *testing.T) {
 		t.Errorf("the calls of etcd, diff (-want +got):\n%s", diff)
 	}
 
-	// The learner is listed before it started, and is not ready.
+	// The learner is listed before it started, without a client URL: nothing
+	// is asked of it.
 	members, _, err = protocol.Members(ctx)
 	if err != nil {
 		t.Fatalf("listing the members with the learner: %v", err)
 	}
-	if len(members) != 3 || members[2].ID != 3 || !members[2].Learner || members[2].Ready || members[2].PeerURL != "https://gamma:2380" {
-		t.Errorf("the added member should be listed as an unready learner, got %+v", members)
+	if len(members) != 3 || members[2].ID != 3 || !members[2].Learner || members[2].Ready || members[2].ClientURL != "" || members[2].PeerURL != "https://gamma:2380" {
+		t.Errorf("the added member should be listed as a learner without a client URL, got %+v", members)
 	}
 
 	mark = len(fake.cluster.asked(0))

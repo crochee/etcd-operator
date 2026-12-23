@@ -1201,6 +1201,7 @@ func TestMembersErrorStillProbesKnownMembers(t *testing.T) {
 	h.protocol.mu.Lock()
 	h.protocol.failures["Members"] = errUnreachable
 	h.protocol.mu.Unlock()
+	dials, closes := h.dialMark(), h.callCount("Close")
 	h.reconcile(cluster)
 	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
 	for _, member := range cluster.Status.Members {
@@ -1211,6 +1212,20 @@ func TestMembersErrorStillProbesKnownMembers(t *testing.T) {
 	}
 	if condition := h.conditionOf(cluster, etcdv1alpha1.ConditionQuorumAtRisk); condition == nil || condition.Status != metav1.ConditionTrue {
 		t.Errorf("QuorumAtRisk should be True with one of three members answering, got %+v", condition)
+	}
+	// Every known member is probed over a connection dialed to its client
+	// URL alone, at steady state the pooled one its last live pass left, and
+	// every connection the pass dialed is released.
+	var want []string
+	for _, member := range cluster.Status.Members {
+		want = append(want, ClientURL(cluster, member.Name))
+	}
+	slices.Sort(want)
+	if got := h.probedDialsSince(dials); !slices.Equal(got, want) {
+		t.Errorf("the fallback should probe every known member on a connection of its own, dialed %v, want %v", got, want)
+	}
+	if opened, released := h.dialMark()-dials, h.callCount("Close")-closes; opened != len(want)+1 || released != opened {
+		t.Errorf("the fallback should dial the cluster once and every member once, and release each: opened %d, released %d", opened, released)
 	}
 }
 

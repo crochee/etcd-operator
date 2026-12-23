@@ -17,6 +17,7 @@ func TestOptionsValidate(t *testing.T) {
 		maxConcurrentReconciles: 4,
 		reconciliationTimeout:   5 * time.Minute,
 		settledRequeue:          30 * time.Second,
+		maxEtcdClients:          4096,
 	}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("valid options were refused: %v", err)
@@ -34,6 +35,9 @@ func TestOptionsValidate(t *testing.T) {
 		"sub-second settled requeue": func(o *options) { o.settledRequeue = 500 * time.Millisecond },
 		"zero settled requeue":       func(o *options) { o.settledRequeue = 0 },
 		"negative settled requeue":   func(o *options) { o.settledRequeue = -time.Second },
+		// A pool without a client holds nothing: every dial would be a handshake.
+		"zero etcd clients":     func(o *options) { o.maxEtcdClients = 0 },
+		"negative etcd clients": func(o *options) { o.maxEtcdClients = -1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := valid
@@ -52,6 +56,7 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 		maxConcurrentReconciles: 1,
 		reconciliationTimeout:   time.Nanosecond,
 		settledRequeue:          time.Second,
+		maxEtcdClients:          1,
 	}
 	if err := smallest.validate(); err != nil {
 		t.Errorf("the smallest values are valid: %v", err)
