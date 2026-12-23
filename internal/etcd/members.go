@@ -977,8 +977,14 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 
 // patchMemberTemplate writes template into the spec of the member under the
 // resourceVersion it was read at: a member that changed in between fails the
-// patch rather than being overwritten.
+// patch rather than being overwritten. A member whose spec already carries
+// the template, by the comparison the stale check of the roll makes, is left
+// as it is: a roll in flight does not patch the spec of the member it asks
+// to restart again on every pass.
 func (p *pass) patchMemberTemplate(ctx context.Context, member *etcdv1alpha1.EtcdMember, template *corev1.PodTemplateSpec) error {
+	if apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, template) {
+		return nil
+	}
 	base := member.DeepCopy()
 	member.Spec.PodTemplate = template.DeepCopy()
 	if err := p.r.Client.Patch(ctx, member,
