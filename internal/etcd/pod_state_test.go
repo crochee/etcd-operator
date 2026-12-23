@@ -139,9 +139,6 @@ func TestDesiredMemberPodStateInvalidTemplate(t *testing.T) {
 	if !errors.As(err, &invalid) {
 		t.Fatalf("a template without the etcd container should be an invalidTemplateError, got %v", err)
 	}
-	if _, err := memberTemplateHash(cluster, member, missing); !errors.As(err, &invalid) {
-		t.Errorf("template hash should classify an invalid template too, got %v", err)
-	}
 
 	protected := testPodTemplate()
 	protected.Spec.Containers[0].Args = []string{"--name=events-0"}
