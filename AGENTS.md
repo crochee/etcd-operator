@@ -101,7 +101,9 @@ from, and `etcd.crochee.io/removed-from-etcd` says the member is out of etcd
 and its data may go. Every pass of the cluster controller
 refreshes live state from etcd first (`MemberList`, per-member `Status`,
 `AlarmList`, `AuthEnabled`, cluster ID); status observation fields are never
-decision inputs. Scaling adds one learner at a time and promotes it only when
+decision inputs, except a member's own `status.readyTemplateHash`: the
+operator's memory of the template the member last answered under, not an
+observation field. Scaling adds one learner at a time and promotes it only when
 etcd's own `MemberPromote` accepts it; scale-down removes the highest ordinal
 whose removal keeps quorum, moving the leader first; scaling to zero retains
 the last operator-managed member's `data` claim (owned by the `EtcdCluster`,

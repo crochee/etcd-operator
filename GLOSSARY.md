@@ -137,7 +137,7 @@ _Avoid_: disruption budget（泛称时）
 _Avoid_: suspended, frozen
 
 **Live refresh**:
-每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入。
+每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）；状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。
 _Avoid_: status cache, snapshot（指状态时）
 
 **Membership**:
