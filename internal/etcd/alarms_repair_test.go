@@ -147,7 +147,7 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 		if pod == nil {
 			t.Fatalf("attempt %d: the Pod should be there", attempt)
 		}
-		if pod.Annotations[etcdv1alpha1.EtcdPodRestartTokenAnnotation] != stored.Annotations[etcdv1alpha1.EtcdMemberRestartAnnotation] {
+		if pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != memberToken(stored) {
 			t.Errorf("attempt %d: the Pod should have been recreated for the restart token", attempt)
 		}
 		// Let the Pod come back, still without etcd answering.
@@ -189,7 +189,7 @@ func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
 		t.Errorf("the cluster should have 3 members again, got %v", memberNames(members))
 	}
 	events := strings.Join(h.events(), " ")
-	for _, want := range []string{eventMemberRecreated, eventMemberReplaced} {
+	for _, want := range []string{eventMemberRestarted, eventMemberReplaced} {
 		if !strings.Contains(events, want) {
 			t.Errorf("events should include %s, got %s", want, events)
 		}
@@ -233,7 +233,7 @@ func TestRecreateAfterTheBudgetWasResetRecreatesThePodAtOnce(t *testing.T) {
 		t.Fatalf("the member that answers again should be Ready with its budget reset, got ready %v count %d",
 			member.Status.Ready, member.Status.RecreateCount)
 	}
-	if recreateToken(member) == "" {
+	if memberToken(member) == "" {
 		t.Fatal("the member should still carry the token of the last recreate")
 	}
 	previous := h.pod(member)

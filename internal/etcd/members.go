@@ -155,29 +155,20 @@ func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha
 	return nil
 }
 
-// bumpRestart advances the recreate token of the member: the member
-// controller deletes the Pod that carries the older token, and starts a new
-// one from the template and certificates of the pass.
-func (p *pass) bumpRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
-	base := member.DeepCopy()
-	requestRecreate(member, token)
-	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("asking for the Pod of EtcdMember %s to be recreated: %w", member.Name, err)
-	}
-	return nil
-}
-
-// authorizeRestart lets the member controller restart the Pod of the member
-// to reach hash: the cluster controller calls it for one member at a time,
-// after the quorum precheck.
-func (p *pass) authorizeRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, hash string) error {
-	if restartAuthorized(member, hash) {
+// requestRestart writes the token of the member: the member controller
+// deletes the Pod that does not carry it, and starts a new one from the
+// template and certificates of the pass. The cluster controller calls it for
+// one member at a time, after the quorum precheck, with the Pod hash it wants
+// the Pod built from or with the token of a recreate. A member that already
+// carries the token is not patched.
+func (p *pass) requestRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
+	if memberToken(member) == token {
 		return nil
 	}
 	base := member.DeepCopy()
-	authorizeRestartHash(member, hash)
+	requestToken(member, token)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("letting EtcdMember %s restart to the new template hash: %w", member.Name, err)
+		return fmt.Errorf("asking for the Pod of EtcdMember %s to be restarted: %w", member.Name, err)
 	}
 	return nil
 }
@@ -423,7 +414,7 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
 			return true, stage{}, err
 		}
-		if err := p.bumpRestart(ctx, member, nextRecreateToken(member, desired.RecreateCount)); err != nil {
+		if err := p.requestRestart(ctx, member, nextRecreateToken(member, pod, desired.RecreateCount)); err != nil {
 			return true, stage{}, err
 		}
 		delete(p.pods, member.Name)
@@ -680,7 +671,7 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 	if err != nil {
 		return true, stage{}, err
 	}
-	if err := p.authorizeRestart(ctx, member, hash); err != nil {
+	if err := p.requestRestart(ctx, member, hash); err != nil {
 		return true, stage{}, err
 	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,

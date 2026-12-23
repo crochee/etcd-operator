@@ -96,7 +96,7 @@ func TestMemberUpdatesForTheMemberController(t *testing.T) {
 	}
 
 	restarted := old.DeepCopy()
-	restarted.Annotations = map[string]string{etcdv1alpha1.EtcdMemberRestartAnnotation: "recreate-1"}
+	restarted.Annotations = map[string]string{etcdv1alpha1.EtcdRestartAnnotation: "recreate-1"}
 	if !p.Update(event.UpdateEvent{ObjectOld: old, ObjectNew: restarted}) {
 		t.Error("an annotation change must wake the member controller")
 	}

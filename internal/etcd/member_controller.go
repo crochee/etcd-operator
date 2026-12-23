@@ -25,10 +25,9 @@ const eventMemberTemplateInvalid = "MemberTemplateInvalid"
 // data on and the Pod it runs in. The etcd protocol, the membership, the
 // certificates and the objects of the cluster belong to
 // EtcdClusterReconciler. The two controllers coordinate through the
-// annotations of the member: the cluster controller lets one member at a
-// time restart to a new template hash (EtcdMemberRestartHashAnnotation),
-// advances the recreate token (EtcdMemberRestartAnnotation), and marks a
-// member it took out of etcd (EtcdMemberRemovedAnnotation).
+// annotations of the member: the cluster controller writes the restart token
+// of one member at a time (EtcdRestartAnnotation) and marks a member it took
+// out of etcd (EtcdMemberRemovedAnnotation).
 type EtcdMemberReconciler struct {
 	Options
 }
@@ -45,10 +44,9 @@ func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 
 // Reconcile converges the EtcdMember named in req: its claims from the claim
 // templates of its EtcdCluster and its Pod from the template its spec
-// carries, restarted when the template or the certificates changed and the
-// EtcdCluster controller let it reach them. A member the EtcdCluster
-// controller took out of etcd has its Pod and claims deleted and its
-// finalizer released.
+// carries, restarted when its Pod does not carry the token the EtcdCluster
+// controller wrote on the member. A member the EtcdCluster controller took
+// out of etcd has its Pod and claims deleted and its finalizer released.
 func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var member etcdv1alpha1.EtcdMember
 	if err := r.Client.Get(ctx, req.NamespacedName, &member); err != nil {
@@ -220,21 +218,12 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
 		}
-		if recreateRequested(member, pod) {
-			if err := r.restartPod(ctx, member, pod, eventMemberRecreated,
-				fmt.Sprintf("recreated the Pod of %s", member.Name)); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: memberRequeue}, nil
-		}
-		if !podBuiltFrom(pod, state.PodHash) {
-			// A stale Pod is restarted only when the cluster controller let
-			// this member reach the hash: a roll moves one member at a time.
-			if !restartAuthorized(member, state.PodHash) {
-				return ctrl.Result{RequeueAfter: memberRequeue}, nil
-			}
-			if err := r.restartPod(ctx, member, pod, eventMemberRestarted,
-				fmt.Sprintf("restarted %s on the template and the certificates it runs now", member.Name)); err != nil {
+		// One rule: a Pod that does not carry the token of its member is
+		// deleted, and the next pass starts it from the template and the
+		// certificates the member runs now. A member the cluster controller
+		// did not choose to move keeps the token its Pod carries.
+		if restartRequested(member, pod) {
+			if err := r.restartPod(ctx, member, pod); err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: memberRequeue}, nil
@@ -280,7 +269,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if err != nil {
 		return ctrl.Result{}, &permanentError{err: err}
 	}
-	stampPodRecreateToken(created, member)
+	stampPodToken(created, member)
 	if err := r.Client.Create(ctx, created); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)
@@ -306,11 +295,12 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 // restartPod deletes the Pod of the member so that the next pass starts it
 // from the template and the certificates it runs now.
 func (r *EtcdMemberReconciler) restartPod(ctx context.Context, member *etcdv1alpha1.EtcdMember,
-	pod *corev1.Pod, event, message string) error {
+	pod *corev1.Pod) error {
 	if err := r.Client.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("deleting the Pod of EtcdMember %s to restart it: %w", member.Name, err)
 	}
-	r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, event, actionMember, "%s", message)
+	r.Recorder.Eventf(member, nil, corev1.EventTypeNormal, eventMemberRestarted, actionMember,
+		"restarted the Pod of %s on the template and the certificates it runs now", member.Name)
 	return nil
 }
 

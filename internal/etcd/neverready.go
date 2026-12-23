@@ -109,7 +109,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 		}
 		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
 			!podBuiltFrom(pod, hash) {
-			if err := p.authorizeRestart(ctx, member, hash); err != nil {
+			if err := p.requestRestart(ctx, member, hash); err != nil {
 				return true, stage{}, err
 			}
 		}
@@ -127,7 +127,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 		podBuiltFrom(pod, hash) {
 		return false, stage{}, nil
 	}
-	if err := p.authorizeRestart(ctx, member, hash); err != nil {
+	if err := p.requestRestart(ctx, member, hash); err != nil {
 		return true, stage{}, err
 	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
