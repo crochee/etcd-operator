@@ -10,6 +10,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -286,6 +287,162 @@ func TestRecreateAfterTheBudgetWasResetRecreatesThePodAtOnce(t *testing.T) {
 	if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing && member.DeletionTimestamp.IsZero() {
 		t.Errorf("the member should be Replacing after three real recreates, got phase %q deleting %v",
 			member.Status.Phase, !member.DeletionTimestamp.IsZero())
+	}
+}
+
+// Two recreate requests in a row each recreate the Pod: the token of a
+// recreate never repeats one the running Pod already carries, so no request
+// is spent on a Pod that would not be recreated.
+func TestConsecutiveRecreateRequestsEachRecreateThePod(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, _ := h.readyCluster("east", 3)
+	h.setMemberReady(cluster, "east-2", false)
+	h.reconcile(cluster) // records the not-ready transition time
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	previous := h.pod(memberByName(t, h.members(cluster), "east-2"))
+	wants := []string{"recreate-1", "recreate-2"}
+	for attempt := 1; attempt <= 2; attempt++ {
+		h.advance(6 * time.Minute)
+		h.counter.deletes = nil
+		h.reconcile(cluster)
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+		member := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+		if member.Status.RecreateCount != int32(attempt) {
+			t.Fatalf("attempt %d: recreateCount should be %d, got %d (phase %q)",
+				attempt, attempt, member.Status.RecreateCount, member.Status.Phase)
+		}
+		if got := memberToken(member); got != wants[attempt-1] {
+			t.Errorf("attempt %d: the token should be %q, got %q", attempt, wants[attempt-1], got)
+		}
+		pod := h.pod(member)
+		if pod == nil || pod.UID == previous.UID {
+			t.Fatalf("attempt %d: the request should have recreated the Pod, got %+v", attempt, pod)
+		}
+		if pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != memberToken(member) {
+			t.Errorf("attempt %d: the recreated Pod should carry the token of its member", attempt)
+		}
+		deleted := 0
+		for _, d := range h.counter.deletes {
+			if d.kind == "*v1.Pod" {
+				deleted++
+			}
+		}
+		if deleted != 1 {
+			t.Errorf("attempt %d: the request should delete the Pod once, got %d deletes", attempt, deleted)
+		}
+		previous = pod
+		pod.Status.Phase = corev1.PodRunning
+		if err := h.client.Status().Update(ctx, pod); err != nil {
+			t.Fatalf("attempt %d: marking the recreated Pod running: %v", attempt, err)
+		}
+		h.setMemberReady(cluster, "east-2", false)
+	}
+}
+
+// A recreate never reuses a token the running Pod carries, even when a roll
+// replaced the token of the member with a Pod hash since: the request must
+// still recreate the Pod, or the budget would be spent on nothing.
+func TestRecreateAfterARollTokenDoesNotReuseTheTokenOfTheRunningPod(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster, _ := h.readyCluster("east", 3)
+	pass := func() {
+		t.Helper()
+		if _, err := h.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+			t.Fatalf("reconciling EtcdCluster %s: %v", cluster.Name, err)
+		}
+		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	}
+
+	// One recreate: the member stops answering and its Pod comes back
+	// carrying recreate-1.
+	h.setMemberReady(cluster, "east-2", false)
+	h.reconcile(cluster) // records the not-ready transition time
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	h.advance(6 * time.Minute)
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	pod := h.pod(member)
+	if pod == nil || pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != "recreate-1" {
+		t.Fatalf("the first recreate should leave a Pod carrying recreate-1, got %+v", pod)
+	}
+	pod.Status.Phase = corev1.PodRunning
+	if err := h.client.Status().Update(ctx, pod); err != nil {
+		t.Fatalf("marking the recreated Pod running: %v", err)
+	}
+
+	// The member answers again: its recreate budget starts over.
+	h.setMemberReady(cluster, "east-2", true)
+	h.reconcile(cluster)
+	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
+	member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if member.Status.RecreateCount != 0 {
+		t.Fatalf("the member that answers again should have its budget reset, got %d", member.Status.RecreateCount)
+	}
+
+	// A renewed certificate makes the Pod of the member out of date: the roll
+	// writes the Pod hash it wants on the member while its Pod still carries
+	// recreate-1, the member controller not having looked yet.
+	secret := &corev1.Secret{}
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: member.Name + peerSuffix}
+	if err := h.client.Get(ctx, key, secret); err != nil {
+		t.Fatalf("reading the peer Secret of %s: %v", member.Name, err)
+	}
+	base := secret.DeepCopy()
+	secret.Data["tls.crt"] = []byte("a renewed peer certificate of " + member.Name)
+	if err := h.client.Patch(ctx, secret, client.MergeFrom(base)); err != nil {
+		t.Fatalf("renewing the peer certificate of %s: %v", member.Name, err)
+	}
+	pass()
+	member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if got, want := memberToken(member), h.podTemplateHashOf(cluster, member.Name, member.Spec.PodTemplate); got != want {
+		t.Fatalf("the roll should write the Pod hash it wants on the member, got %q want %q", got, want)
+	}
+	if got := h.pod(member).Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
+		t.Fatalf("the Pod should still carry the token of the recreate, got %q", got)
+	}
+
+	// The member stops answering again: the request must not reuse the token
+	// the running Pod carries, or the member controller would not recreate it.
+	h.setMemberReady(cluster, "east-2", false)
+	pass() // records the not-ready transition time
+	h.advance(6 * time.Minute)
+	pass()
+	member = h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+	if got := memberToken(member); got != "recreate-2" {
+		t.Fatalf("the recreate should not reuse the token of the running Pod, got %q", got)
+	}
+	if member.Status.RecreateCount != 1 {
+		t.Errorf("the request should spend one of the budget, got %d", member.Status.RecreateCount)
+	}
+
+	// The member controller recreates the Pod it did not restart for the roll
+	// yet: one token, one Pod.
+	h.counter.deletes = nil
+	for range 10 {
+		before := h.counter.writes
+		current := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
+		if _, err := h.memberReconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(current)}); err != nil {
+			t.Fatalf("reconciling EtcdMember %s: %v", current.Name, err)
+		}
+		if h.counter.writes == before {
+			break
+		}
+	}
+	pod = h.pod(memberByName(t, h.members(cluster), "east-2"))
+	if pod == nil || pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != "recreate-2" {
+		t.Fatalf("the Pod should have been recreated for the token of its member, got %+v", pod)
+	}
+	deleted := 0
+	for _, d := range h.counter.deletes {
+		if d.kind == "*v1.Pod" {
+			deleted++
+		}
+	}
+	if deleted != 1 {
+		t.Errorf("the token should have deleted the Pod once, got %d deletes", deleted)
 	}
 }
 
