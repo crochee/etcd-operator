@@ -162,11 +162,10 @@ func markMemberRemoved(ctx context.Context, c client.Client, member *etcdv1alpha
 // the Pod built from or with the token of a recreate. A member that already
 // carries the token is not patched.
 func (p *pass) requestRestart(ctx context.Context, member *etcdv1alpha1.EtcdMember, token string) error {
-	if memberToken(member) == token {
+	base := member.DeepCopy()
+	if !requestToken(member, token) {
 		return nil
 	}
-	base := member.DeepCopy()
-	requestToken(member, token)
 	if err := p.r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
 		return fmt.Errorf("asking for the Pod of EtcdMember %s to be restarted: %w", member.Name, err)
 	}

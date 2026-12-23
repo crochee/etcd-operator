@@ -882,6 +882,58 @@ func TestRollRestartsOnlyTheAuthorizedMember(t *testing.T) {
 	}
 }
 
+// A member that already carries the token the roll wants is not asked again.
+// A Pod may carry the token of its member and still be built from another
+// hash than the pass computes: the pass keeps reporting the roll, and a pass
+// that reports what it reported before writes nothing, the token included.
+// The member is one a user created by hand: the roll of a member the operator
+// manages rewrites its template on every pass, the roll of a manual member
+// has the token as the only thing it could write.
+func TestRollDoesNotPatchAMemberThatAlreadyCarriesTheToken(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 3)
+	ctx := context.Background()
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 4)
+	member := h.storedMember(manual)
+	pod := h.pod(member)
+	if pod == nil {
+		t.Fatalf("member %s has no Pod", member.Name)
+	}
+	// The Pod carries the token of its member, yet was built from another
+	// hash than the one the pass computes for the template of the member.
+	token := h.podTemplateHashOf(cluster, member.Name, member.Spec.PodTemplate)
+	base := member.DeepCopy()
+	requestToken(member, token)
+	if err := h.client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		t.Fatalf("writing the token of the member: %v", err)
+	}
+	podBase := pod.DeepCopy()
+	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdRestartAnnotation, token)
+	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdPodTemplateHashAnnotation, "another-template")
+	if err := h.client.Patch(ctx, pod, client.MergeFrom(podBase)); err != nil {
+		t.Fatalf("stamping the Pod with the token of its member: %v", err)
+	}
+	// The first pass reports the stale Pod as a roll in progress; the next
+	// one has nothing new to say.
+	h.reconcile(cluster)
+	h.counter.writes = 0
+	h.reconcile(cluster)
+	if h.counter.writes != 0 {
+		t.Errorf("a member that already carries its token should not be patched again, made %d writes", h.counter.writes)
+	}
+	if got := memberToken(h.storedMember(member)); got != token {
+		t.Errorf("the token of the member should stay %q, got %q", token, got)
+	}
+}
+
 // A renewed certificate is not a template change: the Secrets the Pod mounts
 // change, so every member's Pod is out of date and is restarted one member at
 // a time, while the template hash each member last answered under stays what
