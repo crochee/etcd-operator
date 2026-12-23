@@ -4,12 +4,13 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
-// recordingAdder is the manager as far as the dialer is concerned: it notes
+// recordingAdder is the manager as far as the pooled dialer is concerned: it notes
 // the Runnables registered on it, or refuses them when err is set.
 type recordingAdder struct {
 	err   error
@@ -55,7 +56,7 @@ func counterValue(t *testing.T, name string) float64 {
 // The reconcilers dial through a protocol client pool the manager starts and
 // stops when the host injected no dialer; a dialer the host injected is
 // used as it is, with nothing registered.
-func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
+func TestPooledDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("injected dialer", func(t *testing.T) {
@@ -67,7 +68,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		}
 		var adder recordingAdder
 
-		dial, err := dialer(injected, &adder, 0)
+		dial, err := pooledDialer(injected, &adder, 0, defaultSettledRequeue)
 		if err != nil {
 			t.Fatalf("dialer: %v", err)
 		}
@@ -82,7 +83,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 	t.Run("operator dialer", func(t *testing.T) {
 		var adder recordingAdder
 
-		dial, err := dialer(nil, &adder, 0)
+		dial, err := pooledDialer(nil, &adder, 0, defaultSettledRequeue)
 		if err != nil {
 			t.Fatalf("dialer: %v", err)
 		}
@@ -93,6 +94,8 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		if !ok || !pool.NeedLeaderElection() {
 			t.Fatal("the protocol client pool should run on the elected leader")
 		}
+		// The pool counts what the dialer asks of it once it started.
+		startPool(t, adder.added[0].(*ClientPool))
 
 		// An empty identity makes the operator's dialer fail, and every
 		// attempt through the pool is a miss.
@@ -112,7 +115,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		errRefused := errors.New("the manager is stopping")
 		adder := &recordingAdder{err: errRefused}
 
-		if _, err := dialer(nil, adder, 0); !errors.Is(err, errRefused) {
+		if _, err := pooledDialer(nil, adder, 0, defaultSettledRequeue); !errors.Is(err, errRefused) {
 			t.Fatalf("dialer returned %v, want the manager's error wrapped", err)
 		}
 	})
@@ -123,7 +126,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 // room for the client of a third key by closing the one released first, and
 // the default cap sees no eviction that far. It is the pool SetupWithManager
 // asks for with Options.MaxEtcdClients.
-func TestDialerPoolsAtMostMaxEtcdClients(t *testing.T) {
+func TestPooledDialerPoolsAtMostMaxEtcdClients(t *testing.T) {
 	material := newTLSMaterial(t)
 	identity := Identity{CA: material.caPEM, Certificate: material.certPEM, Key: material.keyPEM}
 	for _, tc := range []struct {
@@ -136,10 +139,12 @@ func TestDialerPoolsAtMostMaxEtcdClients(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			adder := &recordingAdder{}
-			dial, err := dialer(nil, adder, tc.max)
+			dial, err := pooledDialer(nil, adder, tc.max, defaultSettledRequeue)
 			if err != nil {
 				t.Fatalf("the dialer: %v", err)
 			}
+			// Started as the manager starts it, the pool counts its evictions.
+			startPool(t, adder.added[0].(*ClientPool))
 			evictionsBefore := readPoolMetrics(t).evictions
 			for _, endpoint := range poolEndpoints("c-0", "c-1", "c-2") {
 				protocol, err := dial(context.Background(), []string{endpoint}, identity)
@@ -151,11 +156,37 @@ func TestDialerPoolsAtMostMaxEtcdClients(t *testing.T) {
 			if evictions := readPoolMetrics(t).evictions - evictionsBefore; evictions != tc.evictions {
 				t.Errorf("a pool of %d clients evicted %d clients for three keys, want %v", tc.max, int64(evictions), tc.evictions)
 			}
-			// The manager is stopping: the pool closes what it holds.
-			ctx, cancel := context.WithCancel(context.Background())
-			cancel()
-			if err := adder.added[0].(*ClientPool).Start(ctx); err != nil {
-				t.Errorf("stopping the pool: %v", err)
+		})
+	}
+}
+
+// A settled pass comes once per settled requeue, and a client the pool swept
+// before it is dialed again: the pool keeps a client idle for twice the
+// settled requeue when that is longer than its own default, so a fleet set
+// to a long requeue keeps the connections of its passes.
+func TestPooledDialerKeepsClientsOverTheSettledRequeue(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		settled time.Duration
+		want    time.Duration
+	}{
+		{name: "the default", settled: 0, want: defaultPoolIdleTTL},
+		{name: "thirty seconds", settled: 30 * time.Second, want: defaultPoolIdleTTL},
+		{name: "five minutes", settled: 5 * time.Minute, want: 10 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var adder recordingAdder
+			options := Options{SettledRequeue: tc.settled}
+			settled := options.settledRequeue()
+			if _, err := pooledDialer(nil, &adder, 0, settled); err != nil {
+				t.Fatalf("the dialer: %v", err)
+			}
+			pool, ok := adder.added[0].(*ClientPool)
+			if !ok {
+				t.Fatalf("the dialer registered a %T, want the protocol client pool", adder.added[0])
+			}
+			if got := pool.idleTTL; got != tc.want {
+				t.Errorf("with a settled requeue of %v the pool should idle a client after %v, after %v", settled, tc.want, got)
 			}
 		})
 	}

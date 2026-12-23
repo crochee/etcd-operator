@@ -173,9 +173,16 @@ type Options struct {
 	// is also the pace certificate renewals and Client CA Secrets are noticed
 	// at. Zero takes the default, defaultSettledRequeue.
 	SettledRequeue time.Duration
-	// ClientCAs caches the Client CA Secrets of every namespace, listed again
-	// at most once per its TTL instead of once per pass. Nil, every pass
-	// lists the Secrets of the namespace of its cluster.
+	// ClientCAs caches the Client CA Secrets of each namespace, listed again
+	// at most once per its TTL instead of once per pass: the Secrets of the
+	// namespace of the cluster alone, all an operator scoped to namespaces
+	// may list, holding a Role in each. A change to a Client CA Secret
+	// reaches the trust bundle of its clusters within two settled periods:
+	// the list lives one, and a cluster's pass comes once per one.
+	// etcd.SetupWithManager always sets it, with the settled requeue as its
+	// TTL; it is nil only when the reconcilers are built directly, as the
+	// test harness builds them, and every pass then lists the Secrets of the
+	// namespace of its cluster.
 	ClientCAs *clientCAStore
 	// MaxEtcdClients is how many etcd clients the protocol client pool holds
 	// open at once when Dial is left nil, leased or idle. A cluster of m
@@ -291,10 +298,8 @@ func (b *unreachableBackoff) next(key client.ObjectKey) time.Duration {
 	return min(wait, unreachableRequeueMax)
 }
 
-// reset forgets the unreachable passes of a cluster etcd answered again.
-func (b *unreachableBackoff) reset(key client.ObjectKey) { b.forget(key) }
-
-// forget drops the cluster from the table: it no longer exists.
+// forget drops the cluster from the table: etcd answered it again, or it no
+// longer exists.
 func (b *unreachableBackoff) forget(key client.ObjectKey) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

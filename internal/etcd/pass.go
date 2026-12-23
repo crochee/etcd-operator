@@ -291,7 +291,7 @@ func (p *pass) refresh(ctx context.Context) {
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
 	p.protocol, p.alarms = p.membership.refresh(ctx, p.r.Dial, p.identity)
 	if p.membership.isLive() {
-		p.r.unreachable.reset(client.ObjectKeyFromObject(p.cluster))
+		p.r.unreachable.forget(client.ObjectKeyFromObject(p.cluster))
 	}
 	// A pass that reports before it finishes still carries the members of
 	// this observation.
@@ -305,9 +305,10 @@ func (p *pass) refresh(ctx context.Context) {
 	p.status.Version = observedVersion(p.cluster, p.membership.listedMembers())
 }
 
-// closeProtocol closes the client the pass opened: it lives for the pass, a
-// closing failure leaves nothing a retry fixes, and the next pass opens its
-// own.
+// closeProtocol releases the client the pass dialed: the protocol client
+// pool keeps it for the next pass of the cluster, a call of which stalled
+// on it closes it instead, and a dialer the host injected closes it. A
+// closing failure leaves nothing a retry fixes.
 func (p *pass) closeProtocol() {
 	if p.protocol != nil {
 		_ = p.protocol.Close()

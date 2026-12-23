@@ -4,12 +4,16 @@ import (
 	"container/list"
 	"context"
 	"crypto/sha256"
+	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -21,12 +25,14 @@ const defaultPoolIdleTTL = 90 * time.Second
 // at once, leased or idle.
 const defaultPoolMaxSize = 4096
 
-// The metrics of every protocol client pool of the process, registered on
-// the controller-runtime registry once: the pools of a process are counted
-// together, without labels.
+// The metrics of every protocol client pool of the process: the pools of a
+// process are counted together, without labels. Start registers them on the
+// controller-runtime registry, once per process; what that one registration
+// returned is what the Start of every pool of the process answers, so a
+// metric of the same name registered by the host is an error the manager
+// starts with, not a panic.
 var (
-	registerPoolMetrics sync.Once
-	poolHits            = prometheus.NewCounter(prometheus.CounterOpts{
+	poolHits = prometheus.NewCounter(prometheus.CounterOpts{
 		Name: "etcd_operator_client_pool_hits_total",
 		Help: "Dials served by the protocol client pools without dialing: a client was leased.",
 	})
@@ -42,7 +48,19 @@ var (
 		Name: "etcd_operator_client_pool_entries",
 		Help: "Clients the protocol client pools hold open, leased and idle.",
 	})
+	registerPoolMetrics = sync.OnceValue(func() error { return registerPoolMetricsOn(metrics.Registry) })
 )
+
+// registerPoolMetricsOn registers the metrics of the pools on reg, and
+// answers the first registration it refuses.
+func registerPoolMetricsOn(reg prometheus.Registerer) error {
+	for _, metric := range []prometheus.Collector{poolHits, poolMisses, poolEvictions, poolEntries} {
+		if err := reg.Register(metric); err != nil {
+			return err
+		}
+	}
+	return nil
+}
 
 // ClientPool is a protocol client pool: a DialFunc over another one that
 // keeps the client it dialed for the next dial of the same key, so the
@@ -50,12 +68,15 @@ var (
 // endpoints in sorted order and the SHA-256 of the identity: a renewed
 // certificate or a rotated CA dials again. The Protocol Dial returns
 // leases the client; its Close releases the lease instead of closing the
-// client, and callers close what they dialed exactly once. The sweep that
-// Start runs closes a client idle for longer than the idle TTL, every
-// client left is closed when Start returns, and a pool holding maxSize
-// clients makes room for a new one by closing the least recently released.
-// Dials of one key in flight together share a single inner dial. A pool is
-// safe for concurrent use.
+// client, and callers close what they dialed exactly once. A call of a
+// lease that ran into its deadline stalls it: the peer the client reaches
+// may be gone without the connection having said so, so the client is
+// closed with the lease instead of being handed to the next pass, which
+// dials again. The sweep that Start runs closes a client idle for longer
+// than the idle TTL, every client left is closed when Start returns, and a
+// pool holding maxSize clients makes room for a new one by closing the
+// least recently released. Dials of one key in flight together share a
+// single inner dial. A pool is safe for concurrent use.
 type ClientPool struct {
 	dial    DialFunc
 	idleTTL time.Duration
@@ -82,6 +103,10 @@ type poolEntry struct {
 	protocol Protocol
 	// leases is how many dials hold the client.
 	leases int
+	// stalled is set once a lease on the client ran into the deadline of
+	// one of its calls: the client goes with its last lease, closed, instead
+	// of being idled for the next pass.
+	stalled bool
 	// held is false once the sweep, an eviction or the shutdown took the
 	// client away and closed it.
 	held bool
@@ -108,9 +133,6 @@ func NewClientPool(dial DialFunc, idleTTL time.Duration, maxSize int) *ClientPoo
 	if maxSize <= 0 {
 		maxSize = defaultPoolMaxSize
 	}
-	registerPoolMetrics.Do(func() {
-		metrics.Registry.MustRegister(poolHits, poolMisses, poolEvictions, poolEntries)
-	})
 	return &ClientPool{
 		dial:     dial,
 		idleTTL:  idleTTL,
@@ -208,17 +230,34 @@ func (p *ClientPool) leaseLocked(entry *poolEntry) {
 	}
 }
 
-// release gives a lease on entry back: the client is idle from now on once
-// nobody holds it.
-func (p *ClientPool) release(entry *poolEntry) {
+// release gives a lease on entry back, stalled when one of the calls of the
+// lease ran into its deadline: the client is idle from now on once nobody
+// holds it, unless any lease on it stalled, in which case it is closed
+// instead, outside the lock: a peer that let a call run out of time may be
+// gone, and the next dial goes through the dialer.
+func (p *ClientPool) release(entry *poolEntry, stalled bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	entry.leases--
-	if entry.leases > 0 || !entry.held {
-		return
+	entry.stalled = entry.stalled || stalled
+	var client Protocol
+	switch {
+	case !entry.held:
+		// The sweep, an eviction or the shutdown took the client already.
+	case entry.leases > 0:
+		// Another lease still holds the client: whether it goes is decided
+		// when the last one is released.
+	case entry.stalled:
+		client = entry.protocol
+		p.dropLocked(entry)
+	default:
+		entry.releasedAt = time.Now()
+		entry.idle = p.idle.PushFront(entry)
 	}
-	entry.releasedAt = time.Now()
-	entry.idle = p.idle.PushFront(entry)
+	p.mu.Unlock()
+	if client != nil {
+		// Closing failure leaves nothing a retry fixes.
+		_ = client.Close()
+	}
 }
 
 // dropLocked takes entry out of the pool, for its client to be closed.
@@ -269,10 +308,16 @@ func (p *ClientPool) closeAll() {
 	}
 }
 
-// Start runs the sweep of the pool, every third of the idle TTL, until ctx
-// is done, and returns nil after closing every client left: the manager
-// that ran it is stopping, and so are the passes that hold the leases.
+// Start registers the metrics of the pools on the controller-runtime
+// registry, unless a pool of the process did already, and returns the error
+// of the registration when the host holds a metric of the same name. It
+// runs the sweep of the pool, every third of the idle TTL, until ctx is
+// done, and returns nil after closing every client left: the manager that
+// ran it is stopping, and so are the passes that hold the leases.
 func (p *ClientPool) Start(ctx context.Context) error {
+	if err := registerPoolMetrics(); err != nil {
+		return fmt.Errorf("registering the metrics of the protocol client pools: %w", err)
+	}
 	ticker := time.NewTicker(p.idleTTL / 3)
 	defer ticker.Stop()
 	for {
@@ -293,19 +338,121 @@ func (p *ClientPool) NeedLeaderElection() bool {
 }
 
 // leasedProtocol is the Protocol a pool hands out: its calls reach the
-// pooled client, and Close releases the lease instead of closing it.
+// pooled client, and Close releases the lease instead of closing it. Every
+// call answers through settled: one that ran into its deadline marks the
+// lease stalled, and the client of a stalled lease is closed with it.
 type leasedProtocol struct {
 	Protocol
-	pool    *ClientPool
-	entry   *poolEntry
+	pool  *ClientPool
+	entry *poolEntry
+	// stalled is set by a call of the lease that ran into its deadline. A
+	// lease serves one caller at a time, and is closed after its calls.
+	stalled bool
 	release sync.Once
+}
+
+// Members lists the members of the cluster and its ID; see Protocol.
+func (l *leasedProtocol) Members(ctx context.Context) ([]Member, uint64, error) {
+	members, clusterID, err := l.Protocol.Members(ctx)
+	return members, clusterID, l.settled(err)
+}
+
+// Status returns the member the protocol was dialed with; see Protocol.
+func (l *leasedProtocol) Status(ctx context.Context) (Member, error) {
+	member, err := l.Protocol.Status(ctx)
+	return member, l.settled(err)
+}
+
+// AddLearner adds a member as a learner; see Protocol.
+func (l *leasedProtocol) AddLearner(ctx context.Context, peerURL string) (uint64, error) {
+	id, err := l.Protocol.AddLearner(ctx, peerURL)
+	return id, l.settled(err)
+}
+
+// Promote turns the learner into a voter; see Protocol.
+func (l *leasedProtocol) Promote(ctx context.Context, memberID uint64) error {
+	return l.settled(l.Protocol.Promote(ctx, memberID))
+}
+
+// Remove takes the member out of the configuration; see Protocol.
+func (l *leasedProtocol) Remove(ctx context.Context, memberID uint64) error {
+	return l.settled(l.Protocol.Remove(ctx, memberID))
+}
+
+// AuthEnabled reports whether the cluster authenticates its clients; see
+// Protocol.
+func (l *leasedProtocol) AuthEnabled(ctx context.Context) (bool, error) {
+	enabled, err := l.Protocol.AuthEnabled(ctx)
+	return enabled, l.settled(err)
+}
+
+// EnsureRootUser makes sure the user exists with the root role; see
+// Protocol.
+func (l *leasedProtocol) EnsureRootUser(ctx context.Context, name string) error {
+	return l.settled(l.Protocol.EnsureRootUser(ctx, name))
+}
+
+// EnableAuth turns authentication on; see Protocol.
+func (l *leasedProtocol) EnableAuth(ctx context.Context) error {
+	return l.settled(l.Protocol.EnableAuth(ctx))
+}
+
+// Alarms lists the active alarms; see Protocol.
+func (l *leasedProtocol) Alarms(ctx context.Context) ([]Alarm, error) {
+	alarms, err := l.Protocol.Alarms(ctx)
+	return alarms, l.settled(err)
+}
+
+// Revision returns the current keyspace revision; see Protocol.
+func (l *leasedProtocol) Revision(ctx context.Context) (int64, error) {
+	revision, err := l.Protocol.Revision(ctx)
+	return revision, l.settled(err)
+}
+
+// Compact compacts the keyspace through rev; see Protocol.
+func (l *leasedProtocol) Compact(ctx context.Context, rev int64) error {
+	return l.settled(l.Protocol.Compact(ctx, rev))
+}
+
+// Defragment reclaims the wasted space of the backend; see Protocol.
+func (l *leasedProtocol) Defragment(ctx context.Context) error {
+	return l.settled(l.Protocol.Defragment(ctx))
+}
+
+// Disarm deactivates the named alarm type; see Protocol.
+func (l *leasedProtocol) Disarm(ctx context.Context, alarm string) error {
+	return l.settled(l.Protocol.Disarm(ctx, alarm))
+}
+
+// MoveLeader asks the connected member to transfer leadership; see Protocol.
+func (l *leasedProtocol) MoveLeader(ctx context.Context, transferee uint64) error {
+	return l.settled(l.Protocol.MoveLeader(ctx, transferee))
 }
 
 // Close releases the lease; closing the same lease again does nothing.
 func (l *leasedProtocol) Close() error {
-	l.release.Do(func() { l.pool.release(l.entry) })
+	l.release.Do(func() { l.pool.release(l.entry, l.stalled) })
 	return nil
 }
+
+// settled is how a call of the lease answers: the error as the call gave
+// it, and a lease marked stalled when the call ran into its deadline.
+func (l *leasedProtocol) settled(err error) error {
+	if isDeadline(err) {
+		l.stalled = true
+	}
+	return err
+}
+
+// isDeadline reports whether err is a call that ran out of time: the error
+// of a context whose deadline passed, or the status gRPC answers such a
+// call with. The connection to a peer that let a call run into its deadline
+// may well still look open; that it does says nothing of the peer.
+func isDeadline(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded
+}
+
+var _ Protocol = (*leasedProtocol)(nil)
 
 // poolKeyOf returns the key of a client: its endpoints in sorted order and
 // the SHA-256 of its identity, so the pool keeps no identity bytes and a

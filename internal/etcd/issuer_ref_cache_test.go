@@ -28,8 +28,16 @@ import (
 // creates and the Secrets cert-manager issues for them (secretTemplate carries
 // the cluster label) are read from the cache. cert-manager, kubelet and etcd
 // stand in here as they do in the harness, on a real manager.
+//
+// Once the cluster is Ready, a settled pass of it still reads the Issuer of
+// the user twice and its CA Secret once, straight from the API server, by
+// the rule of the spec: three GETs and no write. Stated here so that a
+// fourth request, or one fewer, is a decision: the other reads of a pass
+// come from the cache.
 func TestAClusterSigningWithAnIssuerOfItsUserConvergesFromTheCache(t *testing.T) {
 	const issuerName = "user-issuer"
+	// The settled requeue of the manager: a settled pass comes every period.
+	const period = time.Second
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
 	ctx := t.Context()
@@ -119,8 +127,10 @@ func TestAClusterSigningWithAnIssuerOfItsUserConvergesFromTheCache(t *testing.T)
 		condition := meta.FindStatusCondition(stored.Status.Conditions, etcdv1alpha1.ConditionReady)
 		return condition != nil && condition.Status == metav1.ConditionTrue, nil
 	}
-	startManagerWithCache(t, testCfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
-		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: protocol.dial,
+	// What the manager asks the API server, seen at its transport.
+	requests := &requestCounter{}
+	startManagerWithCache(t, requests.wrap(testCfg), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: protocol.dial, SettledRequeue: period,
 			Recorder: events.NewFakeRecorder(128), SnapshotAgentImage: testSnapshotAgentImage})
 	})
 	// The passes come back every 5 seconds while certificates are issued
@@ -129,6 +139,33 @@ func TestAClusterSigningWithAnIssuerOfItsUserConvergesFromTheCache(t *testing.T)
 		stored := &etcdv1alpha1.EtcdCluster{}
 		_ = c.Get(ctx, client.ObjectKeyFromObject(cluster), stored)
 		t.Fatalf("the cluster signing with the Issuer of its user never became Ready: %v; status %+v", err, stored.Status)
+	}
+
+	// One settled pass, between two counts of the cluster controller: a pass
+	// is counted as it returns, right after the status it wrote, and the
+	// next one comes a period later.
+	passes := readReconcileCounts(t)["etcdcluster"]
+	awaitPass := func(from float64) float64 {
+		t.Helper()
+		err := wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, 3*period+barrierTimeout, true, func(context.Context) (bool, error) {
+			return readReconcileCounts(t)["etcdcluster"] > from, nil
+		})
+		if err != nil {
+			t.Fatalf("waiting for the next pass of the cluster controller: %v", err)
+		}
+		return readReconcileCounts(t)["etcdcluster"]
+	}
+	passes = awaitPass(passes)
+	before := requests.read()
+	awaitPass(passes)
+	asked := requests.read().since(before)
+	t.Logf("one settled pass of a cluster signing with an Issuer of its user: %d GETs, %d LISTs, %d writes", asked.gets, asked.lists, asked.writes)
+	if asked.gets != 3 || asked.writes != 0 {
+		t.Errorf("a settled pass should read the user's Issuer twice and its CA Secret once, and write nothing: %d GETs, %d writes",
+			asked.gets, asked.writes)
+	}
+	if asked.lists > 1 {
+		t.Errorf("a settled pass should ask for at most one list, the Client CA Secrets of its namespace, got %d", asked.lists)
 	}
 }
 
