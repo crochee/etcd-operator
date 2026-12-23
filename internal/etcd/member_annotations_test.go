@@ -178,8 +178,8 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an invalid template should not be a transient error: %v", err)
 	}
-	if result.RequeueAfter != settledRequeue {
-		t.Errorf("an invalid template should requeue after %v, got %v", settledRequeue, result.RequeueAfter)
+	if result.RequeueAfter != defaultSettledRequeue {
+		t.Errorf("an invalid template should requeue after %v, got %v", defaultSettledRequeue, result.RequeueAfter)
 	}
 	select {
 	case event := <-recorder.Events:

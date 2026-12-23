@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -209,11 +210,16 @@ func objectName(t *testing.T) string {
 	return strings.Trim(string(name), "-")
 }
 
+// namespaceSeq tells the namespaces of one process apart: envtest has no
+// namespace controller, so a namespace is never retired, and a test run again
+// (go test -count) needs one of its own.
+var namespaceSeq atomic.Uint64
+
 // newNamespace creates a namespace unique to the test that asks for it, and
 // returns its name.
 func newNamespace(t *testing.T, c client.Client) string {
 	t.Helper()
-	name := objectName(t)
+	name := fmt.Sprintf("%s-%08x", objectName(t), namespaceSeq.Add(1))
 	if err := c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
 		t.Fatalf("creating namespace %s: %v", name, err)
 	}

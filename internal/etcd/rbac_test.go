@@ -82,6 +82,13 @@ func TestClusterRoleGrantsWhatTheOperatorNeeds(t *testing.T) {
 		{"", "secrets", "create"},
 		{"", "secrets", "patch"},
 		{"", "secrets", "delete"},
+		// The cache of the manager lists and watches the PKI kinds the
+		// operator's own objects are read from.
+		{"", "secrets", "watch"},
+		{"cert-manager.io", "issuers", "list"},
+		{"cert-manager.io", "issuers", "watch"},
+		{"cert-manager.io", "certificates", "list"},
+		{"cert-manager.io", "certificates", "watch"},
 		{"events.k8s.io", "events", "create"},
 		{"coordination.k8s.io", "leases", "get"},
 		{"coordination.k8s.io", "leases", "create"},

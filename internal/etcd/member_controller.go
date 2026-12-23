@@ -116,7 +116,7 @@ func (r *EtcdMemberReconciler) cleanUp(ctx context.Context, member *etcdv1alpha1
 	if !slices.Contains(member.Finalizers, etcdv1alpha1.EtcdMemberFinalizer) {
 		return ctrl.Result{}, nil
 	}
-	gone, err := deleteMemberData(ctx, r.Client, r.PKI, member)
+	gone, err := deleteMemberData(ctx, r.Client, r.PKI, r.directReader(), member)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -145,7 +145,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 		return ctrl.Result{}, &permanentError{err: err}
 	}
 	for _, certificate := range certificates {
-		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Certificate{}, certificate,
+		if _, err := converge(ctx, r.PKI, r.directReader(), &certmanagerv1.Certificate{}, certificate,
 			adoptObject(member, etcdv1alpha1.EtcdMemberLabel, "Certificate", replaceField(certificateSpec))); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -185,7 +185,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 				// event into one.
 				r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
 					"the Pod template of %s is invalid: %v", member.Name, err)
-				return ctrl.Result{RequeueAfter: settledRequeue}, nil
+				return ctrl.Result{RequeueAfter: r.settledRequeue()}, nil
 			}
 			return ctrl.Result{}, err
 		}
@@ -371,9 +371,13 @@ func memberIsSeed(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMe
 	return ok && ordinal == 0
 }
 
-// deleteMemberData deletes the Pod and the claims of a member whose identity
-// is gone, and reports whether both are gone.
-func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1alpha1.EtcdMember) (bool, error) {
+// deleteMemberData deletes the Pod, the claims, the Certificates and the
+// Secrets of a member whose identity is gone, and reports whether everything
+// is gone. The PKI objects are read through direct, straight from the API
+// server, as nothing irreversible may rely on what a cache holds, and deleted
+// through pki.
+func deleteMemberData(ctx context.Context, c, pki client.Client, direct client.Reader,
+	member *etcdv1alpha1.EtcdMember) (bool, error) {
 	gone := true
 	pod := &corev1.Pod{}
 	switch err := c.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
@@ -415,11 +419,10 @@ func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1a
 	}
 	// The certificates and Secrets of the member go with it: a member
 	// replaced at the same ordinal must not find a Certificate owned by the
-	// member it replaces. They are read through the direct client: the cache
-	// of the manager does not watch the PKI types.
+	// member it replaces.
 	for _, name := range []string{member.Name + peerSuffix, member.Name + serverSuffix} {
 		certificate := &certmanagerv1.Certificate{}
-		switch err := pki.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, certificate); {
+		switch err := direct.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, certificate); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return false, fmt.Errorf("reading the Certificate %s of EtcdMember %s: %w", name, member.Name, err)
@@ -432,7 +435,7 @@ func deleteMemberData(ctx context.Context, c, pki client.Client, member *etcdv1a
 			gone = false
 		}
 		secret := &corev1.Secret{}
-		switch err := pki.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, secret); {
+		switch err := direct.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: name}, secret); {
 		case apierrors.IsNotFound(err):
 		case err != nil:
 			return false, fmt.Errorf("reading the Secret %s of EtcdMember %s: %w", name, member.Name, err)

@@ -44,7 +44,7 @@ func TestMemberCleanupLeavesSnapshotClaims(t *testing.T) {
 	if err := h.client.Create(ctx, snapshotClaim); err != nil {
 		t.Fatalf("creating the snapshot claim: %v", err)
 	}
-	if _, err := deleteMemberData(ctx, h.client, h.client, member); err != nil {
+	if _, err := deleteMemberData(ctx, h.client, h.client, h.client, member); err != nil {
 		t.Fatalf("deleteMemberData: %v", err)
 	}
 	stored := &corev1.PersistentVolumeClaim{}

@@ -344,9 +344,12 @@ func (r *EtcdClusterReconciler) activeCA(ctx context.Context, cluster *etcdv1alp
 		}
 		return certstate.EncodeCertificate(certificates[0]), certstate.EncodeCertificates(certificates), true, nil
 	}
+	// The Issuer of the user and the Secret it signs with carry no cluster
+	// label: they are in no cache scoped by it, and are read straight from
+	// the API server.
 	issuer := &certmanagerv1.Issuer{}
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Spec.CA.IssuerRef.Name}
-	switch err := r.PKI.Get(ctx, key, issuer); {
+	switch err := r.directReader().Get(ctx, key, issuer); {
 	case apierrors.IsNotFound(err):
 		return nil, nil, false, nil
 	case err != nil:
@@ -355,7 +358,7 @@ func (r *EtcdClusterReconciler) activeCA(ctx context.Context, cluster *etcdv1alp
 	if issuer.Spec.CA == nil || issuer.Spec.CA.SecretName == "" {
 		return nil, nil, false, nil
 	}
-	secret, err := r.pkiGetSecret(ctx, cluster.Namespace, issuer.Spec.CA.SecretName)
+	secret, err := getSecret(ctx, r.directReader(), cluster.Namespace, issuer.Spec.CA.SecretName)
 	if err != nil || secret == nil {
 		return nil, nil, false, err
 	}
@@ -424,7 +427,7 @@ func (r *EtcdClusterReconciler) ensureCARotationSigner(ctx context.Context,
 	if err != nil {
 		return &permanentError{err: err}
 	}
-	if _, err := converge(ctx, r.PKI, r.PKI, &corev1.Secret{}, desired,
+	if _, err := converge(ctx, r.PKI, r.directReader(), &corev1.Secret{}, desired,
 		adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Secret",
 			replaceField(func(secret *corev1.Secret) *map[string][]byte { return &secret.Data }))); err != nil {
 		return err
@@ -432,12 +435,21 @@ func (r *EtcdClusterReconciler) ensureCARotationSigner(ctx context.Context,
 	return nil
 }
 
-// pkiGetSecret reads a Secret straight from the API server; nil means it is
-// not there.
+// pkiGetSecret reads one of the Secrets of the cluster's own PKI through
+// PKI: the root, the signer of a rotation, the admin certificate and the
+// certificates of the members, all labelled for their cluster and read from
+// the cache of the manager when the host merged CacheOptions into it. nil
+// means the Secret is not there.
 func (r *EtcdClusterReconciler) pkiGetSecret(ctx context.Context, namespace, name string) (*corev1.Secret, error) {
+	return getSecret(ctx, r.PKI, namespace, name)
+}
+
+// getSecret reads the Secret called name in namespace through reader; nil
+// means it is not there.
+func getSecret(ctx context.Context, reader client.Reader, namespace, name string) (*corev1.Secret, error) {
 	secret := &corev1.Secret{}
 	key := types.NamespacedName{Namespace: namespace, Name: name}
-	switch err := r.PKI.Get(ctx, key, secret); {
+	switch err := reader.Get(ctx, key, secret); {
 	case apierrors.IsNotFound(err):
 		return nil, nil
 	case err != nil:
@@ -460,12 +472,15 @@ func (r *EtcdClusterReconciler) triggerEtcdCARotation(ctx context.Context,
 }
 
 // requestCertificateIssuance sets the Issuing condition cert-manager reacts
-// to on the Certificate called name, when it is not issuing already.
+// to on the Certificate called name, when it is not issuing already. The
+// Certificate is read straight from the API server: asking cert-manager to
+// re-issue is not repeated, and a cache could still hold the condition as it
+// was before an earlier request.
 func (r *EtcdClusterReconciler) requestCertificateIssuance(ctx context.Context, namespace, name string) error {
 	key := types.NamespacedName{Namespace: namespace, Name: name}
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		certificate := &certmanagerv1.Certificate{}
-		switch err := r.PKI.Get(ctx, key, certificate); {
+		switch err := r.directReader().Get(ctx, key, certificate); {
 		case apierrors.IsNotFound(err):
 			return nil
 		case err != nil:

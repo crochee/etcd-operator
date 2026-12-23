@@ -182,36 +182,47 @@ func TestMemberWithAPodIsLeftAloneByAnInvalidTemplate(t *testing.T) {
 }
 
 // A member without a Pod still reports a template it cannot render, as a
-// Warning event on the member, and looks again slowly: nothing else wakes it
-// while the template that breaks it stays. No Pod is created.
+// Warning event on the member, and looks again after the settled requeue,
+// Options.SettledRequeue: nothing else wakes it while the template that breaks
+// it stays. No Pod is created.
 func TestMemberWithoutAPodReportsAnInvalidTemplate(t *testing.T) {
 	for name, template := range lazyInvalidTemplates() {
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			cluster := testCluster()
-			member := lazyMember(cluster, template)
-			objects := append([]client.Object{cluster, member, lazyClaim(member)}, lazyCertificates(cluster, member)...)
-			c := fake.NewClientBuilder().WithScheme(etcdScheme).WithObjects(objects...).Build()
-			recorder := events.NewFakeRecorder(8)
-			r := lazyReconciler(c, recorder)
+		for _, requeue := range []struct {
+			name string
+			set  time.Duration
+			want time.Duration
+		}{
+			{"configured", 7 * time.Second, 7 * time.Second},
+			{"default", 0, defaultSettledRequeue},
+		} {
+			t.Run(name+"/"+requeue.name, func(t *testing.T) {
+				ctx := context.Background()
+				cluster := testCluster()
+				member := lazyMember(cluster, template)
+				objects := append([]client.Object{cluster, member, lazyClaim(member)}, lazyCertificates(cluster, member)...)
+				c := fake.NewClientBuilder().WithScheme(etcdScheme).WithObjects(objects...).Build()
+				recorder := events.NewFakeRecorder(8)
+				r := lazyReconciler(c, recorder)
+				r.SettledRequeue = requeue.set
 
-			result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(member)})
-			if err != nil {
-				t.Fatalf("an invalid template should not be a transient error: %v", err)
-			}
-			if result.RequeueAfter != settledRequeue {
-				t.Errorf("an invalid template should requeue after %v, got %v", settledRequeue, result.RequeueAfter)
-			}
-			select {
-			case event := <-recorder.Events:
-				if !strings.Contains(event, corev1.EventTypeWarning) || !strings.Contains(event, eventMemberTemplateInvalid) {
-					t.Errorf("want a Warning %s event, got %q", eventMemberTemplateInvalid, event)
+				result, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(member)})
+				if err != nil {
+					t.Fatalf("an invalid template should not be a transient error: %v", err)
 				}
-			default:
-				t.Error("an invalid template should record a Warning event")
-			}
-			assertNoPod(t, c, member)
-		})
+				if result.RequeueAfter != requeue.want {
+					t.Errorf("an invalid template should requeue after %v, got %v", requeue.want, result.RequeueAfter)
+				}
+				select {
+				case event := <-recorder.Events:
+					if !strings.Contains(event, corev1.EventTypeWarning) || !strings.Contains(event, eventMemberTemplateInvalid) {
+						t.Errorf("want a Warning %s event, got %q", eventMemberTemplateInvalid, event)
+					}
+				default:
+					t.Error("an invalid template should record a Warning event")
+				}
+				assertNoPod(t, c, member)
+			})
+		}
 	}
 }
 
