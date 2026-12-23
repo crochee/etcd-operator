@@ -18,6 +18,11 @@ import (
 type Options struct {
 	// Client reads and writes the management cluster through the cache of the
 	// manager: the EtcdClusters, their EtcdMembers, the objects they own.
+	// The EtcdMembers and Pods of a cluster are listed through the index on
+	// their cluster label that SetupWithManager registers on that cache, so
+	// Client is the client of the manager the reconcilers are registered on,
+	// never one talking straight to the API server: it refuses that field
+	// selector (see docs/adr/0020-etcdmembers-and-pods-listed-through-the-cluster-label-index.md).
 	Client client.Client
 	// PKI reads the Secrets, Issuers and Certificates of an EtcdCluster and
 	// writes them. Left nil, Client is used: the operator's own PKI objects

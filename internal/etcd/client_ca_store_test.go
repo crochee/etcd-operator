@@ -27,11 +27,7 @@ type secretListCounter struct {
 // client returns a client of the control plane behind the counter.
 func (c *secretListCounter) client(t *testing.T) client.Client {
 	t.Helper()
-	inner, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
-	if err != nil {
-		t.Fatalf("creating the client: %v", err)
-	}
-	return interceptor.NewClient(inner, interceptor.Funcs{
+	return interceptor.NewClient(newDirectClient(t, interceptor.Funcs{}), interceptor.Funcs{
 		List: func(ctx context.Context, wrapped client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if _, ok := list.(*corev1.SecretList); ok {
 				c.lists.Add(1)

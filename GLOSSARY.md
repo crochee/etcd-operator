@@ -41,7 +41,7 @@ _Avoid_: reserved flags, locked flags
 _Avoid_: stuck member, bad member
 
 **Cluster label**:
-`etcd.crochee.io/cluster=<集群名>`：声明一个对象属于哪个 `EtcdCluster`。`EtcdMember` 的归属只认它——cluster pass 按它列成员、watch 按它映射、`kubectl get etcdmembers -l` 按它查询。operator 创建的 `EtcdMember` 还带指向集群的 controller ownerRef，这是更强的归属声明：标签被删或改成别的集群时，member controller 把它改回去（见 ADR 0016），否则没有哪个 pass 再列出这个成员，它的 ordinal 也建不出新的。没有 controller ownerRef 的成员（**Manual member**）只凭标签归属，不带标签就不属于任何集群，operator 不读它。
+`etcd.crochee.io/cluster=<集群名>`：声明一个对象属于哪个 `EtcdCluster`。`EtcdMember` 的归属只认它——cluster pass 按它列成员与 Pod（经 manager cache 上按它建的索引，见 ADR 0020）、watch 按它映射、`kubectl get etcdmembers -l` 按它查询。operator 创建的 `EtcdMember` 还带指向集群的 controller ownerRef，这是更强的归属声明：标签被删或改成别的集群时，member controller 把它改回去（见 ADR 0016），否则没有哪个 pass 再列出这个成员，它的 ordinal 也建不出新的。没有 controller ownerRef 的成员（**Manual member**）只凭标签归属，不带标签就不属于任何集群，operator 不读它。
 _Avoid_: spec.cluster, ownerRef 归属, membership field
 
 **Manual member**:

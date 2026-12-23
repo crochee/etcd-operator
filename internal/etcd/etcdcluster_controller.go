@@ -112,7 +112,10 @@ const (
 type Options struct {
 	// Client reads and writes the management cluster through the cache of the
 	// manager: the EtcdClusters, their EtcdMembers, the Services, the
-	// ConfigMaps, the Pods, the claims and the PDBs.
+	// ConfigMaps, the Pods, the claims and the PDBs. The EtcdMembers and the
+	// Pods of a cluster are listed through the index on their cluster label
+	// that SetupWithManager registers on that cache: a client talking
+	// straight to the API server is refused that field selector.
 	Client client.Client
 	// APIReader reads straight from the API server, outside the cache of the
 	// manager. The operator uses it where a cached read does not see an object
@@ -321,7 +324,7 @@ func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
 func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key client.ObjectKey) error {
 	var list etcdv1alpha1.EtcdMemberList
 	if err := r.Client.List(ctx, &list, client.InNamespace(key.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: key.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: key.Name}); err != nil {
 		return fmt.Errorf("listing the EtcdMembers of a missing EtcdCluster %s: %w", key.Name, err)
 	}
 	for i := range list.Items {
@@ -396,7 +399,7 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 func (r *EtcdClusterReconciler) etcdMembers(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([]*etcdv1alpha1.EtcdMember, error) {
 	var list etcdv1alpha1.EtcdMemberList
 	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
 		return nil, fmt.Errorf("listing the EtcdMembers of EtcdCluster %s: %w", cluster.Name, err)
 	}
 	members := make([]*etcdv1alpha1.EtcdMember, 0, len(list.Items))
@@ -644,8 +647,18 @@ func (o *Options) controllerOptions() controller.Options {
 // and claims of the members (mapped by the cluster label). Different clusters
 // reconcile in parallel, Options.MaxConcurrentReconciles at a time; one
 // cluster reconciles one pass at a time, each pass bounded by
-// Options.ReconciliationTimeout.
+// Options.ReconciliationTimeout. It also indexes the EtcdMembers and the
+// Pods of the cache by etcdv1alpha1.EtcdClusterLabel, here and nowhere else:
+// this reconciler is the only one that lists them by it, and the cache
+// refuses the same index twice. Recording an index never waits on the cache,
+// so context.Background() is all the call needs.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	for _, kind := range []client.Object{&etcdv1alpha1.EtcdMember{}, &corev1.Pod{}} {
+		if err := mgr.GetFieldIndexer().IndexField(context.Background(), kind, etcdv1alpha1.EtcdClusterLabel,
+			clusterLabelIndexValue); err != nil {
+			return fmt.Errorf("indexing the %Ts by the %s label: %w", kind, etcdv1alpha1.EtcdClusterLabel, err)
+		}
+	}
 	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdCluster{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
@@ -658,6 +671,18 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.And(labelled, statusOnlyUpdatesIgnored()))).
 		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// clusterLabelIndexValue is the bucket of an object in the indexes the
+// cluster reconciler keeps on the cache of its manager, the EtcdMembers and
+// the Pods: the EtcdCluster its cluster label names. An object without the
+// label is in no bucket.
+func clusterLabelIndexValue(object client.Object) []string {
+	name := object.GetLabels()[etcdv1alpha1.EtcdClusterLabel]
+	if name == "" {
+		return nil
+	}
+	return []string{name}
 }
 
 // belongsToAnEtcdCluster reports whether an object is one of an EtcdCluster:

@@ -322,7 +322,7 @@ func (p *pass) loadPods(ctx context.Context) error {
 	p.pods = map[string]*corev1.Pod{}
 	var pods corev1.PodList
 	if err := p.r.Client.List(ctx, &pods, client.InNamespace(p.cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name}); err != nil {
 		return fmt.Errorf("listing the Pods of EtcdCluster %s: %w", p.cluster.Name, err)
 	}
 	for i := range pods.Items {

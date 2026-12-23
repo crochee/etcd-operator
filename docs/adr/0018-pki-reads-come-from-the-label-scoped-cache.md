@@ -87,11 +87,9 @@ Issuer、旧版 `<cluster>-pod-template` ConfigMap 各一次 GET，Client CA Sec
 - **更难的地方**：缓存模式（`spec.ca.issuerRef` 的集群收敛、稳态预算）只有 envtest + 真 manager 才证明
   得了，原有 harness 用的是直连 client；稳态周期可配之后，harness 里断言 `RequeueAfter` 的用例要跟着
   配置走。
-- **不做的事**：不做标签分片，横向扩展仍靠 `--namespace`；EtcdMember 与 Pod 仍按 cluster label 列举，
-  不加 field index（ADR 0007 不变）——一次 pass 列本集群的成员与 Pod 要扫过命名空间里全部 EtcdMember
-  与 Pod，所以 pass 的代价随同一命名空间里的集群数增长（平均 3.7 毫秒在 300 集群，6.0 毫秒在 1000
-  集群）：一个进程的目标是一个命名空间里 1000 个集群，分散在多个命名空间时每个 pass 只扫自己的命名
-  空间，但内存与连接池条目照旧按集群计，再多的 fleet 按 `--namespace` 拆；不用 watch 代替稳态轮询去
-  发现证书续期或 Client CA 变化。
+- **不做的事**：不做标签分片，横向扩展仍靠 `--namespace`；不用 watch 代替稳态轮询去发现证书续期或
+  Client CA 变化。EtcdMember 与 Pod 本 ADR 写成时仍按 cluster label 扫描列举（平均 3.7 毫秒在 300
+  集群，6.0 毫秒在 1000 集群），规模实测后改为按 label 建的缓存索引，见 ADR 0020；一个进程的容量
+  从此按集群计——内存与连接池条目——再多的 fleet 按 `--namespace` 拆。
 - **复审触发**：宿主无法按标签收窄 Secret（只能全量缓存或全不缓存）；某条路径需要 read-your-writes 而
   `directReader()` 给不了；稳态周期需要与告警探测节奏分开（例如把告警探测拆成独立、更快的节奏）。
