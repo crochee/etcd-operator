@@ -56,6 +56,7 @@ type options struct {
 	maxConcurrentReconciles int
 	reconciliationTimeout   time.Duration
 	settledRequeue          time.Duration
+	maxEtcdClients          int
 	snapshotAgentImage      string
 	warmStandby             bool
 }
@@ -77,6 +78,9 @@ func (o options) validate() error {
 	}
 	if o.settledRequeue < time.Second {
 		return fmt.Errorf("--settled-requeue must be at least 1s, got %s", o.settledRequeue)
+	}
+	if o.maxEtcdClients < 1 {
+		return fmt.Errorf("--max-etcd-clients must be at least 1, got %d", o.maxEtcdClients)
 	}
 	return nil
 }
@@ -105,6 +109,8 @@ func main() {
 		"How long one pass over an EtcdCluster, an EtcdMember or an EtcdSnapshot may run before it returns an error and is retried.")
 	fs.DurationVar(&o.settledRequeue, "settled-requeue", 30*time.Second,
 		"How long a settled EtcdCluster, one that is Ready, scaled to zero or held by another finalizer, waits before its next pass; the pace NOSPACE and CORRUPT alarms are probed at.")
+	fs.IntVar(&o.maxEtcdClients, "max-etcd-clients", 4096,
+		"How many etcd clients the protocol client pool holds open at once; a cluster of m members holds m + 1, and past the cap a pass dials again, a TLS handshake each time.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	fs.BoolVar(&o.warmStandby, "warm-standby", false,
@@ -180,6 +186,7 @@ func run(o options) error {
 		MaxConcurrentReconciles: o.maxConcurrentReconciles,
 		ReconciliationTimeout:   o.reconciliationTimeout,
 		SettledRequeue:          o.settledRequeue,
+		MaxEtcdClients:          o.maxEtcdClients,
 	}); err != nil {
 		return err
 	}

@@ -67,7 +67,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		}
 		var adder recordingAdder
 
-		dial, err := dialer(injected, &adder)
+		dial, err := dialer(injected, &adder, 0)
 		if err != nil {
 			t.Fatalf("dialer: %v", err)
 		}
@@ -82,7 +82,7 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 	t.Run("operator dialer", func(t *testing.T) {
 		var adder recordingAdder
 
-		dial, err := dialer(nil, &adder)
+		dial, err := dialer(nil, &adder, 0)
 		if err != nil {
 			t.Fatalf("dialer: %v", err)
 		}
@@ -112,8 +112,51 @@ func TestDialerPoolsOnlyTheOperatorsDialer(t *testing.T) {
 		errRefused := errors.New("the manager is stopping")
 		adder := &recordingAdder{err: errRefused}
 
-		if _, err := dialer(nil, adder); !errors.Is(err, errRefused) {
+		if _, err := dialer(nil, adder, 0); !errors.Is(err, errRefused) {
 			t.Fatalf("dialer returned %v, want the manager's error wrapped", err)
 		}
 	})
+}
+
+// The pool the dialer builds when nothing is injected holds the clients
+// maxEtcdClients names, and 4096 when it is left at zero: a pool of two makes
+// room for the client of a third key by closing the one released first, and
+// the default cap sees no eviction that far. It is the pool SetupWithManager
+// asks for with Options.MaxEtcdClients.
+func TestDialerPoolsAtMostMaxEtcdClients(t *testing.T) {
+	material := newTLSMaterial(t)
+	identity := Identity{CA: material.caPEM, Certificate: material.certPEM, Key: material.keyPEM}
+	for _, tc := range []struct {
+		name      string
+		max       int
+		evictions float64
+	}{
+		{name: "two", max: 2, evictions: 1},
+		{name: "the default", max: 0, evictions: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			adder := &recordingAdder{}
+			dial, err := dialer(nil, adder, tc.max)
+			if err != nil {
+				t.Fatalf("the dialer: %v", err)
+			}
+			evictionsBefore := readPoolMetrics(t).evictions
+			for _, endpoint := range poolEndpoints("c-0", "c-1", "c-2") {
+				protocol, err := dial(context.Background(), []string{endpoint}, identity)
+				if err != nil {
+					t.Fatalf("dialing %s: %v", endpoint, err)
+				}
+				releasePool(t, protocol)
+			}
+			if evictions := readPoolMetrics(t).evictions - evictionsBefore; evictions != tc.evictions {
+				t.Errorf("a pool of %d clients evicted %d clients for three keys, want %v", tc.max, int64(evictions), tc.evictions)
+			}
+			// The manager is stopping: the pool closes what it holds.
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			if err := adder.added[0].(*ClientPool).Start(ctx); err != nil {
+				t.Errorf("stopping the pool: %v", err)
+			}
+		})
+	}
 }

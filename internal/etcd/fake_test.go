@@ -2,7 +2,10 @@ package etcd
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"sync"
 )
 
@@ -15,8 +18,9 @@ type dialRecord struct {
 
 // fakeProtocol is the etcd protocol as a test scripts it: the members,
 // cluster ID, alarms, revision, authentication and client users it holds,
-// recording every call and failing the calls it is told to fail. It is safe
-// for concurrent use: a reconciler may dial several protocols at once.
+// recording every call and failing the calls it is told to fail. Every dial
+// hands out a view of the one fake. It is safe for concurrent use: a
+// reconciler may dial several protocols at once.
 type fakeProtocol struct {
 	mu          sync.Mutex
 	members     []Member
@@ -40,8 +44,9 @@ func newFakeProtocol() *fakeProtocol {
 	return &fakeProtocol{failures: map[string]error{}, nextID: 1000}
 }
 
-// dial returns a DialFunc handing out the fake, recording the endpoints and
-// the identity of every dial.
+// dial returns a DialFunc handing out a view of the fake that knows the
+// endpoint it was dialed to, recording the endpoints and the identity of
+// every dial.
 func (f *fakeProtocol) dial(ctx context.Context, endpoints []string, identity Identity) (Protocol, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -59,7 +64,7 @@ func (f *fakeProtocol) dial(ctx context.Context, endpoints []string, identity Id
 	if err := f.failures["Dial"]; err != nil {
 		return nil, err
 	}
-	return f, nil
+	return &dialedFake{fakeProtocol: f, endpoint: firstURL(endpoints)}, nil
 }
 
 // mark records the call of the method and returns the scripted failure, if
@@ -81,24 +86,40 @@ func (f *fakeProtocol) Members(ctx context.Context) ([]Member, uint64, error) {
 	return slices.Clone(f.members), f.clusterID, nil
 }
 
-// MemberStatuses returns the fake's members for the names asked, with the
-// readiness the test set: the fake does not model an unreachable member on
-// its own.
-func (f *fakeProtocol) MemberStatuses(ctx context.Context, members []Member) []Member {
+// Status answers nothing: only a dial knows the member to answer for, see
+// dialedFake.
+func (f *fakeProtocol) Status(context.Context) (Member, error) {
+	return Member{}, errors.New("the fake answers a Status only through a dial to a member")
+}
+
+// dialedFake is the fake as one dial hands it out: the fake every dial
+// shares, so the calls and the scripted failures stay in one place, knowing
+// the endpoint it was dialed to.
+type dialedFake struct {
+	*fakeProtocol
+	endpoint string
+}
+
+// Status answers for the member the endpoint names, as the test set it: the
+// first DNS label of the client URL, https://<member>.<cluster>.<ns>.svc:2379.
+// A member that is not Ready answers nothing, as a member that is down does
+// not; the fake does not model one that is slow on its own.
+func (f *dialedFake) Status(ctx context.Context) (Member, error) {
 	if err := ctx.Err(); err != nil {
-		return members
+		return Member{}, err
 	}
+	if err := f.mark("Status"); err != nil {
+		return Member{}, err
+	}
+	name := dnsLabel(f.endpoint)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	out := slices.Clone(members)
-	for i := range out {
-		for _, member := range f.members {
-			if member.Name == out[i].Name && member.Name != "" {
-				out[i].Ready, out[i].Leader = member.Ready, member.Leader
-			}
+	for _, member := range f.members {
+		if member.Ready && named(member, name) {
+			return member, nil
 		}
 	}
-	return out
+	return Member{}, fmt.Errorf("member %s does not answer its status", name)
 }
 
 // AddLearner adds the member to what the fake lists, as a learner that does
@@ -227,4 +248,25 @@ func (f *fakeProtocol) MoveLeader(ctx context.Context, transferee uint64) error 
 // Close records the closing of the client.
 func (f *fakeProtocol) Close() error { return f.mark("Close") }
 
-var _ Protocol = (*fakeProtocol)(nil)
+// named reports whether the member is the one a client URL's first DNS label
+// names: by its name, or by its own client URL when the test left it
+// nameless.
+func named(member Member, name string) bool {
+	if member.Name != "" {
+		return member.Name == name
+	}
+	return dnsLabel(member.ClientURL) == name
+}
+
+// dnsLabel returns the first DNS label of the host of a URL: the name of the
+// member a client URL reaches.
+func dnsLabel(url string) string {
+	label, _, _ := strings.Cut(strings.TrimPrefix(url, "https://"), ".")
+	return label
+}
+
+var (
+	_ Protocol = (*fakeProtocol)(nil)
+	_ Protocol = (*dialedFake)(nil)
+	_ Protocol = (*poolClient)(nil)
+)

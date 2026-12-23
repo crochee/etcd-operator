@@ -61,8 +61,9 @@ func testListingMembers(cluster *etcdv1alpha1.EtcdCluster, names ...string) []Me
 }
 
 // A live refresh populates the listed view, names the status view from the
-// members and the peer URLs, exposes the live cluster ID, and dials the
-// non-terminating members' client URLs.
+// members and the peer URLs, exposes the live cluster ID, dials the
+// non-terminating members' client URLs and probes each listed member on its
+// own connection, and returns the alarms the members raised, each once.
 func TestMembershipRefreshPopulatesViewsAndClusterID(t *testing.T) {
 	ctx := context.Background()
 	cluster := testCluster()
@@ -73,8 +74,10 @@ func TestMembershipRefreshPopulatesViewsAndClusterID(t *testing.T) {
 		{ID: 102, Name: "events-1", PeerURL: PeerURL(cluster, "events-1"), ClientURL: ClientURL(cluster, "events-1"), Learner: true},
 	}
 	fake.clusterID = 42
+	// Every member reports the alarms of the cluster: a pass counts each once.
+	fake.alarms = []Alarm{{Type: "NOSPACE", MemberID: 101}, {Type: "CORRUPT", MemberID: 102}}
 	m := newMembership(cluster, members, nil)
-	protocol := m.refresh(ctx, fake.dial, Identity{CA: []byte("ca")})
+	protocol, alarms := m.refresh(ctx, fake.dial, Identity{CA: []byte("ca")})
 	if protocol == nil {
 		t.Fatal("refresh should return the open protocol")
 	}
@@ -100,13 +103,54 @@ func TestMembershipRefreshPopulatesViewsAndClusterID(t *testing.T) {
 		t.Errorf("status view mismatch (-want +got):\n%s", diff)
 	}
 	wantEndpoints := []string{ClientURL(cluster, "events-0"), ClientURL(cluster, "events-1")}
-	if len(fake.dials) != 1 || !slices.Equal(fake.dials[0].Endpoints, wantEndpoints) {
-		t.Errorf("dial endpoints: want %v, got %v", wantEndpoints, fake.dials)
+	if len(fake.dials) != 3 || !slices.Equal(fake.dials[0].Endpoints, wantEndpoints) {
+		t.Errorf("dial endpoints: want %v and a probe of each member, got %v", wantEndpoints, fake.dials)
+	}
+	// Each listed member is probed over a connection dialed to its client
+	// URL alone.
+	wantProbes := slices.Sorted(slices.Values([]string{ClientURL(cluster, "events-0"), ClientURL(cluster, "events-1")}))
+	if got := probedDials(fake.dials[1:]); !slices.Equal(got, wantProbes) {
+		t.Errorf("probe dials: want %v, got %v", wantProbes, got)
+	}
+	// The alarms come from the probes: every member reports those of the
+	// cluster, and a pass counts each once. Here one member answers.
+	if diff := cmp.Diff([]Alarm{{Type: "NOSPACE", MemberID: 101}, {Type: "CORRUPT", MemberID: 102}}, alarms); diff != "" {
+		t.Errorf("the alarms the answering member raised (-want +got):\n%s", diff)
 	}
 }
 
+// Every member reports the alarms of the cluster: the refresh hands the pass
+// each alarm once, however many members answered.
+func TestMembershipRefreshCountsEachAlarmOnce(t *testing.T) {
+	cluster := testCluster()
+	members := []*etcdv1alpha1.EtcdMember{testMembershipMember(t, cluster, 0), testMembershipMember(t, cluster, 1)}
+	fake := newFakeProtocol()
+	fake.members = testListingMembers(cluster, "events-0", "events-1")
+	fake.alarms = []Alarm{{Type: "NOSPACE", MemberID: 101}, {Type: "CORRUPT", MemberID: 102}}
+	m := newMembership(cluster, members, nil)
+
+	protocol, alarms := m.refresh(context.Background(), fake.dial, Identity{})
+	// Closing failure leaves nothing a retry fixes.
+	_ = protocol.Close()
+
+	if diff := cmp.Diff(fake.alarms, alarms); diff != "" {
+		t.Errorf("two members answering, the alarms should still come once each (-want +got):\n%s", diff)
+	}
+}
+
+// probedDials returns the endpoints of the dials that asked for one, sorted.
+func probedDials(dials []dialRecord) []string {
+	var probed []string
+	for _, dial := range dials {
+		if len(dial.Endpoints) == 1 {
+			probed = append(probed, dial.Endpoints[0])
+		}
+	}
+	return slices.Sorted(slices.Values(probed))
+}
+
 // A failed dial leaves the membership unknown: not live, with the dial error,
-// the stored status view untouched and no protocol call made.
+// the stored status view untouched, no protocol call made, nothing probed.
 func TestMembershipRefreshDialFailureIsUnknown(t *testing.T) {
 	ctx := context.Background()
 	cluster := testCluster()
@@ -117,8 +161,8 @@ func TestMembershipRefreshDialFailureIsUnknown(t *testing.T) {
 	fake := newFakeProtocol()
 	fake.failures["Dial"] = errors.New("etcd is down")
 	m := newMembership(cluster, members, initial)
-	if protocol := m.refresh(ctx, fake.dial, Identity{}); protocol != nil {
-		t.Fatal("a failed dial should return no protocol")
+	if protocol, alarms := m.refresh(ctx, fake.dial, Identity{}); protocol != nil || alarms != nil {
+		t.Fatalf("a failed dial should return no protocol and no alarms, got %v and %v", protocol, alarms)
 	}
 	if m.isLive() {
 		t.Fatal("a failed dial should not be live")
@@ -139,7 +183,8 @@ func TestMembershipRefreshDialFailureIsUnknown(t *testing.T) {
 
 // When etcd answers the dial but not the member list, the known status
 // members are probed on their own and their readiness moves, while the
-// membership stays unknown for lookups.
+// membership stays unknown for lookups; no alarms come back, since nothing
+// is remediated without a quorum.
 func TestMembershipRefreshMembersFailureProbesKnownMembers(t *testing.T) {
 	ctx := context.Background()
 	cluster := testCluster()
@@ -152,9 +197,18 @@ func TestMembershipRefreshMembersFailureProbesKnownMembers(t *testing.T) {
 	fake.failures["Members"] = errors.New("quorum lost")
 	fake.members = []Member{{Name: "events-1", Ready: true}}
 	m := newMembership(cluster, members, initial)
-	protocol := m.refresh(ctx, fake.dial, Identity{})
+	protocol, alarms := m.refresh(ctx, fake.dial, Identity{})
 	if protocol == nil {
 		t.Fatal("refresh should return the protocol when the dial succeeded")
+	}
+	if alarms != nil {
+		t.Errorf("a cluster whose member list does not answer should report no alarms, got %v", alarms)
+	}
+	// Each known member is probed over a connection dialed to its client
+	// URL alone, beside the client that was to list them.
+	wantProbes := slices.Sorted(slices.Values([]string{ClientURL(cluster, "events-0"), ClientURL(cluster, "events-1")}))
+	if got := probedDials(fake.dials[1:]); len(fake.dials) != 3 || !slices.Equal(got, wantProbes) {
+		t.Errorf("the fallback should probe each known member on a connection of its own: %d dials, probes %v, want %v", len(fake.dials), got, wantProbes)
 	}
 	// Closing failure leaves nothing a retry fixes.
 	_ = protocol.Close()
@@ -177,7 +231,7 @@ func TestMembershipRefreshMembersFailureProbesKnownMembers(t *testing.T) {
 }
 
 // A cluster with no non-terminating member has no endpoint to dial: refresh
-// does nothing and records no error.
+// dials nothing, probes nothing and records no error.
 func TestMembershipRefreshWithoutEndpointsDoesNotDial(t *testing.T) {
 	ctx := context.Background()
 	cluster := testCluster()
@@ -187,8 +241,8 @@ func TestMembershipRefreshWithoutEndpointsDoesNotDial(t *testing.T) {
 	member.Finalizers = []string{etcdv1alpha1.EtcdMemberFinalizer}
 	fake := newFakeProtocol()
 	m := newMembership(cluster, []*etcdv1alpha1.EtcdMember{member}, nil)
-	if protocol := m.refresh(ctx, fake.dial, Identity{}); protocol != nil {
-		t.Fatal("a cluster with nothing to dial should return no protocol")
+	if protocol, alarms := m.refresh(ctx, fake.dial, Identity{}); protocol != nil || alarms != nil {
+		t.Fatalf("a cluster with nothing to dial should return no protocol and no alarms, got %v and %v", protocol, alarms)
 	}
 	if m.isLive() || m.liveError() != nil {
 		t.Errorf("a cluster with nothing to dial should stay cleanly unobserved, got live %v error %v", m.isLive(), m.liveError())
@@ -214,8 +268,9 @@ func TestMembershipLookupIsTriState(t *testing.T) {
 	fake := newFakeProtocol()
 	fake.members = []Member{{ID: 101, PeerURL: PeerURL(cluster, "events-0"), ClientURL: ClientURL(cluster, "events-0"), Ready: true}}
 	listed := newMembership(cluster, members, nil)
+	protocol, _ := listed.refresh(ctx, fake.dial, Identity{})
 	// Closing failure leaves nothing a retry fixes.
-	_ = listed.refresh(ctx, fake.dial, Identity{}).Close()
+	_ = protocol.Close()
 	entry, state := listed.lookup(members[0])
 	if state != listingListed || entry == nil || entry.ID != 101 {
 		t.Fatalf("a listed member should come back listed, got %v %v", entry, state)
@@ -285,8 +340,9 @@ func TestMembershipRemoveDropsFromBothViews(t *testing.T) {
 	fake := newFakeProtocol()
 	fake.members = testListingMembers(cluster, "events-0", "events-1")
 	m := newMembership(cluster, members, nil)
+	protocol, _ := m.refresh(ctx, fake.dial, Identity{})
 	// Closing failure leaves nothing a retry fixes.
-	_ = m.refresh(ctx, fake.dial, Identity{}).Close()
+	_ = protocol.Close()
 
 	snapshot := m.statusEntries()
 	m.remove("events-1", 102)

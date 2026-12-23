@@ -10,9 +10,10 @@ import (
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
 // reconcilers on mgr with opts, and what the three share: the protocol client
-// pool behind their dialer when opts.Dial is nil, and the cache of the Client
-// CA Secrets that spares a pass its list. Left out, PKI is the client, the
-// API reader, the scheme and the recorder are the manager's, and the Client CA
+// pool behind their dialer when opts.Dial is nil, holding opts.MaxEtcdClients
+// clients, and the cache of the Client CA Secrets that spares a pass its
+// list. Left out, PKI is the client, the API reader, the scheme and the
+// recorder are the manager's, the pool holds 4096 clients, and the Client CA
 // Secrets are listed again at most once per settled requeue.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
@@ -31,7 +32,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if options.Recorder == nil {
 		options.Recorder = mgr.GetEventRecorder("etcd-operator")
 	}
-	dial, err := dialer(options.Dial, mgr)
+	dial, err := dialer(options.Dial, mgr, options.MaxEtcdClients)
 	if err != nil {
 		return err
 	}
@@ -64,12 +65,13 @@ type runnableAdder interface {
 
 // dialer returns the DialFunc the reconcilers use: the one the host
 // injected, as it is; left out, the operator's own dialer behind a protocol
-// client pool registered on mgr.
-func dialer(injected DialFunc, mgr runnableAdder) (DialFunc, error) {
+// client pool of maxClients clients registered on mgr (zero takes the
+// default, defaultPoolMaxSize).
+func dialer(injected DialFunc, mgr runnableAdder, maxClients int) (DialFunc, error) {
 	if injected != nil {
 		return injected, nil
 	}
-	pool := NewClientPool(Dialer(zap.NewNop()), 0, 0)
+	pool := NewClientPool(Dialer(zap.NewNop()), 0, maxClients)
 	if err := mgr.Add(pool); err != nil {
 		return nil, fmt.Errorf("registering the protocol client pool: %w", err)
 	}

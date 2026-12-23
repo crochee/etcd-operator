@@ -105,10 +105,11 @@ stamps it on the Pod it starts and deletes a Pod that does not carry it;
 `etcd.crochee.io/pod-template-hash` on the Pod says what the Pod was built
 from, and `etcd.crochee.io/removed-from-etcd` says the member is out of etcd
 and its data may go. Every pass of the cluster controller
-refreshes live state from etcd first (`MemberList`, per-member `Status`,
-`AlarmList` on the main connection and then once per member in parallel
-under 3s each, `AuthEnabled`, cluster ID) over clients of the protocol
-client pool; status observation fields are never
+refreshes live state from etcd first (`MemberList`, `AuthEnabled` and the
+cluster ID over the cluster's own client; per member, over a client dialed
+to that member alone, `Status` then `AlarmList`, the members in parallel
+under 3s each) over clients of the protocol client pool, so a settled pass
+makes no TLS handshake; status observation fields are never
 decision inputs, except a member's own `status.readyTemplateHash`: the
 operator's memory of the template the member last answered under, not an
 observation field. Scaling adds one learner at a time and promotes it only when
@@ -138,18 +139,23 @@ answers; a cluster with a dead member but a live `MemberList` keeps its 5s
 (ADR 0019). A settled cluster is looked at every settled period
 (`SettledRequeue`, 30s, also the NOSPACE / CORRUPT alarm probe cadence and
 the TTL of the Client CA list). The standalone flags are
-`--max-concurrent-reconciles`, `--reconciliation-timeout`, `--settled-requeue`
-and `-warm-standby` (the standby replica starts the controller sources and
-fills its queues before it is leader, controller-runtime's `EnableWarmup`: off
-by default, on in the Deployment); `kcm` passes the first three through
-`controller.Options`.
+`--max-concurrent-reconciles`, `--reconciliation-timeout`, `--settled-requeue`,
+`--max-etcd-clients` (how many etcd clients the protocol client pool holds,
+4096 by default) and `-warm-standby` (the standby replica starts the
+controller sources and fills its queues before it is leader,
+controller-runtime's `EnableWarmup`: off by default, on in the Deployment);
+`kcm` passes the first four through `controller.Options`.
 
 **Steady-state cost and capacity.** A settled pass makes no request to the
 API server (ADR 0018) and writes nothing: `internal/etcd/steady_state_test.go`
 asserts it (5 clusters, settled requeue 1s: no GET, no write, at most one LIST
-per period for the whole process, no pool miss). It costs 3 + 2m etcd RPCs and
-m TLS handshakes: clientv3 opens a connection for every `Status` and closes
-it; the other RPCs ride the connections the pool keeps. `make scale`
+per period for the whole process, no pool miss). It costs 2 + 2m etcd RPCs
+(m members: `MemberList` and `AuthEnabled` on the client of the cluster,
+`Status` then `AlarmList` on each member's own client) and no TLS
+handshake: every RPC rides a connection the pool keeps. clientv3's own
+`Status` opens a connection per call (2-3ms of CPU, 100 a second at 1000
+clusters); the operator asks it on the connection dialed to the member, which
+the probe of the member also asks for its alarms (ADR 0019). `make scale`
 (`internal/etcd/scale_test.go`, built with `-tags scale`, on the fleet
 `internal/etcd/fleet_test.go` builds; `SCALE_CLUSTERS`, `SCALE_WINDOW`)
 measures a settled fleet in one namespace at the 30s requeue and prints the
@@ -163,10 +169,12 @@ the test process with fake protocols in the pool: a real pooled etcd client,
 measured against a fake etcd in another process, costs about 100KiB of RSS
 for one connection (5 goroutines) and the main client of a three-member
 cluster about 281KiB (a connection per endpoint under clientv3's round robin,
-9 goroutines), so the 4000 clients of 1000 clusters add about 567MiB. The cap
-of 4096 entries stands for 1024 three-member clusters (four each: the main
-client and one alarm client per member) or 682 five-member clusters (six
-each); past it the evictions bring the handshakes back, and the fleet is split
+9 goroutines), so the 4000 clients of 1000 clusters add about 567MiB. The
+default cap of 4096 entries stands for 1024 three-member clusters (four
+each: the main client and one client per member, which carries its `Status`
+and alarms) or 682 five-member clusters (six each); `--max-etcd-clients`
+raises it, together with the memory limit, since every client costs memory.
+Past the cap the evictions bring the handshakes back, and the fleet is split
 with `--namespace`. Known limit: a pass lists the EtcdMembers and Pods of its
 cluster by the cluster label, which scans every EtcdMember and Pod of the
 namespace, so a pass costs more the more clusters share one namespace (3.7ms
@@ -380,8 +388,9 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `internal/etcd/snapshot_controller.go`, `backup.go` | the EtcdSnapshot reconciler, its Job/PVC renderers and prune ordering; the cluster backup schedule and per-member retention |
 | `internal/snapshot/save.go`, `s3.go` | the `snapshot-save` agent and the streaming SigV4 PUT/DELETE client |
 | `internal/etcd/lifecycle.go` | pure quorum arithmetic, victim and roll selection, phase decisions |
-| `internal/etcd/client.go`, `membership.go` | the etcd protocol interface and its `client/v3` implementation |
-| `internal/etcd/pool.go` | the protocol client pool behind the operator's dialer: key, lease and release, idle sweep, cap with LRU eviction, metrics |
+| `internal/etcd/client.go`, `membership.go` | the etcd protocol interface and its `client/v3` implementation: `Status` rides the connection the client holds |
+| `internal/etcd/probe.go` | the probe of the members: `Status` then `Alarms` per member over one pooled single-endpoint connection each, in parallel under 3s a call; `member_views.go` runs it from the live refresh |
+| `internal/etcd/pool.go` | the protocol client pool behind the operator's dialer: key, lease and release, idle sweep, cap (`MaxEtcdClients`, 4096) with LRU eviction, metrics |
 | `controller/cache.go` | `CacheOptions`: the manager cache scoped to the operator's labels, the PKI the operator owns included |
 | `internal/etcd/fleet_test.go` | the fleet N settled clusters are built with (real renderers, a real manager with the three controllers, a per-cluster fake etcd protocol); what the steady-state budget test and the scale test run on |
 | `internal/etcd/scale_test.go` | `TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
@@ -416,9 +425,9 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 
 | Seam | What it proves | Command |
 |---|---|---|
-| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms (probed per member in parallel), unreachable backoff sequence, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization by `spec.cluster` (another cluster's snapshots are not listed), backup schedule and retention, Client CA freshness, zero-write settled pass; a real manager with the three controllers: their shared concurrency, the deadline on a pass | `make test` (or `make test-envtest`) |
+| envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms (each member probed in parallel over its own pooled connection for its status and its alarms; a probe that never answers is skipped at its timeout), unreachable backoff sequence, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization by `spec.cluster` (another cluster's snapshots are not listed), backup schedule and retention, Client CA freshness, zero-write settled pass; a real manager with the three controllers: their shared concurrency, the deadline on a pass | `make test` (or `make test-envtest`) |
 | steady-state budget | envtest, a real manager with the three controllers and a per-cluster fake etcd protocol: 5 settled clusters, settled requeue 1s; once settled, a pass makes no request to the API server — GET and write deltas 0, LIST delta at most one per period (the Client CA list), the member and snapshot controllers reconcile nothing, the pool misses nothing | `make test` |
-| protocol | the real `clientv3` path against a fake etcd gRPC server over TLS: status, cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
+| protocol | the real `clientv3` path against a fake etcd gRPC server over TLS that counts its connections: `MemberList` opens none after the first pass, a member's `Status` rides the connection dialed to it (two connections per member over two passes: the cluster's client and the member's probe, where clientv3's own `Status` opened one per call), cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
 | scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors) | `make scale` (`-tags scale`; not in `make test`) |
 | kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |

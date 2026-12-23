@@ -477,6 +477,28 @@ func (h *harness) raiseAlarm(alarm Alarm) {
 	h.protocol.alarms = append(h.protocol.alarms, alarm)
 }
 
+// dialMark is where probedDialsSince starts counting the dials.
+func (h *harness) dialMark() int {
+	h.protocol.mu.Lock()
+	defer h.protocol.mu.Unlock()
+	return len(h.protocol.dials)
+}
+
+// probedDials returns the endpoints of the dials since the mark that asked
+// for one endpoint — the probes of the members — sorted.
+func (h *harness) probedDialsSince(mark int) []string {
+	h.t.Helper()
+	h.protocol.mu.Lock()
+	defer h.protocol.mu.Unlock()
+	var probed []string
+	for _, dial := range h.protocol.dials[mark:] {
+		if len(dial.Endpoints) == 1 {
+			probed = append(probed, dial.Endpoints[0])
+		}
+	}
+	return slices.Sorted(slices.Values(probed))
+}
+
 // callOrder returns the methods the fake protocol saw, in order.
 func (h *harness) callOrder() []string {
 	h.t.Helper()

@@ -174,6 +174,14 @@ type Options struct {
 	// at most once per its TTL instead of once per pass. Nil, every pass
 	// lists the Secrets of the namespace of its cluster.
 	ClientCAs *clientCAStore
+	// MaxEtcdClients is how many etcd clients the protocol client pool holds
+	// open at once when Dial is left nil, leased or idle. A cluster of m
+	// members holds m + 1: the client of its pass and one per member, which
+	// carries that member's Status and alarms. At the cap the client released
+	// longest ago is closed and dialed again, a handshake, on its next pass.
+	// Zero takes the default, defaultPoolMaxSize (4096): 1024 three-member
+	// clusters.
+	MaxEtcdClients int
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one

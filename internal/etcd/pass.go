@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
-	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -280,16 +279,17 @@ func (p *pass) podStateOf(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 }
 
 // refresh queries live etcd through the membership module: the member list
-// with each member's status, the cluster ID, and the alarms. A cluster with
-// no member yet, or without its certificates, has nothing to query. A
-// cluster that answered leaves the unreachable backoff of the reconciler.
+// with each member probed on its own connection for its status and its
+// alarms, and the cluster ID. A cluster with no member yet, or without its
+// certificates, has nothing to query. A cluster that answered leaves the
+// unreachable backoff of the reconciler.
 func (p *pass) refresh(ctx context.Context) {
 	if p.secrets == nil {
 		return
 	}
 	admin := p.secrets[p.cluster.Name+adminSuffix]
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
-	p.protocol = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	p.protocol, p.alarms = p.membership.refresh(ctx, p.r.Dial, p.identity)
 	if p.membership.isLive() {
 		p.r.unreachable.reset(client.ObjectKeyFromObject(p.cluster))
 	}
@@ -302,9 +302,7 @@ func (p *pass) refresh(ctx context.Context) {
 	if clusterID := p.membership.observedClusterID(); clusterID != 0 && p.status.ClusterID == "" {
 		p.status.ClusterID = strconv.FormatUint(clusterID, 10)
 	}
-	listed := p.membership.listedMembers()
-	p.status.Version = observedVersion(p.cluster, listed)
-	p.alarms = p.collectAlarms(ctx, listed)
+	p.status.Version = observedVersion(p.cluster, p.membership.listedMembers())
 }
 
 // closeProtocol closes the client the pass opened: it lives for the pass, a
@@ -329,76 +327,6 @@ func (p *pass) loadPods(ctx context.Context) error {
 		p.pods[pods.Items[i].Name] = &pods.Items[i]
 	}
 	return nil
-}
-
-// collectAlarms lists the active alarms of the cluster: the cluster-wide
-// connection is asked, and every listed member with a client URL is asked
-// beside the others, each alarm counted once. A member that cannot be dialed
-// or does not answer within memberAlarmTimeout is skipped: the alarms are an
-// observation, and no member holds the pass.
-func (p *pass) collectAlarms(ctx context.Context, listed []Member) []Alarm {
-	seen := map[string]bool{}
-	var alarms []Alarm
-	add := func(found []Alarm) {
-		for _, alarm := range found {
-			key := fmt.Sprintf("%s/%d", alarm.Type, alarm.MemberID)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			alarms = append(alarms, alarm)
-		}
-	}
-	appendFrom := func(protocol Protocol) {
-		protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-		defer cancel()
-		found, err := protocol.Alarms(protocolCtx)
-		if err == nil {
-			add(found)
-		}
-	}
-	if p.protocol != nil {
-		appendFrom(p.protocol)
-	}
-	// Each probe writes the alarms of its member into its own slot; the
-	// slots are read once every probe returned, so no probe outlives the
-	// pass.
-	probed := make([][]Alarm, len(listed))
-	var wg sync.WaitGroup
-	for i := range listed {
-		if listed[i].ClientURL == "" {
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			probed[i] = p.memberAlarms(ctx, listed[i].ClientURL)
-		}()
-	}
-	wg.Wait()
-	for _, found := range probed {
-		add(found)
-	}
-	return alarms
-}
-
-// memberAlarms asks the member at clientURL for its alarms within
-// memberAlarmTimeout and closes the connection: nil when the member cannot
-// be dialed or does not answer in time.
-func (p *pass) memberAlarms(ctx context.Context, clientURL string) []Alarm {
-	protocol, err := p.r.Dial(ctx, []string{clientURL}, p.identity)
-	if err != nil {
-		return nil
-	}
-	// Closing failure leaves nothing a retry fixes.
-	defer func() { _ = protocol.Close() }()
-	protocolCtx, cancel := context.WithTimeout(ctx, memberAlarmTimeout)
-	defer cancel()
-	found, err := protocol.Alarms(protocolCtx)
-	if err != nil {
-		return nil
-	}
-	return found
 }
 
 // unreachableStage is the stage of a pass whose live refresh failed.

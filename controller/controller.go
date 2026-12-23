@@ -37,6 +37,12 @@ type Options struct {
 	// client stays open for the next pass of the same endpoints and
 	// identity.
 	Dial etcd.DialFunc
+	// MaxEtcdClients is how many etcd clients that pool holds open at once:
+	// a cluster of m members holds m + 1, each about 100KiB of resident
+	// memory against a real etcd. Past the cap the clients released longest
+	// ago are closed and dialed again, so the handshakes return. Zero takes
+	// the default (4096: 1024 three-member clusters).
+	MaxEtcdClients int
 	// Now is the clock condition times count on; nil takes time.Now.
 	Now func() time.Time
 	// MemberReadyTimeout is how long a member may stay unanswered before its
@@ -79,6 +85,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		Scheme:                  opts.Scheme,
 		Recorder:                opts.Recorder,
 		Dial:                    opts.Dial,
+		MaxEtcdClients:          opts.MaxEtcdClients,
 		Now:                     opts.Now,
 		MemberReadyTimeout:      opts.MemberReadyTimeout,
 		MaxRecreates:            opts.MaxRecreates,

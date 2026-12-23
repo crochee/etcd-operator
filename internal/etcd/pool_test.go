@@ -516,23 +516,27 @@ func TestClientPoolPoolsTheOperatorsDialer(t *testing.T) {
 	before := readPoolMetrics(t)
 
 	for range 2 {
-		protocol := dialPool(t, pool, fake.endpoints, fake.identity())
-		members, clusterID, err := protocol.Members(ctx)
-		if err != nil || clusterID != 42 || len(members) != 2 || !members[1].Ready {
-			t.Fatalf("listing the members through the pooled client: %d members, cluster %d, %v", len(members), clusterID, err)
+		listed := listThroughPool(t, ctx, pool, fake)
+		if len(listed) != 2 {
+			t.Fatalf("listing the members through the pooled client: %d members", len(listed))
 		}
-		releasePool(t, protocol)
+		// Every member is probed over the client the pool keeps for its
+		// client URL.
+		probed, _ := probeMembers(ctx, pool.Dial, fake.identity(), listed)
+		if !probed[0].Ready || !probed[1].Ready {
+			t.Fatalf("probing the members through the pooled clients: %+v", probed)
+		}
 	}
-	if misses := readPoolMetrics(t).misses - before.misses; misses != 1 {
-		t.Fatalf("two passes made %d dials, want one", int64(misses))
+	if misses := readPoolMetrics(t).misses - before.misses; misses != 3 {
+		t.Fatalf("two passes made %d dials, want three: the client of the cluster and one per member", int64(misses))
 	}
 
-	poolEventually(t, "the idle client to be swept", func() bool {
+	poolEventually(t, "the idle clients to be swept", func() bool {
 		return readPoolMetrics(t).entries == before.entries
 	})
 	releasePool(t, dialPool(t, pool, fake.endpoints, fake.identity()))
-	if misses := readPoolMetrics(t).misses - before.misses; misses != 2 {
-		t.Fatalf("the pass after the sweep made %d dials in all, want two", int64(misses))
+	if misses := readPoolMetrics(t).misses - before.misses; misses != 4 {
+		t.Fatalf("the dial after the sweep made %d dials in all, want four", int64(misses))
 	}
 	stop()
 }

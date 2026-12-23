@@ -84,16 +84,18 @@ var ErrLearnerNotReady = errors.New("the learner is not in sync with the leader 
 // does not know is removed already.
 type Reconfiguration interface {
 	// Members lists the members of the cluster as etcd knows them and
-	// returns the cluster ID from the response header. Each member carries
-	// what its Status RPC reports when its client URL is listed: a member
-	// that does not answer is not Ready.
+	// returns the cluster ID from the response header. It asks nothing of
+	// the members themselves: what a member says of itself is Status, on a
+	// protocol dialed to that member alone.
 	Members(ctx context.Context) (members []Member, clusterID uint64, err error)
-	// MemberStatuses probes the Status RPC of the given members, each with
-	// its own bounded timeout, and returns them with Ready and Leader set;
-	// a member that does not answer is not Ready. It needs no quorum and no
-	// MemberList, so a cluster whose membership cannot be listed (quorum
-	// lost) still reports which of its known members answer.
-	MemberStatuses(ctx context.Context, members []Member) []Member
+	// Status returns the member the protocol was dialed with as its Status
+	// RPC reports it: whether it holds the leadership, and what it says of
+	// its Raft progress, its database and its version. It is asked on the
+	// connection the protocol holds, so a protocol dialed to one member
+	// costs no handshake beyond the one its dial made. It needs no quorum
+	// and no MemberList, so a cluster whose membership cannot be listed
+	// (quorum lost) still reports which of its known members answer.
+	Status(ctx context.Context) (Member, error)
 	// AddLearner adds a member as a learner at the peer URL and returns the
 	// ID etcd gave it. The caller looks the peer URL up in Members first to
 	// avoid adding the same member twice.
