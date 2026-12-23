@@ -55,6 +55,16 @@ func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		}
 		return ctrl.Result{}, fmt.Errorf("reading EtcdMember %s: %w", req.NamespacedName, err)
 	}
+	// The label names the cluster a member belongs to, the way every pass
+	// lists it. The controller owner reference of a member the operator
+	// created is the stronger statement of the same: a label that is gone or
+	// names another cluster is put back here, or no pass lists the member
+	// again and its ordinal cannot be recreated.
+	if owner := clusterOwnerOf(&member); owner != nil && member.Labels[etcdv1alpha1.EtcdClusterLabel] != owner.Name {
+		if err := r.restoreClusterLabel(ctx, &member, owner.Name); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	clusterName := member.Labels[etcdv1alpha1.EtcdClusterLabel]
 	if clusterName == "" {
 		return ctrl.Result{}, nil
@@ -71,6 +81,20 @@ func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 		return r.cleanUp(ctx, &member)
 	}
 	return r.converge(ctx, &cluster, &member)
+}
+
+// restoreClusterLabel puts the cluster label of a member the operator created
+// back: the cluster controller lists a member by that label alone.
+func (r *EtcdMemberReconciler) restoreClusterLabel(ctx context.Context, member *etcdv1alpha1.EtcdMember, cluster string) error {
+	base := member.DeepCopy()
+	if member.Labels == nil {
+		member.Labels = map[string]string{}
+	}
+	member.Labels[etcdv1alpha1.EtcdClusterLabel] = cluster
+	if err := r.Client.Patch(ctx, member, client.MergeFrom(base)); err != nil {
+		return fmt.Errorf("restoring the cluster label of EtcdMember %s: %w", member.Name, err)
+	}
+	return nil
 }
 
 // cleanUp deletes the Pod and the claims of a member that is going and

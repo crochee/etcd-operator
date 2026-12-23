@@ -30,7 +30,11 @@ etcd clusters that behave the way etcd's protocol requires:
   of its Pod (what the member distributes to its Pod). The operator creates
   `EtcdMember`s and is their only writer: users do not edit them. A user may create an `EtcdMember` by hand (no controller ownerRef to the cluster, carrying the `etcd.crochee.io/cluster` label) to join its cluster: it keeps its own `spec.podTemplate` (never rewritten or
   rolled to the cluster's), is not counted against `spec.replicas` and is
-  never removed to scale down (see ADR 0006). A deleted member is removed
+  never removed to scale down (see ADR 0006). The `etcd.crochee.io/cluster`
+  label names the cluster a member belongs to, the way every pass lists it;
+  the controller ownerRef of a member the operator created is the stronger
+  statement of the same, and the member controller puts a label that is gone
+  or names another cluster back (see ADR 0016). A deleted member is removed
   from etcd by its finalizer, then replaced at the same ordinal with a new
   identity. Scaling the last operator-managed member to zero is the one
   exception: its `data` claim is re-parented to the `EtcdCluster` and marked

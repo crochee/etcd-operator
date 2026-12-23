@@ -369,12 +369,22 @@ func isManualMember(member *etcdv1alpha1.EtcdMember) bool {
 	return metav1.GetControllerOf(member) == nil
 }
 
+// clusterOwnerOf returns the controller owner reference of the member when it
+// names an EtcdCluster, and nil when the member has no controller owner or
+// another controller owns it.
+func clusterOwnerOf(member *etcdv1alpha1.EtcdMember) *metav1.OwnerReference {
+	owner := metav1.GetControllerOf(member)
+	if owner == nil || owner.Kind != "EtcdCluster" || owner.APIVersion != etcdv1alpha1.GroupVersion.String() {
+		return nil
+	}
+	return owner
+}
+
 // foreignOwner returns the controller owner reference of the member when it
 // is not the EtcdCluster, and nil when it is nobody's or its EtcdCluster's.
 func foreignOwner(member *etcdv1alpha1.EtcdMember, cluster *etcdv1alpha1.EtcdCluster) *metav1.OwnerReference {
 	owner := metav1.GetControllerOf(member)
-	if owner == nil || (owner.Kind == "EtcdCluster" && owner.APIVersion == etcdv1alpha1.GroupVersion.String() &&
-		owner.Name == cluster.Name) {
+	if owner == nil || (clusterOwnerOf(member) != nil && owner.Name == cluster.Name) {
 		return nil
 	}
 	return owner

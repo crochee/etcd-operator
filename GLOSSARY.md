@@ -40,6 +40,10 @@ _Avoid_: reserved flags, locked flags
 在其 spec 当前 Pod 模板下从未应答过 etcd 协议的成员：`EtcdMember.status.readyTemplateHash` 不等于其 spec 模板叠加后的 template hash（含字段为空），或模板无法渲染。这份记忆随成员每轮一次的 status 写落盘。这类成员不进 recreate 阶梯，超过就绪超时、达到 `MaxRecreates` 也不会被重建 Pod 或替换成员，数据 claim 保持不动；超时后集群报 `Ready=False`、reason `MemberNeverReady`，message 点名成员。集群模板改成可用值后它取新模板并重启 Pod（手工成员重启自己的模板），恢复 Ready 并使 `recreateCount` 清零；数据丢失、CORRUPT 告警等其他替换路径不受影响。
 _Avoid_: stuck member, bad member
 
+**Cluster label**:
+`etcd.crochee.io/cluster=<集群名>`：声明一个对象属于哪个 `EtcdCluster`。`EtcdMember` 的归属只认它——cluster pass 按它列成员、watch 按它映射、`kubectl get etcdmembers -l` 按它查询。operator 创建的 `EtcdMember` 还带指向集群的 controller ownerRef，这是更强的归属声明：标签被删或改成别的集群时，member controller 把它改回去（见 ADR 0016），否则没有哪个 pass 再列出这个成员，它的 ordinal 也建不出新的。没有 controller ownerRef 的成员（**Manual member**）只凭标签归属，不带标签就不属于任何集群，operator 不读它。
+_Avoid_: spec.cluster, ownerRef 归属, membership field
+
 **Manual member**:
 用户手工创建的 `EtcdMember`（无 controller ownerRef 指向集群，带 `etcd.crochee.io/cluster` 标签指向它）：照常加入、提升、修复并出现在 `status.endpoints`，但 `spec.podTemplate` 归用户（留空时初始化一次为集群期望模板，之后永不改写、不因集群模板变化而滚动，用户改它则按新 hash 重建 Pod），不计入 `spec.replicas`，也不被自动缩容删除。
 _Avoid_: unmanaged member, foreign member（那是被别的 controller 拥有的、按 `ObjectConflict` 拒绝的对象）
