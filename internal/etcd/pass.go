@@ -263,21 +263,14 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 }
 
-// memberPodHash returns what a Pod of member built from template is annotated
-// with: the Pod hash of the desired Pod state of the member.
-func (p *pass) memberPodHash(ctx context.Context, member *etcdv1alpha1.EtcdMember,
-	template *corev1.PodTemplateSpec) (string, error) {
-	state, err := desiredMemberPodState(ctx, p.r.Client, p.r.PKI, p.cluster, member, template)
-	if err != nil {
-		return "", err
-	}
-	return state.PodHash, nil
-}
-
-// memberHash returns what a Pod built from the template in the spec of member
-// is annotated with.
-func (p *pass) memberHash(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, error) {
-	return p.memberPodHash(ctx, member, member.Spec.PodTemplate)
+// podStateOf returns the desired Pod state of member from template: the
+// effective template and its two hashes, the certificate Secrets and the
+// trust bundle read through the clients of the reconciler. It is the one
+// place the pass reads for a digest: a caller picks the hash it needs from
+// the state, and a caller that needs no Secret calls memberTemplateHash.
+func (p *pass) podStateOf(ctx context.Context, member *etcdv1alpha1.EtcdMember,
+	template *corev1.PodTemplateSpec) (memberPodState, error) {
+	return desiredMemberPodState(ctx, p.r.Client, p.r.PKI, p.cluster, member, template)
 }
 
 // refresh queries live etcd through the membership module: the member list

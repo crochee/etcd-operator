@@ -618,20 +618,20 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != member.UID {
 			continue
 		}
-		hash, hashErr := p.memberHash(ctx, member)
+		state, stateErr := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 		if isManualMember(member) {
 			// A manual member keeps the template its user gave it: its Pod is
 			// restarted when that template with the protocol overlaid, the
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
-			if hashErr != nil || member.Spec.PodTemplate == nil ||
-				!podBuiltFrom(pod, hash) {
+			if stateErr != nil || member.Spec.PodTemplate == nil ||
+				!podBuiltFrom(pod, state.PodHash) {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			hashErr != nil || !podBuiltFrom(pod, hash) {
+			stateErr != nil || !podBuiltFrom(pod, state.PodHash) {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -667,11 +667,11 @@ func (p *pass) roll(ctx context.Context) (bool, stage, error) {
 			return true, stage{}, err
 		}
 	}
-	hash, err := p.memberHash(ctx, member)
+	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 	if err != nil {
 		return true, stage{}, err
 	}
-	if err := p.requestRestart(ctx, member, hash); err != nil {
+	if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
 		return true, stage{}, err
 	}
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
@@ -956,11 +956,11 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (bool, stage, error) {
 			pod := &corev1.Pod{}
 			switch err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: member.Name}, pod); {
 			case err == nil:
-				hash, hashErr := p.memberPodHash(ctx, member, p.template)
-				if hashErr != nil {
-					return true, stage{}, hashErr
+				state, stateErr := p.podStateOf(ctx, member, p.template)
+				if stateErr != nil {
+					return true, stage{}, stateErr
 				}
-				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, hash) {
+				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, state.PodHash) {
 					continue
 				}
 			case !apierrors.IsNotFound(err):
