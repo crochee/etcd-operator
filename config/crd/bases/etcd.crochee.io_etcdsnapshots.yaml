@@ -251,6 +251,8 @@ spec:
                 type: string
             type: object
         type: object
+    selectableFields:
+    - jsonPath: .spec.cluster
     served: true
     storage: true
     subresources:

@@ -1,6 +1,6 @@
 ---
 status: accepted
-note: 「不带标签的 EtcdMember 不属于任何集群，operator 不读它」被 ADR 0016 收窄为「没有 controller ownerRef 的成员」；带 ownerRef 的成员被认领回来，标签由 operator 补上
+note: 「不带标签的 EtcdMember 不属于任何集群，operator 不读它」被 ADR 0016 收窄为「没有 controller ownerRef 的成员」；带 ownerRef 的成员被认领回来，标签由 operator 补上。「在 spec.cluster 上加 cache field index」的否决对 EtcdSnapshot.spec.cluster 由 ADR 0017 修订——selectable field 让 API server 与 informer cache 认同一个选择器，两处口径与测试替身的顾虑不再成立；EtcdMember 与 Pod 仍只认标签，正文不变
 ---
 
 # EtcdMember 归属集群只认 `etcd.crochee.io/cluster` 标签；删除 `spec.cluster`

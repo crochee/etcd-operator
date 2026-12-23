@@ -149,19 +149,17 @@ func newestScheduledSnapshotOfMember(snapshots []etcdv1alpha1.EtcdSnapshot, memb
 	return latest
 }
 
-// clusterSnapshots lists the snapshots of the cluster.
+// clusterSnapshots lists the snapshots of the cluster by spec.cluster, so no
+// snapshot of another EtcdCluster in the namespace is read: the client takes
+// them from the index the snapshot reconciler registers, or from the
+// selectable field of the CRD when it talks straight to the API server.
 func (p *pass) clusterSnapshots(ctx context.Context) ([]etcdv1alpha1.EtcdSnapshot, error) {
 	var list etcdv1alpha1.EtcdSnapshotList
-	if err := p.r.Client.List(ctx, &list, client.InNamespace(p.cluster.Namespace)); err != nil {
+	if err := p.r.Client.List(ctx, &list, client.InNamespace(p.cluster.Namespace),
+		client.MatchingFields{snapshotClusterField: p.cluster.Name}); err != nil {
 		return nil, fmt.Errorf("listing the EtcdSnapshots of EtcdCluster %s: %w", p.cluster.Name, err)
 	}
-	snapshots := make([]etcdv1alpha1.EtcdSnapshot, 0, len(list.Items))
-	for i := range list.Items {
-		if list.Items[i].Spec.Cluster == p.cluster.Name {
-			snapshots = append(snapshots, list.Items[i])
-		}
-	}
-	return snapshots, nil
+	return list.Items, nil
 }
 
 // pruneSnapshots prunes, per member, the scheduled snapshots the retention
