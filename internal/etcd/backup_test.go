@@ -676,6 +676,57 @@ func TestBackupScheduleRequeuesAtEarliestMemberDue(t *testing.T) {
 	}
 }
 
+// The snapshots of another EtcdCluster in the namespace are not listed for
+// this one, even when they name one of its members: the pass asks for
+// spec.cluster alone. They do not hold the schedule back, and retention
+// neither counts them nor prunes them.
+func TestBackupScheduleIgnoresTheSnapshotsOfAnotherCluster(t *testing.T) {
+	h := newHarness(t)
+	cluster, _ := h.readyCluster("east", 1)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: "east-3", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if err := h.client.Create(context.Background(), manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	cluster, _ = h.settleMembers(cluster, 2)
+	cluster = setBackup(t, h, cluster, testBackup(time.Hour, 1))
+	other := &etcdv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "west", Namespace: cluster.Namespace}}
+
+	// Created in name order, so they are ordered that way when they share a
+	// second: c-west-done is the newest succeeded snapshot of east-0, and
+	// d-west-running the newest scheduled snapshot of east-3.
+	pruned := createBackupSnapshot(t, h, cluster, "a-east-pruned", "east-0", true, false)
+	kept := createBackupSnapshot(t, h, cluster, "b-east-kept", "east-0", true, false)
+	foreignDone := createBackupSnapshot(t, h, other, "c-west-done", "east-0", true, false)
+	foreignRunning := createBackupSnapshot(t, h, other, "d-west-running", "east-3", true, false)
+	for _, snapshot := range []*etcdv1alpha1.EtcdSnapshot{pruned, kept, foreignDone} {
+		setSnapshotPhase(t, h, snapshot, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
+	}
+
+	// east-3 has no snapshot of its own, so it is due at once although the
+	// snapshot of west naming it is less than an hour old; retention keeps
+	// one snapshot of east-0, and the one it keeps is its own.
+	h.now = time.Now().UTC()
+	tick := h.now.Unix()
+	h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
+	want := []string{kept.Name, scheduledSnapshotName(cluster.Name, "east-3", tick)}
+	slices.Sort(want)
+	if got := snapshotNames(snapshotsOf(t, h, cluster)); !slices.Equal(got, want) {
+		t.Errorf("the snapshots of west should neither hold the schedule back nor count toward retention, want %v got %v",
+			want, got)
+	}
+	for _, snapshot := range []*etcdv1alpha1.EtcdSnapshot{foreignDone, foreignRunning} {
+		stored := h.storedSnapshot(snapshot)
+		if !stored.DeletionTimestamp.IsZero() || stored.Annotations[etcdv1alpha1.EtcdSnapshotPruneAnnotation] == "true" {
+			t.Errorf("EtcdSnapshot %s of west should never be pruned by east, got deletionTimestamp %v annotations %v",
+				stored.Name, stored.DeletionTimestamp, stored.Annotations)
+		}
+	}
+}
+
 // failSnapshotCreateClient makes Create of an EtcdSnapshot of one member fail
 // while fail is true.
 type failSnapshotCreateClient struct {

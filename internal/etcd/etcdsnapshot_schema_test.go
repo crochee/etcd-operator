@@ -211,6 +211,12 @@ func TestEtcdSnapshotCRDShape(t *testing.T) {
 	if version.Subresources == nil || version.Subresources.Status == nil {
 		t.Error("EtcdSnapshot must enable the status subresource")
 	}
+	// spec.cluster is selectable: the operator and kubectl list the snapshots
+	// of one EtcdCluster by it, straight to the API server as from the cache.
+	wantFields := []apiextensionsv1.SelectableField{{JSONPath: ".spec.cluster"}}
+	if diff := cmp.Diff(wantFields, version.SelectableFields); diff != "" {
+		t.Errorf("selectable fields of the EtcdSnapshot CRD, diff (-want +got):\n%s", diff)
+	}
 	wantColumns := []apiextensionsv1.CustomResourceColumnDefinition{
 		{Name: "Cluster", Type: "string", JSONPath: ".spec.cluster"},
 		{Name: "Member", Type: "string", JSONPath: ".spec.member"},
@@ -228,6 +234,46 @@ func TestEtcdSnapshotCRDShape(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "preserve-unknown-fields") {
 		t.Error("the schema must not preserve unknown fields")
+	}
+}
+
+// The snapshots of one EtcdCluster are listed by its name alone, the way the
+// operator lists them: the API server answers fieldSelector=spec.cluster on
+// the EtcdSnapshots of the namespace, so `kubectl get etcdsnapshots
+// --field-selector spec.cluster=<name>` works too.
+func TestEtcdSnapshotsAreListedByTheirClusterField(t *testing.T) {
+	c := newClient(t, nil)
+	ctx := context.Background()
+	namespace := newNamespace(t, c)
+	for _, tc := range []struct{ name, cluster string }{
+		{"a-east", "east"}, {"b-east", "east"}, {"c-west", "west"},
+	} {
+		snapshot := &etcdv1alpha1.EtcdSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: tc.name, Namespace: namespace},
+			Spec: etcdv1alpha1.EtcdSnapshotSpec{
+				Cluster: tc.cluster,
+				Member:  "east-0",
+				Destination: etcdv1alpha1.EtcdSnapshotDestination{
+					S3: &etcdv1alpha1.EtcdS3Snapshot{
+						Bucket:            "backups",
+						Key:               "etcd/" + tc.name + ".db",
+						CredentialsSecret: corev1.LocalObjectReference{Name: "s3-creds"},
+					},
+				},
+			},
+		}
+		if err := c.Create(ctx, snapshot); err != nil {
+			t.Fatalf("creating EtcdSnapshot %s of %s: %v", tc.name, tc.cluster, err)
+		}
+	}
+
+	var list etcdv1alpha1.EtcdSnapshotList
+	err := c.List(ctx, &list, client.InNamespace(namespace), client.MatchingFields{"spec.cluster": "east"})
+	if err != nil {
+		t.Fatalf("listing the EtcdSnapshots of east by spec.cluster: %v", err)
+	}
+	if diff := cmp.Diff([]string{"a-east", "b-east"}, snapshotNames(list.Items)); diff != "" {
+		t.Errorf("only the EtcdSnapshots of east should be listed, diff (-want +got):\n%s", diff)
 	}
 }
 
