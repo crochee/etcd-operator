@@ -48,11 +48,13 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   Jobs, and the PKI it owns: Secrets, cert-manager Certificates and Issuers
   by the cluster label) and strips managed fields; `--namespace` limits the
   whole watch to one namespace (default: every namespace). PKI the operator
-  owns is read from that cache and written straight to the API server;
-  user-owned PKI (the Issuer named by `spec.ca.issuerRef` and its CA Secret,
-  and Client CA Secrets, listed at most once per settled period) is read
-  straight from the API server, and so is every read before an irreversible
-  decision (see
+  owns is read from that cache and written straight to the API server (the
+  issued Secrets are in it because cert-manager copies
+  `spec.secretTemplate.labels`, and nothing else of the Certificate, onto the
+  Secret it issues, and the operator sets the cluster label there); user-owned
+  PKI (the Issuer named by `spec.ca.issuerRef` and its CA Secret, and Client CA
+  Secrets, listed at most once per settled period) is read straight from the
+  API server, and so is every read before an irreversible decision (see
   `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`). The
   readiness probe waits for the cache to sync, and the Deployment runs two
   replicas behind a PodDisruptionBudget with graceful shutdown.
@@ -141,11 +143,40 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 
 - **Cost model.** A settled cluster (Ready, nothing left to change) costs no
   request to the API server per pass: the PKI the operator owns is read from
-  the label-scoped cache and nothing is written; the steady-state budget test
-  asserts it. Per pass it makes 3 + 2m etcd RPCs over pooled connections (m
-  members: `MemberList`, one `Status` per member, `AlarmList` on the main
-  connection and once per member, `AuthEnabled`) and no TLS handshake. Before,
-  the same pass made 13 + 2m direct requests and 1 + m handshakes every 30s.
+  the label-scoped cache and nothing is written. The steady-state budget test
+  (`internal/etcd/steady_state_test.go`: 5 clusters over 5 periods of 1s)
+  asserts it: no GET, no write, and at most one LIST per period for the whole
+  process. Per pass a cluster makes 3 + 2m etcd RPCs (m members:
+  `MemberList`, one `Status` per member, `AlarmList` on the main connection
+  and once per member, `AuthEnabled`) and m TLS handshakes: clientv3 opens a
+  connection for every `Status` and closes it, while the other RPCs ride the
+  connections the pool keeps. The one LIST is the Client CA Secrets, listed
+  at most once per settled period per process (`Options.ClientCAs`, a
+  `NewClientCAStore` whose TTL is the settled requeue). Before this work the
+  pass of a three-member cluster made 32 GET + 1 LIST (19 Secrets, 10
+  Certificates, 2 Issuers, the Client CA list and the legacy pod-template
+  ConfigMap) and 9 handshakes every 30s: about 1100 requests and 300
+  handshakes a second at 1000 clusters.
+- **Measured.** `make scale` runs `internal/etcd/scale_test.go` (built with
+  `-tags scale`, kept out of `make test`) over the fleet `fleet_test.go`
+  builds with the real renderers, a real manager, the three controllers and a
+  fake etcd protocol per cluster, in one namespace at the settled requeue of
+  30s; `SCALE_CLUSTERS` (default 300) and `SCALE_WINDOW` (default 40s) size
+  it. Its log carries the table: per controller the pass rate and the mean
+  and slowest duration, the API requests by verb, the pool, the resident
+  memory and the depth of each workqueue (`workqueue_depth{controller}`,
+  sampled every 100ms). Two runs:
+
+  | | 300 clusters × 3 | 1000 clusters × 3 |
+  |---|---|---|
+  | cluster passes | 10.0/s, mean 3.7ms | 33.3/s, mean 6.0ms |
+  | API requests | 0 GET, 0 writes, 1 LIST | 0 GET, 0 writes, 1 LIST |
+  | pool | 1200 entries, 0 misses | 4000 entries (cap 4096), 0 misses |
+  | workqueue depth, errors | 0, 0 | 0, 0 |
+  | resident memory | 168MiB | 391MiB, about 0.2 core |
+
+  The resident memory is that of the test process with fake protocols in the
+  pool: what real etcd clients cost comes on top (under Fixed bounds).
 - **Knobs.**
   - `--max-concurrent-reconciles`: how many objects each of the three
     controllers reconciles at once (default 4). One object always serializes
@@ -161,26 +192,51 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     returns an error and is retried by the workqueue from what it kept;
     remediation progress is in `status.maintenance`.
   - `--namespace`: limits the whole watch, cache included, to one namespace.
+  - `-warm-standby`: off by default. On, the standby replica starts the
+    controller sources and fills its queues before it is leader
+    (controller-runtime's `EnableWarmup`, beta), so a leader switch does not
+    begin with a cold cache. The standby holds no etcd client: the pool runs
+    on the leader only. The Deployment turns it on.
 - **Fixed bounds.** The protocol client pool keeps one etcd client per
   endpoints + identity (a renewed certificate or a rotated CA is another
   client), closes a client after 90s idle and holds at most 4096, evicting
-  the least recently released. Alarm probes run per member in parallel under
-  3s each. A cluster whose live `MemberList` fails backs off 5s → 10s → … →
-  2m and is reset by its next live pass; a cluster with a dead member but a
-  live `MemberList` keeps the 5s requeue.
-- **Capacity.** One process targets 1000 clusters × 3 members (about 4000
-  pooled clients, under the cap); `config/manager/deployment.yaml` is sized
-  from `make scale` at that size. Beyond that, split the fleet by
-  `--namespace` (one operator per namespace or group of namespaces); there is
-  no label sharding. `-warm-standby` (off by default) lets the standby replica
-  warm its cache so a leader switch does not start cold.
+  the least recently released. A three-member cluster holds four: the client
+  its pass is dialed with and one per member for the alarm probe, so the cap
+  stands for 1024 three-member clusters, or 682 of five members (six each);
+  past it, an evicted client is dialed again on its next pass. Measured on a
+  real client against a fake etcd, with the fake in another process: an
+  entry of one endpoint costs about 100KiB of resident memory (one
+  connection, 5 goroutines), the client of a three-member cluster about
+  281KiB (one connection per endpoint under clientv3's round robin, 9
+  goroutines); the 4000 of 1000 clusters come to about 567MiB. Alarm probes
+  run per member in parallel under 3s each. A pass whose live `MemberList`
+  did not come back backs off 5s → 10s → … → 2m, a paused pass or a cluster
+  still forming included, and the next pass `MemberList` answers resets it;
+  a cluster with a dead member but a live `MemberList` keeps the 5s requeue.
+- **Known limit.** A pass lists the EtcdMembers and the Pods of its cluster
+  by the cluster label, which scans every EtcdMember and Pod of the
+  namespace: a pass costs more the more clusters share one namespace (mean
+  3.7ms at 300 clusters, 6.0ms at 1000). One process targets 1000 clusters
+  in one namespace; spread over namespaces they are scanned per namespace,
+  but every cluster still costs its memory and its pool entries. A fleet
+  beyond that is split with `--namespace` (one operator per namespace or
+  group of namespaces); there is no label sharding.
+- **Capacity.** `config/manager/deployment.yaml` is sized from the
+  1000-cluster run and the client costs above, with the arithmetic in its
+  comments: 391MiB of operator plus 567MiB of etcd clients gives a request of
+  1Gi and a limit of 1536Mi with `GOMEMLIMIT=1280MiB`; the 0.2 core of the
+  run plus the CPU of the etcd traffic it faked, mostly the `Status`
+  handshakes, comes to about half a core and gives a request of 1 CPU and a
+  limit of 2. It passes `-max-concurrent-reconciles=4` and `-warm-standby`.
+  A smaller fleet can lower both.
 - **What to watch.** `etcd_operator_client_pool_entries` near 4096 or a rising
   `etcd_operator_client_pool_evictions_total`: the cap is reached, split by
   `--namespace`. `etcd_operator_client_pool_misses_total`: flat once the
   fleet is settled (a miss follows a certificate renewal or a CA rotation).
   `controller_runtime_reconcile_time_seconds` near the reconciliation
-  timeout: passes are being cut off. A workqueue depth that stays above zero:
-  workers are held by slow passes and healthy objects queue behind them.
+  timeout: passes are being cut off. `workqueue_depth{controller}` that
+  stays above zero: workers are held by slow passes and healthy objects
+  queue behind them.
 - **Snapshots by cluster.** `kubectl get etcdsnapshots --field-selector
   spec.cluster=<name>` lists a cluster's snapshots; the operator lists them
   the same way (see
@@ -205,21 +261,40 @@ bounded by the operator's labels, and the PKI the operator owns (Secrets,
 cert-manager Certificates and Issuers carrying the cluster label) is read
 from that cache (see
 `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`). PKI reads
-take one of two ways:
+take one of three ways:
 
 - Cached — a settled pass makes no request to the API server: merge
   `controller.CacheOptions()` and pass the manager's client as
   `Options.Client`, leaving `Options.PKI` nil. This is what the standalone
-  binary does.
+  binary does. It holds only because the issued Secrets carry the cluster
+  label: cert-manager copies `spec.secretTemplate.labels`, and no other
+  label of the Certificate, onto the Secret it issues, and the operator sets
+  the cluster label there (`newCertificate` and `newMemberCertificate` in
+  `internal/etcd/objects.go`).
 - Direct — the behaviour before ADR 0018: keep passing a direct client as
   `Options.PKI`. Nothing is forced into the cache; the operator's own PKI
   objects are read from the API server on every pass, as before.
+- Neither — the manager's client as `Options.Client` with `Options.PKI` nil
+  and no `controller.CacheOptions()` merged (nor the same three kinds scoped
+  by the host): the operator's own PKI reads still go to the manager's cache.
+  controller-runtime's client reads a kind with no informer by starting one,
+  scoped by nothing unless the host scoped it, and waiting for it to list
+  every object of the kind in the watched namespaces; the first read of a
+  Secret, a Certificate and an Issuer each pays that list, and from then on
+  every Secret of those namespaces sits in the host's memory, not only the
+  operator's. It converges and a settled pass makes no request, but it is
+  the caching the Direct way avoids. The user-owned PKI is not affected: it
+  is read through the manager's API reader (`directReader()`) either way.
 
-Either way `SetupWithManager` registers the `EtcdSnapshot.spec.cluster` index
-on the manager cache (ADR 0017), the protocol client pool behind the dialer
-unless `Options.Dial` is set, and the process-wide Client CA list with the
-settled period as its freshness bound. The knobs of the
-[Scale and cost](#scale-and-cost) section are `controller.Options` fields with
+Either way `SetupWithManager` — `etcd.SetupWithManager` behind
+`controller.SetupWithManager` — registers the `EtcdSnapshot.spec.cluster`
+index on the manager cache (ADR 0017), the protocol client pool behind the
+dialer unless `Options.Dial` is set, and `Options.ClientCAs` (a
+`NewClientCAStore` whose TTL is the settled period) unless it is set. The
+warm standby is the host's to choose: controller-runtime's manager option
+`EnableWarmup`, which the standalone binary passes for `-warm-standby`. The
+knobs of the [Scale and cost](#scale-and-cost) section are
+`controller.Options` fields with
 the same defaults as the flags: `MaxConcurrentReconciles`,
 `ReconciliationTimeout`, `SettledRequeue`.
 

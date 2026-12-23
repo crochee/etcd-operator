@@ -1,6 +1,6 @@
 # 稳态成本与吞吐：稳态 pass 零 API 请求，三个 controller 并行，etcd 连接复用
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

@@ -6,8 +6,9 @@ status: accepted
 
 ## Problem
 
-- **每轮 pass 重新握手**：主连接一次、告警探测每个成员一次，1 + m 条 etcd TLS 连接，用完即关。稳态
-  1000 个集群每秒约 133 次握手，纯开销。
+- **每轮 pass 重新握手**：主客户端每轮新拨（clientv3 的 round robin 给每个 endpoint 一条连接，m 条）、
+  每个成员的 `Status` 一条、每个成员的告警探测一条，3m 条 etcd TLS 连接，用完即关。稳态 1000 个三成员
+  集群每 pass 9 条，约每秒 300 次握手，纯开销。
 - **告警探测被失联成员拖住**：逐成员串行拨号，每个 10 秒超时（`protocolTimeout`）。一个有成员 endpoint
   死掉的集群一轮 pass 占住 worker 二十多秒；五六个这样的集群就占满默认的 4 个 worker，健康集群的事件
   排在后面。
@@ -31,8 +32,10 @@ status: accepted
 - **Unreachable backoff**：只有实时 `MemberList` 失败算不可达。reconciler 内一张按 `EtcdCluster` 键的表
   记连续不可达的轮数 n，第 n 轮以 `memberRequeue × 2^(n-1)` 重排队，封顶 2 分钟（5、10、20、40、80、
   120、120…秒）；哪一轮 pass 可达就清零，集群 `NotFound` 时遗忘。它只是重排队提示，不是决策输入：Pod
-  事件照旧立即唤醒集群。部分成员失联但 `MemberList` 成功的集群不退避，仍是 5 秒重排队——扩容时等
-  learner 追上依赖它。
+  事件照旧立即唤醒集群。它落在因不可达而等待的 pass 上：报 EtcdUnavailable 的、集群还在形成的（等
+  快照恢复也是）、暂停集群只刷新状态却刷新不到的；做了事的 pass（补齐了成员模板、拒绝了一次移除）
+  保持 5 秒，用户才能修的失败（`MemberNeverReady`、快照恢复失败）保持自己的重试间隔。部分成员失联但
+  `MemberList` 成功的集群不退避，仍是 5 秒重排队——扩容时等 learner 追上依赖它。
 - **reconcile 超时**（`Options.ReconciliationTimeout`，默认 5 分钟，大于一次 S3 删除的 2 分钟上限）：每次
   reconcile 的 context 带 deadline；超时的 pass 以错误返回，走 workqueue 的退避重试，从它已落盘的状态接着
   做——告警处置的进度在 `status.maintenance` 里。独立部署是 `--reconciliation-timeout`，嵌入方经
@@ -53,9 +56,20 @@ status: accepted
 
 ## Consequences
 
-- **内存有界**：连接池最多 4096 个客户端；1000 集群 × 3 成员是 1000 × 4（主连接加三个成员的告警探测）
-  约 4000 个，在上限之下。超过上限时握手回来、最久未归还的连接被淘汰：那样的 fleet 应该按
-  `--namespace` 拆分，不做标签分片。
+- **内存有界**：连接池最多 4096 个客户端；1000 集群 × 3 成员是 1000 × 4（主客户端加三个成员的告警
+  探测）约 4000 个，在上限之下，上限合 1024 个三成员集群、682 个五成员集群（六个）。超过上限时握手
+  回来、最久未归还的连接被淘汰：那样的 fleet 应该按 `--namespace` 拆分，不做标签分片。实测（`Dialer`
+  开出的真客户端，`client_test.go` 的假 etcd 跑在另一个进程里）：单 endpoint 的客户端常驻约 100 KiB
+  RSS——1 条连接、5 个 goroutine；三成员集群的主客户端约 281 KiB——round robin 给每个 endpoint 一条
+  连接，9 个 goroutine。4000 个约 567 MiB，与 `make scale` 的 391 MiB（假协议，不含 etcd 客户端）相加
+  是 Deployment 内存（request 1Gi、limit 1536Mi、`GOMEMLIMIT` 1280MiB）的依据。
+- **握手没有归零**：clientv3（v3.7.5）的 `Status` 每次调用经 `c.Dial(endpoint)` 新开一条连接、用完即
+  关，连接池管不到它。稳态 pass 仍握手 m 次（m = 3 时每 pass 3 次，1000 集群每秒约 100 次），每次约
+  2–3 毫秒 CPU；其余 RPC 走池里保持的连接，0 次。`make scale` 的假协议量不到这部分 CPU，Deployment
+  的 CPU（0.2 核实测 + 约 0.3 核握手与 RPC，request 1、limit 2）把它算了进去。
+- **实测**（`make scale`，一个命名空间、稳态周期 30 秒、假协议）：300 集群 × 3 成员 10.0 pass/s、平均
+  3.7 毫秒、40 秒窗口 1 次 LIST、池 1200 条、0 未命中、RSS 168 MiB；1000 集群 33.3 pass/s、平均
+  6.0 毫秒、1 次 LIST、池 4000 条、0 未命中、队列深度 0、RSS 391 MiB、约 0.2 核。
 - **不可达集群的恢复变慢**：没有 Pod 变化的不可达集群，恢复应答最晚 2 分钟被注意到（原来 5 秒）；有 Pod
   事件时立即。退避表在 reconciler 内存里，进程重启或 leader 切换后从 5 秒重新开始。
 - **超时的 pass 以错误返回**：超过 5 分钟的 reconcile 记一次错误并带退避重试；一次 S3 删除的 2 分钟上限
@@ -72,4 +86,5 @@ status: accepted
 - **更难的地方**：多了一个有生命周期的组件（随 manager 启停，只在 leader 上运行）；退避表是进程内状态，
   测试要注入 dialer 断言 `RequeueAfter` 序列；pass 可能在半途被取消，每一步写都必须幂等（本来就是规矩）。
 - **复审触发**：目标规模超过 1000 集群 × 3 成员（连接池上限不够，或 etcd RPC 的总量成为管理面的负载）；
-  需要比 2 分钟更快地发现不可达集群的恢复；出现合法地超过 5 分钟的 pass。
+  `Status` 每次新开连接的握手成为 CPU 负担；需要比 2 分钟更快地发现不可达集群的恢复；出现合法地
+  超过 5 分钟的 pass。
