@@ -126,6 +126,19 @@ Status: ready-for-agent
   `--settled-requeue`，校验不小于 1 秒。
 - RBAC：Secrets 新增 `watch`；Certificates、Issuers 新增 `list;watch`（缓存读取需要）。
 
+**EtcdMember 与 Pod 按集群 label 的缓存索引列举（票据 08，规模实测后追加）**
+
+- 规模实测（`make scale`）暴露了一处超线性成本：一次 pass 按集群 label 列成员与 Pod，缓存做的是
+  「命名空间全扫 + label 匹配」，单次 pass ≈ 2.7 ms + 3.3 µs × 同命名空间集群数，二次项在约 740 个
+  集群处追平线性项。
+- operator 注册时在 manager cache 上按集群 label 的值为 `EtcdMember` 与 `Pod` 各建一个 field index；
+  pass 列成员、孤儿成员释放、pass 列 Pod 三处改用 `MatchingFields{集群 label 键: 集群名}`。归属口径
+  不变（ADR 0007：只认 label）：索引是从 label 派生的访问路径，不是第二个来源。
+- 测试 harness 用直连 client，API server 不认这个 field selector：harness client 上的 interceptor 把
+  这一个键翻译成 label selector（仅测试）。`EtcdSnapshot` 的 `spec.cluster` 字段选择器由 selectable
+  field 支撑，不翻译。
+- 新 ADR 修订 ADR 0007 对 cache field index 的判断。
+
 **告警并行与不可达退避（票据 05）**
 
 - `collectAlarms`：主连接照旧问一次，然后对每个有 client URL 的列出成员并行拨号、问告警，各自带
@@ -180,7 +193,6 @@ Status: ready-for-agent
 
 - 标签分片（决定不做）；横向扩展仍靠 `--namespace`。
 - 默认放大稳态周期：默认 30 秒不变，只做成可配置。
-- EtcdMember / Pod 的 label 列举加索引：ADR 0007 不变。
 - 用 watch 代替稳态轮询去发现证书续期或 Client CA Secret 变化。
 - 把 etcd 告警探测从稳态 pass 里拆出来（etcd 没有告警推送）。
 - kind e2e 新增用例；kcm 仓库的改动。
