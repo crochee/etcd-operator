@@ -20,7 +20,7 @@ CERT_MANAGER_IMAGES = quay.io/jetstack/cert-manager-controller:$(CERT_MANAGER_VE
 LOCAL_PATH_IMAGE ?= rancher/local-path-provisioner:v0.0.28
 ETCD_LIFECYCLE_IMAGE ?= registry.k8s.io/etcd:3.7.1-0
 
-.PHONY: tools fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy undeploy-kind e2e e2e-cleanup
+.PHONY: tools fmt vet test test-envtest scale lint manifests envtest-assets vuln images load-images deploy undeploy-kind e2e e2e-cleanup
 
 tools: ## download modules and tools
 	$(GO) mod download
@@ -38,9 +38,19 @@ test: ## unit + envtest, race detector on, shuffled
 test-envtest: ## the envtest suites of the controllers
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" $(GO) test -race -shuffle=on ./internal/... ./controller/...
 
-lint: ## golangci-lint (pinned in go.mod); the e2e package is built only with -tags e2e
+# The scale test is built only with -tags scale and stays out of `make test`:
+# one run takes minutes, building the fleet and watching its window.
+SCALE_CLUSTERS ?= 300
+SCALE_WINDOW ?= 40s
+
+scale: ## the steady-state cost of SCALE_CLUSTERS settled clusters over SCALE_WINDOW
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" SCALE_CLUSTERS=$(SCALE_CLUSTERS) SCALE_WINDOW=$(SCALE_WINDOW) \
+		$(GO) test -tags scale ./internal/etcd/ -run '^TestScaleSteadyState$$' -count=1 -v -timeout 30m
+
+lint: ## golangci-lint (pinned in go.mod); the e2e package is built only with -tags e2e, the scale test with -tags scale
 	$(GO) tool golangci-lint run
 	$(GO) tool golangci-lint run --build-tags e2e ./test/...
+	$(GO) tool golangci-lint run --build-tags scale ./internal/... ./controller/...
 
 vuln: ## govulncheck over the module
 	$(GO) tool govulncheck ./...
