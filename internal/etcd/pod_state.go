@@ -78,8 +78,10 @@ func memberPodStateFor(effective *corev1.PodTemplateSpec, secrets map[string]*co
 
 // memberTemplateHash returns the TemplateHash of the desired Pod state of
 // member from template: the effective template alone, without the certificate
-// Secrets the Pod mounts and the trust bundle. A template that cannot be
-// rendered is an invalidTemplateError.
+// Secrets the Pod mounts and the trust bundle. It is the one digest entry
+// that reads nothing, because the never-ready verdict must not depend on the
+// certificates being issued. A template that cannot be rendered is an
+// invalidTemplateError.
 func memberTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember,
 	template *corev1.PodTemplateSpec) (string, error) {
 	effective, err := renderedMemberTemplate(cluster, member, template)

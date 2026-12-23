@@ -32,8 +32,9 @@ func TestNeverReadyMemberOnNewTemplateIsNotRecreatedOrReplaced(t *testing.T) {
 	claimUID, memberID := claim.UID, h.memberIDOf(cluster, "east-1")
 	// The member answered on the template it was given: its status names the
 	// hash of that template.
-	answered, ok := memberPodTemplateHash(cluster, memberByName(t, members, "east-1"))
-	if !ok {
+	answeredMember := memberByName(t, members, "east-1")
+	answered, err := memberTemplateHash(cluster, answeredMember, answeredMember.Spec.PodTemplate)
+	if err != nil {
 		t.Fatal("the Pod template of east-1 should render")
 	}
 
@@ -362,8 +363,8 @@ func TestMemberIsNeverReadyWhileItsStatusNamesAnotherTemplate(t *testing.T) {
 			h.setMemberReady(cluster, "east-1", true)
 			h.reconcile(cluster)
 			member = h.storedMember(member)
-			hash, ok := memberPodTemplateHash(cluster, member)
-			if !ok {
+			hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
+			if err != nil {
 				t.Fatal("the Pod template of east-1 should render")
 			}
 			if member.Status.ReadyTemplateHash != hash {
@@ -397,8 +398,8 @@ func TestReadyTemplateHashIsWrittenWithTheMemberStatus(t *testing.T) {
 	cluster, members := h.readyCluster("east", 3)
 	for i := range members {
 		stored := h.storedMember(&members[i])
-		hash, ok := memberPodTemplateHash(cluster, stored)
-		if !ok {
+		hash, err := memberTemplateHash(cluster, stored, stored.Spec.PodTemplate)
+		if err != nil {
 			t.Fatalf("the Pod template of %s should render", stored.Name)
 		}
 		if stored.Status.ReadyTemplateHash != hash {
@@ -411,8 +412,8 @@ func TestReadyTemplateHashIsWrittenWithTheMemberStatus(t *testing.T) {
 	// status is stale in one more field: one pass writes both back in the one
 	// status write.
 	member := h.storedMember(memberByName(t, members, "east-1"))
-	hash, ok := memberPodTemplateHash(cluster, member)
-	if !ok {
+	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
+	if err != nil {
 		t.Fatal("the Pod template of east-1 should render")
 	}
 	member.Status.ReadyTemplateHash = ""

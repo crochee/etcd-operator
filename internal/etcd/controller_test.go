@@ -893,8 +893,8 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 	templates := map[string]string{}
 	for i := range members {
 		stored := h.storedMember(&members[i])
-		hash, ok := memberPodTemplateHash(cluster, stored)
-		if !ok {
+		hash, err := memberTemplateHash(cluster, stored, stored.Spec.PodTemplate)
+		if err != nil {
 			t.Fatalf("the Pod template of %s should render", stored.Name)
 		}
 		if !readyOnTemplate(stored, hash) {
@@ -939,8 +939,8 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 	}
 	for i := range members {
 		stored := h.storedMember(&members[i])
-		hash, ok := memberPodTemplateHash(cluster, stored)
-		if !ok {
+		hash, err := memberTemplateHash(cluster, stored, stored.Spec.PodTemplate)
+		if err != nil {
 			t.Fatalf("the Pod template of %s should render", stored.Name)
 		}
 		if hash != templates[stored.Name] {

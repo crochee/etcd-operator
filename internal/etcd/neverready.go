@@ -15,20 +15,6 @@ import (
 // The readiness of the member is remembered in its status, as the template
 // hash it last answered under (EtcdMemberStatus.ReadyTemplateHash).
 
-// memberPodTemplateHash returns the hash of the Pod template in the spec of
-// the member as the member controller renders it: the template with what the
-// etcd protocol requires overlaid, without the Secrets and the trust bundle
-// its Pod mounts — a renewed certificate is not a template change. The second
-// result is false when the member has no template in its spec or the template
-// cannot be rendered: no Pod comes up on it.
-func memberPodTemplateHash(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) (string, bool) {
-	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
-	if err != nil {
-		return "", false
-	}
-	return hash, true
-}
-
 // readyOnTemplate reports whether the member last answered the etcd protocol
 // under the Pod template hash: the status of the member names it.
 func readyOnTemplate(member *etcdv1alpha1.EtcdMember, hash string) bool {
@@ -44,8 +30,8 @@ func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha
 	if member.Spec.PodTemplate == nil {
 		return false
 	}
-	hash, ok := memberPodTemplateHash(cluster, member)
-	if !ok {
+	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
+	if err != nil {
 		// A template that cannot be rendered starts no Pod: the member never
 		// comes up on it.
 		return true
@@ -62,8 +48,8 @@ func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha
 // while the status of the member names the hash already; the caller writes the
 // hash it returns into the status of the member.
 func (p *pass) answeredOnTemplate(ctx context.Context, member *etcdv1alpha1.EtcdMember) (string, bool) {
-	hash, ok := memberPodTemplateHash(p.cluster, member)
-	if !ok {
+	hash, err := memberTemplateHash(p.cluster, member, member.Spec.PodTemplate)
+	if err != nil {
 		return "", false
 	}
 	if readyOnTemplate(member, hash) {
