@@ -33,12 +33,15 @@ type EtcdMemberReconciler struct {
 }
 
 // SetupWithManager registers the member reconciler: each EtcdMember, and the
-// Pod and the claims it owns.
+// Pod and the claims it owns. Members reconcile in parallel,
+// Options.MaxConcurrentReconciles at a time, one pass per member at a time,
+// each pass bounded by Options.ReconciliationTimeout.
 func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdMember{}, builder.WithPredicates(memberUpdates())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }
 

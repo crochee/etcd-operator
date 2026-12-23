@@ -63,9 +63,16 @@ const (
 	// defaultMaxRecreates is how many Pod recreates a member gets before it
 	// is replaced at the same ordinal.
 	defaultMaxRecreates = 3
-	// defaultMaxConcurrentReconciles is how many clusters reconcile in
-	// parallel; one cluster always reconciles one pass at a time.
+	// defaultMaxConcurrentReconciles is how many objects each of the three
+	// controllers reconciles in parallel; one object always reconciles one
+	// pass at a time.
 	defaultMaxConcurrentReconciles = 4
+	// defaultReconciliationTimeout bounds one pass of any of the three
+	// controllers: a pass still running when it is over returns an error and
+	// is retried through the workqueue. It leaves room for the slowest step a
+	// pass waits on, the DELETE of a pruned snapshot's S3 object
+	// (s3DeleteTimeout), after everything that leads to it.
+	defaultReconciliationTimeout = 5 * time.Minute
 
 	// etcdRootUser is the user etcd insists on before authentication can be
 	// turned on, holding the root role. It gets no password.
@@ -128,9 +135,19 @@ type Options struct {
 	// image itself: required by a cluster with spec.snapshot and by an
 	// EtcdSnapshot.
 	SnapshotAgentImage string
-	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
-	// zero takes defaultMaxConcurrentReconciles.
+	// MaxConcurrentReconciles is how many objects each of the three
+	// controllers reconciles in parallel: as many EtcdClusters, as many
+	// EtcdMembers and as many EtcdSnapshots at once. One object always
+	// reconciles one pass at a time. Zero takes the default,
+	// defaultMaxConcurrentReconciles.
 	MaxConcurrentReconciles int
+	// ReconciliationTimeout bounds every pass of the three controllers: a
+	// pass still running when it is over returns an error and comes back
+	// through the backoff of the workqueue. What a pass kept stays (the
+	// progress of an alarm remediation is in status.maintenance), and the
+	// next pass carries on from there. Zero takes the default,
+	// defaultReconciliationTimeout.
+	ReconciliationTimeout time.Duration
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
@@ -519,17 +536,31 @@ func (r *EtcdClusterReconciler) maxRecreates() int32 {
 	return defaultMaxRecreates
 }
 
+// controllerOptions is what the three controllers ask of controller-runtime:
+// the same concurrency and the same bound on a pass for each, an option left
+// unset taking its default.
+func (o *Options) controllerOptions() controller.Options {
+	options := controller.Options{
+		MaxConcurrentReconciles: o.MaxConcurrentReconciles,
+		ReconciliationTimeout:   o.ReconciliationTimeout,
+	}
+	if options.MaxConcurrentReconciles <= 0 {
+		options.MaxConcurrentReconciles = defaultMaxConcurrentReconciles
+	}
+	if options.ReconciliationTimeout <= 0 {
+		options.ReconciliationTimeout = defaultReconciliationTimeout
+	}
+	return options
+}
+
 // SetupWithManager registers the reconciler with its watches: the
 // EtcdClusters, their EtcdMembers (mapped by the cluster label), the Pods
 // and claims of the members (mapped by the cluster label), and the Secrets
-// labelled as client CAs. Different clusters reconcile in parallel; one
-// cluster reconciles one pass at a time.
+// labelled as client CAs. Different clusters reconcile in parallel,
+// Options.MaxConcurrentReconciles at a time; one cluster reconciles one pass
+// at a time, each pass bounded by Options.ReconciliationTimeout.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
-	concurrency := r.MaxConcurrentReconciles
-	if concurrency <= 0 {
-		concurrency = defaultMaxConcurrentReconciles
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdCluster{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember),
@@ -539,7 +570,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.And(labelled, clusterPodUpdates()))).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
 			builder.WithPredicates(predicate.And(labelled, statusOnlyUpdatesIgnored()))).
-		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }
 

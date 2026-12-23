@@ -44,9 +44,16 @@ type Options struct {
 	// project's image): required by a cluster with spec.snapshot and by an
 	// EtcdSnapshot.
 	SnapshotAgentImage string
-	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
-	// zero takes the default (4). One cluster always serializes its passes.
+	// MaxConcurrentReconciles is how many objects the three controllers
+	// reconcile in parallel: as many EtcdClusters, as many EtcdMembers and as
+	// many EtcdSnapshots at once. Zero takes the default (4). One object
+	// always serializes its own passes.
 	MaxConcurrentReconciles int
+	// ReconciliationTimeout bounds every pass of the three controllers: a
+	// pass still running when it is over returns an error and is tried again
+	// later by the workqueue, from what the pass kept. Zero takes the default
+	// (5m).
+	ReconciliationTimeout time.Duration
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
@@ -83,6 +90,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		MaxRecreates:            opts.MaxRecreates,
 		SnapshotAgentImage:      opts.SnapshotAgentImage,
 		MaxConcurrentReconciles: opts.MaxConcurrentReconciles,
+		ReconciliationTimeout:   opts.ReconciliationTimeout,
 	}}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("registering the EtcdCluster controller: %w", err)

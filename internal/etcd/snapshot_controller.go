@@ -85,12 +85,14 @@ type EtcdSnapshotReconciler struct {
 // SetupWithManager registers the snapshot reconciler: each EtcdSnapshot and
 // the Job it owns. The claim of a snapshot has no owner reference on purpose
 // so its data outlives the snapshot, so it is not watched; pruning comes
-// back on its own requeue while the claim is still there. It also indexes the
-// EtcdSnapshots of the cache by snapshotClusterField, here and nowhere else:
-// the cache refuses the same index twice, and the backup schedule of the
-// EtcdCluster reconciler lists the snapshots through the same client.
-// Recording the index never waits on the cache, so context.Background() is
-// all the call needs.
+// back on its own requeue while the claim is still there. Snapshots reconcile
+// in parallel, Options.MaxConcurrentReconciles at a time, one pass per
+// snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
+// It also indexes the EtcdSnapshots of the cache by snapshotClusterField,
+// here and nowhere else: the cache refuses the same index twice, and the
+// backup schedule of the EtcdCluster reconciler lists the snapshots through
+// the same client. Recording the index never waits on the cache, so
+// context.Background() is all the call needs.
 func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &etcdv1alpha1.EtcdSnapshot{},
 		snapshotClusterField, func(object client.Object) []string {
@@ -101,6 +103,7 @@ func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }
 
