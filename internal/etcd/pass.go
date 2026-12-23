@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -251,8 +252,8 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 		return ctrl.Result{}, err
 	}
 	entries := p.membership.statusEntries()
-	s := progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "EtcdCluster is paused; %d of %d members answer the etcd protocol",
-		readyCount(entries), len(entries))
+	s := p.backedOff(progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+		"EtcdCluster is paused; %d of %d members answer the etcd protocol", readyCount(entries), len(entries)))
 	listed := p.membership.listedMembers()
 	if p.membership.isLive() && len(listed) > 0 {
 		all := true
@@ -280,7 +281,8 @@ func (p *pass) podStateOf(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 
 // refresh queries live etcd through the membership module: the member list
 // with each member's status, the cluster ID, and the alarms. A cluster with
-// no member yet, or without its certificates, has nothing to query.
+// no member yet, or without its certificates, has nothing to query. A
+// cluster that answered leaves the unreachable backoff of the reconciler.
 func (p *pass) refresh(ctx context.Context) {
 	if p.secrets == nil {
 		return
@@ -288,6 +290,9 @@ func (p *pass) refresh(ctx context.Context) {
 	admin := p.secrets[p.cluster.Name+adminSuffix]
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
 	p.protocol = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	if p.membership.isLive() {
+		p.r.unreachable.reset(client.ObjectKeyFromObject(p.cluster))
+	}
 	// A pass that reports before it finishes still carries the members of
 	// this observation.
 	p.status.Members = p.membership.statusEntries()
@@ -327,8 +332,10 @@ func (p *pass) loadPods(ctx context.Context) error {
 }
 
 // collectAlarms lists the active alarms of the cluster: the cluster-wide
-// connection is asked, and every listed member with a client URL is asked in
-// turn, each alarm counted once.
+// connection is asked, and every listed member with a client URL is asked
+// beside the others, each alarm counted once. A member that cannot be dialed
+// or does not answer within memberAlarmTimeout is skipped: the alarms are an
+// observation, and no member holds the pass.
 func (p *pass) collectAlarms(ctx context.Context, listed []Member) []Alarm {
 	seen := map[string]bool{}
 	var alarms []Alarm
@@ -353,19 +360,45 @@ func (p *pass) collectAlarms(ctx context.Context, listed []Member) []Alarm {
 	if p.protocol != nil {
 		appendFrom(p.protocol)
 	}
-	for _, member := range listed {
-		if member.ClientURL == "" {
+	// Each probe writes the alarms of its member into its own slot; the
+	// slots are read once every probe returned, so no probe outlives the
+	// pass.
+	probed := make([][]Alarm, len(listed))
+	var wg sync.WaitGroup
+	for i := range listed {
+		if listed[i].ClientURL == "" {
 			continue
 		}
-		protocol, err := p.r.Dial(ctx, []string{member.ClientURL}, p.identity)
-		if err != nil {
-			continue
-		}
-		appendFrom(protocol)
-		// Closing failure leaves nothing a retry fixes.
-		_ = protocol.Close()
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			probed[i] = p.memberAlarms(ctx, listed[i].ClientURL)
+		}()
+	}
+	wg.Wait()
+	for _, found := range probed {
+		add(found)
 	}
 	return alarms
+}
+
+// memberAlarms asks the member at clientURL for its alarms within
+// memberAlarmTimeout and closes the connection: nil when the member cannot
+// be dialed or does not answer in time.
+func (p *pass) memberAlarms(ctx context.Context, clientURL string) []Alarm {
+	protocol, err := p.r.Dial(ctx, []string{clientURL}, p.identity)
+	if err != nil {
+		return nil
+	}
+	// Closing failure leaves nothing a retry fixes.
+	defer func() { _ = protocol.Close() }()
+	protocolCtx, cancel := context.WithTimeout(ctx, memberAlarmTimeout)
+	defer cancel()
+	found, err := protocol.Alarms(protocolCtx)
+	if err != nil {
+		return nil
+	}
+	return found
 }
 
 // unreachableStage is the stage of a pass whose live refresh failed.
@@ -376,17 +409,31 @@ func (p *pass) unreachableStage() stage {
 			name = members[0].Name
 		}
 		if p.cluster.Spec.Snapshot != nil {
-			return p.snapshotStage(name)
+			return p.backedOff(p.snapshotStage(name))
 		}
 		if err := p.membership.liveError(); err != nil {
-			return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; etcd does not answer yet: %v", name, err)
+			return p.backedOff(progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+				"%s is forming the cluster; etcd does not answer yet: %v", name, err))
 		}
 		return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; no member answers yet", name)
 	}
 	if err := p.membership.liveError(); err != nil {
-		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", err)
+		return p.backedOff(progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", err))
 	}
 	return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol")
+}
+
+// backedOff is s with the wait of the next unreachable pass of the cluster:
+// etcd was asked for its members and did not answer, and the wait of such a
+// pass doubles with every one in a row. A pass that had nothing to ask keeps
+// the wait of s, and so does a stage that waits for a reason of its own: a
+// failed snapshot restore is a failure a user fixes.
+func (p *pass) backedOff(s stage) stage {
+	if p.membership.liveError() == nil || s.requeue != memberRequeue {
+		return s
+	}
+	s.requeue = p.r.unreachable.next(client.ObjectKeyFromObject(p.cluster))
+	return s
 }
 
 // scaledToZeroStage is the stage of a cluster scaled to zero: no member runs,

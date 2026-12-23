@@ -24,6 +24,11 @@ const dialTimeout = 5 * time.Second
 // restarting cannot spend the budget of the others.
 const memberStatusTimeout = 3 * time.Second
 
+// memberAlarmTimeout bounds the Alarms call to one member: a member that
+// does not answer cannot hold the alarm probe of the cluster past the
+// others.
+const memberAlarmTimeout = 3 * time.Second
+
 // Dialer returns the DialFunc on go.etcd.io/etcd/client/v3: the membership,
 // authentication, client users and maintenance of the etcd cluster answering
 // on the endpoints, reached as the identity, with the trust bundle as the
