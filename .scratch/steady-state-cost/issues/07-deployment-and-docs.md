@@ -19,11 +19,11 @@
 
 **Blocked by:** 01, 02, 03, 04, 05, 06
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Deployment 的参数与资源如上；`make deploy` 的 kustomize 输出含新参数
-- [ ] `-warm-standby` 默认关；开启时 manager 级 `EnableWarmup` 生效
-- [ ] README / `AGENTS.md` / `GLOSSARY.md` 与代码一致，用术语表的词
-- [ ] 三条 ADR 写明问题、选项、决定、后果；ADR 0007 的 note 指向新 ADR
-- [ ] `.scratch` 的 spec 与票据状态为 `resolved`
-- [ ] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过
+- [x] Deployment 的参数与资源如上；`make deploy` 的 kustomize 输出含新参数
+- [x] `-warm-standby` 默认关；开启时 manager 级 `EnableWarmup` 生效
+- [x] README / `AGENTS.md` / `GLOSSARY.md` 与代码一致，用术语表的词
+- [x] 三条 ADR 写明问题、选项、决定、后果；ADR 0007 的 note 指向新 ADR
+- [x] `.scratch` 的 spec 与票据状态为 `resolved`
+- [x] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过

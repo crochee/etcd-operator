@@ -97,6 +97,20 @@ func TestCacheOptionsForNamespace(t *testing.T) {
 	}
 }
 
+// The standby replica is of use after a leader switch only with its cache and
+// its queues warm: with -warm-standby the manager lets the controllers start
+// their sources before the replica is leader; without it controller-runtime's
+// default stands, and nothing warms up.
+func TestControllerConfigForWarmStandby(t *testing.T) {
+	if config := controllerConfigFor(false); config.EnableWarmup != nil {
+		t.Errorf("without -warm-standby the manager should take controller-runtime's default, got EnableWarmup %v", *config.EnableWarmup)
+	}
+	config := controllerConfigFor(true)
+	if config.EnableWarmup == nil || !*config.EnableWarmup {
+		t.Errorf("with -warm-standby the controllers should start their sources before the replica is leader, got %+v", config)
+	}
+}
+
 func TestCacheReadyWaitsForSync(t *testing.T) {
 	req := httptest.NewRequest("GET", "/readyz", nil)
 	if err := cacheReady(func(context.Context) bool { return false })(req); err == nil {

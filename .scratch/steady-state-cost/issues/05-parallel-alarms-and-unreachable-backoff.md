@@ -9,14 +9,14 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] harness（自定义 dialer）：三个成员的告警探测各等到三个同时在飞才返回——证明并行；串行实现下
+- [x] harness（自定义 dialer）：三个成员的告警探测各等到三个同时在飞才返回——证明并行；串行实现下
       这个 barrier 到不了
-- [ ] harness：某个成员的告警探测一直不应答时，pass 在该成员的超时后结束，告警列表来自其余成员
-- [ ] harness（`RequeueAfter`）：dialer 一直失败的集群，连续 pass 的重排队依次是 5s、10s、20s、40s、
+- [x] harness：某个成员的告警探测一直不应答时，pass 在该成员的超时后结束，告警列表来自其余成员
+- [x] harness（`RequeueAfter`）：dialer 一直失败的集群，连续 pass 的重排队依次是 5s、10s、20s、40s、
       80s、120s、120s；恢复可达一次后再次不可达时回到 5s
-- [ ] harness：部分成员失联但 `MemberList` 成功的集群不退避（仍是 5s）
-- [ ] 退避表在集群 `NotFound` 时遗忘该集群；`-race` 下并发安全
-- [ ] 既有告警处置用例全部通过
-- [ ] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过
+- [x] harness：部分成员失联但 `MemberList` 成功的集群不退避（仍是 5s）
+- [x] 退避表在集群 `NotFound` 时遗忘该集群；`-race` 下并发安全
+- [x] 既有告警处置用例全部通过
+- [x] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过

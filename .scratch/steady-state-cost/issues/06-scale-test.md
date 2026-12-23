@@ -16,15 +16,15 @@ ConfigMap、PDB、Issuer、Certificate），全部稳定后观察一个稳态周
 
 **Blocked by:** 03, 04
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `make scale` 存在，默认 300 个集群；`SCALE_CLUSTERS`、`SCALE_WINDOW` 可调
-- [ ] 日志里有上面五项数字的表格
-- [ ] 预算断言存在且在默认规模下通过；断言不依赖机器快慢（速率类预算带余量，耗时类只报告不断言或给
+- [x] `make scale` 存在，默认 300 个集群；`SCALE_CLUSTERS`、`SCALE_WINDOW` 可调
+- [x] 日志里有上面五项数字的表格
+- [x] 预算断言存在且在默认规模下通过；断言不依赖机器快慢（速率类预算带余量，耗时类只报告不断言或给
       很宽的上限）
-- [ ] 造数走真实渲染器，Pod 与 EtcdMember 的大小贴近真实对象
-- [ ] 队列深度可读（registry 里能取到 workqueue / 优先队列的深度指标；取不到就记下原因并换可观测
+- [x] 造数走真实渲染器，Pod 与 EtcdMember 的大小贴近真实对象
+- [x] 队列深度可读（registry 里能取到 workqueue / 优先队列的深度指标；取不到就记下原因并换可观测
       的替代指标，不伪造）
-- [ ] `SCALE_CLUSTERS=1000` 跑通一次，数字抄进票据 07
-- [ ] `go tool golangci-lint run --build-tags scale ./internal/... ./controller/...` 无新问题；
+- [x] `SCALE_CLUSTERS=1000` 跑通一次，数字抄进票据 07
+- [x] `go tool golangci-lint run --build-tags scale ./internal/... ./controller/...` 无新问题；
       `make fmt vet lint`、`crapper .`、`dryer .` 通过

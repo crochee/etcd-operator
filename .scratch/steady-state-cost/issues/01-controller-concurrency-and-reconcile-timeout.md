@@ -9,7 +9,7 @@ context 带 deadline（新增 `etcd.Options.ReconciliationTimeout`，零取默�
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [x] envtest + 真 manager（`controller.SetupWithManager`）：三个 EtcdMember 的第一次读各等到三个同时在飞
       才放行，并发度 3 时三个成员都收敛；同样的事对三个 EtcdSnapshot 成立

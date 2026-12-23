@@ -19,8 +19,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -55,6 +57,7 @@ type options struct {
 	reconciliationTimeout   time.Duration
 	settledRequeue          time.Duration
 	snapshotAgentImage      string
+	warmStandby             bool
 }
 
 // validate refuses option combinations that would silently fall back to a
@@ -104,6 +107,8 @@ func main() {
 		"How long a settled EtcdCluster, one that is Ready, scaled to zero or held by another finalizer, waits before its next pass; the pace NOSPACE and CORRUPT alarms are probed at.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
+	fs.BoolVar(&o.warmStandby, "warm-standby", false,
+		"Lets the standby replica start the controller sources and fill its queues before it is leader, so that a leader switch does not begin with a cold cache (controller-runtime EnableWarmup, beta).")
 	zapOpts := zap.Options{Development: false}
 	zapOpts.BindFlags(fs)
 	flag.Parse()
@@ -156,6 +161,7 @@ func run(o options) error {
 		LeaderElectionID:              leaderElectionID,
 		LeaderElectionNamespace:       o.leaderElectionNamespace,
 		LeaderElectionReleaseOnCancel: true,
+		Controller:                    controllerConfigFor(o.warmStandby),
 	})
 	if err != nil {
 		return fmt.Errorf("starting the manager: %w", err)
@@ -201,6 +207,19 @@ func cacheOptionsFor(namespace string) (cache.Options, error) {
 		opts.DefaultNamespaces = map[string]cache.Config{namespace: {}}
 	}
 	return opts, nil
+}
+
+// controllerConfigFor returns the controller configuration of the manager:
+// with warmStandby, the controllers start their sources before the replica is
+// leader (controller-runtime's EnableWarmup, beta), so the standby replica
+// holds a synced cache and filled queues when leadership passes to it;
+// without, the zero value leaves every controller on the default of
+// controller-runtime.
+func controllerConfigFor(warmStandby bool) config.Controller {
+	if !warmStandby {
+		return config.Controller{}
+	}
+	return config.Controller{EnableWarmup: ptr.To(true)}
 }
 
 // cacheReady returns the readiness check: the manager is ready once its cache
