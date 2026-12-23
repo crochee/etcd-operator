@@ -1,5 +1,6 @@
 ---
 status: accepted
+note: 协调协议被 ADR 0015 修订：restart-hash 与 restart-token 合并为成员与 Pod 共用的 etcd.crochee.io/restart；其余决定不变
 ---
 
 # 一个 CR 一个 controller：EtcdCluster 管集群与 etcd，EtcdMember 管成员本地对象

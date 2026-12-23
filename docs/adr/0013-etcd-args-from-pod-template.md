@@ -1,5 +1,6 @@
 ---
 status: accepted
+note: ready-template-hash 注解被 ADR 0015 替换为 EtcdMember.status.readyTemplateHash；其余决定不变
 ---
 
 # etcd 启动参数来自 Pod 模板：operator 参数作底，用户 flag 覆盖，受保护的 flag 拒绝
