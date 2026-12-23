@@ -4,6 +4,16 @@ status: accepted
 
 # 一个 restart token 协调两个 controller；ready 记忆放成员 status
 
+## Problem
+
+`EtcdCluster` 与 `EtcdMember` 两个 controller 之间的协调面太宽，读代码的人要先解开六个协调
+annotation 才能判断一个 Pod 会不会被重启：
+
+- 六个协调 annotation：成员上三个（`restart-hash`、`restart-token`、`removed-from-etcd`），Pod 上
+  两个（`restart-token`、`pod-template-hash`），再加上 ready 记忆 `ready-template-hash`。
+- 两个摘要（**Pod hash** 与 template hash）有五个计算入口。
+- ready 记忆是 cluster controller 自己的记忆，却由它写成成员 annotation。
+
 ## Decision
 
 - 成员与其 Pod 共用一个 annotation `etcd.crochee.io/restart`（术语表 **Restart token**）。cluster
@@ -42,3 +52,7 @@ status: accepted
   never-ready（保守方向：不进阶梯、不被替换、数据不动），应答一次即恢复记录。
 - member controller 不再区分「重建」与「重启」，两种情况都记 `MemberRestarted` 事件。
 - cluster pass 不再为记 ready 单独 patch 成员 metadata，成员 status 一次写完。
+- 只剩一个 token 之后，成员与 Pod 的 token 相同，member controller 就不再重启一个相对它自己算出的
+  期望状态已过期的 Pod（改动之前，只要成员被授权到它自己算出的 hash，member controller 自己的过期
+  检查就会重启这样的 Pod）。两个 controller 若对同一个成员算出不同的 Pod hash，cluster pass 会一直
+  把这次滚动报成进行中，直到两边的视图一致。
