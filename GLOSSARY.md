@@ -53,7 +53,7 @@ _Avoid_: unmanaged member, foreign member（那是被别的 controller 拥有的
 _Avoid_: auto-upgrade, forced roll
 
 **Client CA Secret**:
-命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。它是用户自有的对象，不带 cluster label，进不了按 label 收窄的 manager 缓存，直连 API server 列举；列举结果存在进程内的一张表里（`Options.ClientCAs`，`etcd.NewClientCAStore(ttl, now)`，`etcd.SetupWithManager` 在它留空时以稳态周期为 TTL 建它；全部命名空间的 Client CA Secret，按名字排序），每个稳态周期（见 **Settled requeue**）至多列举一次：新增或删除一个 Client CA Secret 最晚一个稳态周期后进信任包或从信任包消失，与原来每轮 pass 列举一次的上限相同。
+命名空间里带 `etcd.crochee.io/client-ca` 标签的 Secret，`ca.crt` 键是本模块额外信任的客户端 CA；不引入消费方 CRD，任何外部消费方（apiserver、SDK 服务）都可以这样声明自己的 CA。它是用户自有的对象，不带 cluster label，进不了按 label 收窄的 manager 缓存，直连 API server 列举；列举结果存在进程内的表里（`Options.ClientCAs`，`etcd.NewClientCAStore(ttl, now)`，`etcd.SetupWithManager` 总是以稳态周期为 TTL 建它），按命名空间各存一份（该命名空间的 Client CA Secret，按名字排序），每个稳态周期（见 **Settled requeue**）每个命名空间至多列举一次，`--namespace` 部署只列自己的命名空间（命名空间级的 Role 就够）。列表活一个稳态周期，而一个集群的 pass 每周期来一次：新增或删除一个 Client CA Secret 最晚两个稳态周期（默认 60 秒）后进信任包或从信任包消失——原来每轮 pass 列举一次时上限是一个稳态周期，换来的是每个命名空间每周期一次 LIST，而不是每轮 pass 一次。
 _Avoid_: EtcdClient, consumer CR, trust secret
 
 **Finalizer hold**:
@@ -141,11 +141,11 @@ _Avoid_: disruption budget（泛称时）
 _Avoid_: suspended, frozen
 
 **Live refresh**:
-每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）：集群自己的客户端只做 `MemberList`（`AuthStatus` 也在它上面问）；然后对每个有 client URL 的列出成员，各用一条只拨到该成员的连接并行先问 `Status` 再问告警，各带 3 秒超时，连接用完归还 **Protocol client pool**，所以稳态 pass 不握手。拨不上或不应答的成员不算 Ready、也不贡献告警，告警去重——一个成员失联只让这轮 pass 多等 3 秒。`MemberList` 没回来（失 quorum）时，同样逐个探测 status 已知的成员，readiness 照常移动，告警不收集（没有 quorum 无从处置）。状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。etcd 整体不可达时的节奏见 **Unreachable backoff**。
+每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）：集群自己的客户端只做 `MemberList`（`AuthStatus` 也在它上面问）；然后对每个有 client URL 的列出成员，各用一条只拨到该成员的连接并行先问 `Status` 再问告警（一轮 pass 合计 2 + 2m 次 RPC），各带 3 秒超时，连接用完归还 **Protocol client pool**，所以稳态 pass 不握手。拨不上或不应答的成员不算 Ready、也不贡献告警，告警去重——一个成员失联只让这轮 pass 多等 3 秒。`MemberList` 没回来（失 quorum）时，同样逐个探测 status 已知的成员，readiness 照常移动，告警不收集（没有 quorum 无从处置）。状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。etcd 整体不可达时的节奏见 **Unreachable backoff**。
 _Avoid_: status cache, snapshot（指状态时）
 
 **Settled requeue**:
-一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期与 Client CA Secret 变化被看到的最长期限；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。稳态 pass 不请求 API server、不写任何对象（`make scale` 实测：300 集群 × 3 成员平均 3.7 毫秒、RSS 168 MiB，1000 集群平均 6.0 毫秒、RSS 391 MiB、约 0.2 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
+一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期被看到的最长期限（Client CA Secret 的变化最晚两个稳态周期被看到，见 **Client CA Secret**）；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。自建 CA 的稳态 pass 不请求 API server、不写任何对象，带 `spec.ca.issuerRef` 的集群每轮为用户的 Issuer 与它的 CA Secret 付 3 个 GET（`make scale` 实测，全部自建 CA：300 集群 × 3 成员平均 2.53 毫秒、RSS 169 MiB，1000 集群平均 2.56 毫秒、RSS 396 MiB、约 0.16 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
 _Avoid_: poll interval, reconcile interval, idle period（泛称时）
 
 **Unreachable backoff**:
@@ -165,7 +165,7 @@ _Avoid_: state（与 `status.state` 的 learner/voter 混淆时）
 _Avoid_: sidecar, in-process mode
 
 **Protocol client pool**:
-包在 operator 自带 etcd dialer 外面的有界连接池（`ClientPool`）：键是排序后的 endpoints 加身份（CA、证书、私钥）的 SHA-256，值是内层 dialer 开出的客户端。`Dial` 返回的 `Protocol` 是一次租用，`Close()` 只归还、不关连接，下一轮 pass 同一个键直接复用——稳态 pass 的每个 RPC 都走在池里保持的连接上，不握手：主客户端承载 `MemberList` 与 `AuthStatus`，每个成员另有一条单端点客户端承载它的 `Status` 与 `AlarmList`（clientv3 自带的 `Status` 每次调用新开一条连接、用完即关，operator 改在拨到该成员的那条连接上问）。证书续期或 CA 轮换后身份变了就是另一个键，旧条目空闲后回收。空闲超过 90 秒的客户端由随 manager 启停的清扫循环关闭，manager 停止时全部关闭；池里最多 `MaxEtcdClients` 个客户端（在用的加空闲的；独立部署的 flag 是 `--max-etcd-clients`，零值取 4096），满了按 LRU 关闭最久未归还的、它下一轮 pass 重新拨号（握手回来）；每条真实连接有内存成本，所以上限与内存上限一起定。同一个键的并发获取只拨一次。只在调用方没有注入 `Dial` 时建立，只在 leader 副本上运行：备机副本不持有 etcd 连接。指标无对象标签：命中、未命中、淘汰三个计数与当前条目数（`etcd_operator_client_pool_*`）。一个三成员集群占 4 个条目（主客户端 1 个，每个成员的探测 1 个），五成员集群占 6 个，所以 4096 的默认上限合 1024 个三成员集群。实测（假 etcd 在另一个进程里）：单 endpoint 的客户端常驻约 100 KiB RSS（1 条连接、5 个 goroutine），三成员集群的主客户端约 281 KiB（clientv3 的 round robin 给每个 endpoint 一条连接，9 个 goroutine），1000 集群的约 4000 个客户端合计约 567 MiB，不包含在 `make scale` 的 RSS 里。淘汰计数持续上涨说明到了上限：按 `--namespace` 拆分，或连同内存上限一起调大 `--max-etcd-clients`。
+包在 operator 自带 etcd dialer 外面的有界连接池（`ClientPool`）：键是排序后的 endpoints 加身份（CA、证书、私钥）的 SHA-256，值是内层 dialer 开出的客户端。`Dial` 返回的 `Protocol` 是一次租用，`Close()` 只归还、不关连接，下一轮 pass 同一个键直接复用——稳态 pass 的每个 RPC 都走在池里保持的连接上，不握手：主客户端承载 `MemberList` 与 `AuthStatus`，每个成员另有一条单端点客户端承载它的 `Status` 与 `AlarmList`（clientv3 自带的 `Status` 每次调用新开一条连接、用完即关，operator 改在拨到该成员的那条连接上问）。一次调用撞到自己 deadline 的租用不归还：下一轮 pass 重新拨号，对端消失后留下的连接不会被复用到空闲回收，长连接曾因此有 15 分钟的黑洞。证书续期或 CA 轮换后身份变了就是另一个键，旧条目空闲后回收。空闲超过 max(90 秒, 2 × 稳态周期) 的客户端由随 manager 启停的清扫循环关闭（默认稳态周期下是 90 秒，没有单独的旋钮），manager 停止时全部关闭；池里最多 `MaxEtcdClients` 个客户端（在用的加空闲的；独立部署的 flag 是 `--max-etcd-clients`，零值取 4096），满了按 LRU 关闭最久未归还的、它下一轮 pass 重新拨号（握手回来）；每条真实连接有内存成本，所以上限与内存上限一起定。同一个键的并发获取只拨一次。只在调用方没有注入 `Dial` 时建立，只在 leader 副本上运行：备机副本不持有 etcd 连接。指标无对象标签：命中、未命中、淘汰三个计数与当前条目数（`etcd_operator_client_pool_*`）。一个三成员集群占 4 个条目（主客户端 1 个，每个成员的探测 1 个），五成员集群占 6 个，所以 4096 的默认上限合 1024 个三成员集群。实测（假 etcd 在另一个进程里）：单 endpoint 的客户端常驻约 100 KiB RSS（1 条连接、5 个 goroutine），三成员集群的主客户端约 281 KiB（clientv3 的 round robin 给每个 endpoint 一条连接，9 个 goroutine），1000 集群的约 4000 个客户端合计约 567 MiB，不包含在 `make scale` 的 RSS 里。淘汰计数持续上涨说明到了上限：按 `--namespace` 拆分，或连同内存上限一起调大 `--max-etcd-clients`。
 _Avoid_: connection pool（泛指时）, keep-alive, session cache
 
 **Trusted CA bundle**:

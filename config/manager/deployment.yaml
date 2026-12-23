@@ -46,7 +46,7 @@ spec:
             # GOMEMLIMIT is the soft ceiling of the Go runtime's memory (heap
             # and goroutine stacks): the collector runs more as the process
             # nears it, instead of growing into the container limit below.
-            # 1280MiB is the 958MiB the process holds at 1000 clusters x 3
+            # 1280MiB is the 963MiB the process holds at 1000 clusters x 3
             # members (see resources) with a third of room, 256MiB under the
             # limit for what the runtime has not returned to the kernel yet.
             - name: GOMEMLIMIT
@@ -78,7 +78,7 @@ spec:
           # Sized from `make scale` at 1000 clusters x 3 members in one
           # namespace, settled requeue 30s (SCALE_CLUSTERS=1000), plus what
           # the real etcd clients cost on top of its fake protocols:
-          #   memory  391MiB resident for the operator itself (the manager
+          #   memory  396MiB resident for the operator itself (the manager
           #           cache of about 31000 objects, the queues, the metrics)
           #         + 567MiB for the 4000 clients of the protocol client pool,
           #           one main client per cluster and one client per member,
@@ -86,10 +86,11 @@ spec:
           #           holds 4096 by default, -max-etcd-clients): measured at
           #           281KiB for a main client (three connections) and 100KiB
           #           for a member's client (one), 1000 x 281KiB + 3000 x 100KiB
-          #         = 958MiB. The limit leaves half as much again for event
+          #         = 963MiB. The limit leaves 59% more for event
           #           storms, the transients of the first pass and what the
           #           run left out.
-          #   cpu     0.2 core on average in that run, plus the etcd traffic
+          #   cpu     0.16 core on average in that run (the CPU time of the
+          #           test process over the window), plus the etcd traffic
           #           it faked: a settled pass is 2 + 2m RPCs over the warm
           #           connections the pool keeps (MemberList and AuthStatus on
           #           the main client, Status and AlarmList on each member's
@@ -97,7 +98,7 @@ spec:
           #           client, the six RPCs of a pass that were not a Status
           #           cost about 1.5ms, about 0.25ms each: the eight RPCs of a
           #           three-member pass come to about 2ms, so 33 passes/s add
-          #           about 0.07 core: about 0.3 core. The limit lets the
+          #           about 0.07 core: about 0.23 core. The limit lets the
           #           start-up burst, about 30 core-seconds for the 4000 dials
           #           (2-17ms of CPU each), the cache fill and the first pass
           #           over 1000 clusters, use two cores.

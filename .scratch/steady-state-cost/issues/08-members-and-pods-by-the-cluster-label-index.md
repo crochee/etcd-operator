@@ -12,19 +12,19 @@ Out of Scope 与 ADR 0007 对 cache field index 的判断。
 
 **Blocked by:** 06
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] envtest + 真 manager（`etcd.SetupWithManager`）：经 manager client 按集群 label 的 `MatchingFields`
+- [x] envtest + 真 manager（`etcd.SetupWithManager`）：经 manager client 按集群 label 的 `MatchingFields`
       列 `EtcdMember` 与 Pod，只返回该集群的；同命名空间另一个集群的不出现
-- [ ] harness（直连 client + interceptor）：三处列举在直连 client 上照常工作；`EtcdSnapshot` 的
+- [x] harness（直连 client + interceptor）：三处列举在直连 client 上照常工作；`EtcdSnapshot` 的
       `spec.cluster` 字段选择器不被翻译（它由 selectable field 支撑）
-- [ ] 生产代码里不再有按集群 label 列 `EtcdMember` / Pod 的 `MatchingLabels`；索引只在
+- [x] 生产代码里不再有按集群 label 列 `EtcdMember` / Pod 的 `MatchingLabels`；索引只在
       `EtcdClusterReconciler.SetupWithManager` 注册一次（它是这两处列举的使用者）
-- [ ] `make scale` 在 1000 个集群上重跑：单次 pass 平均耗时不随集群数增长（300 与 1000 的均值相近），
+- [x] `make scale` 在 1000 个集群上重跑：单次 pass 平均耗时不随集群数增长（300 与 1000 的均值相近），
       数字写进报告
-- [ ] 新 ADR：修订 ADR 0007 对 cache field index 的判断（对从 label 派生的索引、仅限缓存内访问路径）；
+- [x] 新 ADR：修订 ADR 0007 对 cache field index 的判断（对从 label 派生的索引、仅限缓存内访问路径）；
       ADR 0007 的 front matter note 指向它
-- [ ] README / `AGENTS.md` / 术语表 **Cluster label** 对齐；`AGENTS.md` 的「每个 `MatchingFields` 都有
+- [x] README / `AGENTS.md` / 术语表 **Cluster label** 对齐；`AGENTS.md` 的「每个 `MatchingFields` 都有
       索引或 selectable field」核对成立
-- [ ] 规格 `.scratch/steady-state-cost/spec.md` 的 Out of Scope 与 Implementation Decisions 对齐本票
-- [ ] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过
+- [x] 规格 `.scratch/steady-state-cost/spec.md` 的 Out of Scope 与 Implementation Decisions 对齐本票
+- [x] `make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 通过
