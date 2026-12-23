@@ -1,4 +1,4 @@
-# 稳态成本与吞吐：稳态 pass 零 API 请求，三个 controller 并行，etcd 连接复用
+# 稳态成本与吞吐：自建 CA 的稳态 pass 零 API 请求，三个 controller 并行，etcd 连接复用
 
 Status: resolved
 
@@ -21,11 +21,12 @@ Status: resolved
 
 ## Solution
 
-- **稳态 pass 不请求 API server**：operator 自己创建的 PKI 对象（Issuer、Certificate，以及
+- **自建 CA 的稳态 pass 不请求 API server**：operator 自己创建的 PKI 对象（Issuer、Certificate，以及
   cert-manager 为它们签发的 Secret）都带 cluster label，按 label 进 manager 缓存，读取走缓存、写入直连；
   用户自有的 PKI 对象（`spec.ca.issuerRef` 指的 Issuer 及其 CA Secret、Client CA Secret）不进缓存，
-  走直连读。Client CA Secret 的列举结果在进程内缓存一个稳态周期。删除、冲突这类不可逆决定之前仍然
-  直连读。
+  走直连读——所以带 `spec.ca.issuerRef` 的 Ready 集群每轮 pass 仍付 3 个 GET。Client CA Secret 的列举
+  结果在进程内按命名空间各缓存一个稳态周期，变化最晚两个稳态周期被看到。删除、冲突这类不可逆决定
+  之前仍然直连读。
 - **稳态周期可配、默认不变**：稳态周期默认仍是 30 秒——它同时是 NOSPACE / CORRUPT 告警的探测节奏，
   etcd 没有告警推送。独立部署用 `--settled-requeue`、嵌入方用 `controller.Options` 调整。
 - **三个 controller 同一个并发度**：`MaxConcurrentReconciles` 对 EtcdCluster、EtcdMember、EtcdSnapshot
@@ -35,17 +36,20 @@ Status: resolved
   客户端走索引，直连客户端走 API server。这修订了 ADR 0007 里「不给 CR 加 cache field index」的判断。
 - **慢 pass 设界**：告警探测对每个成员并行、各带 3 秒超时；etcd 不可达的集群按
   5s → 10s → … → 2 分钟封顶退避，集群恢复应答或消失时清零。
-- **etcd 连接复用**：operator 自带的 dialer 包一层有界连接池（按 endpoints + 身份摘要为键，空闲 90 秒
-  回收，上限 4096 条，LRU 淘汰），随 manager 启停；调用方的 `Close()` 变成归还。
+- **etcd 连接复用**：operator 自带的 dialer 包一层有界连接池（按 endpoints + 身份摘要为键，空闲
+  max(90 秒, 2 × 稳态周期) 回收，上限 4096 条、`--max-etcd-clients` 可调，LRU 淘汰），随 manager 启停；
+  调用方的 `Close()` 变成归还。
 - **规模可测**：envtest 上用真 manager + 每集群一个假 etcd 协议造 N 个已 Ready 的集群，`make scale`
-  报告 pass 延迟、API 请求、RSS、队列深度；常规套件里一个小 N 的稳态预算测试钉住「零 API 请求」。
-- **部署与文档**：Deployment 资源按 1000 集群 × 3 成员的实测设定并带并发参数；备机预热用 flag
-  开启；README、`AGENTS.md`、术语表、ADR 对齐。
+  报告 pass 延迟、API 请求、RSS、队列深度；常规套件里一个小 N 的稳态预算测试钉住「自建 CA 的零 API 请求」。
+- **部署与文档**：Deployment 的 limit 与 `GOMEMLIMIT` 按 1000 集群 × 3 成员的实测设定并带并发参数，
+  request 按 400 个集群左右的需要预留（小集群也调度得下两个副本，接近目标规模时调高）；备机预热用
+  flag 开启；README、`AGENTS.md`、术语表、ADR 对齐。
 
 ## User Stories
 
-1. 作为管理上千个 etcd 集群的平台运维，我想 Ready 集群的稳态 pass 不再请求 API server，以便集群数
-   增长时管理面 API server 的负载不随之线性增长。
+1. 作为管理上千个 etcd 集群的平台运维，我想自建 CA 的 Ready 集群稳态 pass 不再请求 API server，以便
+   集群数增长时管理面 API server 的负载不随之线性增长（带 `spec.ca.issuerRef` 的集群例外：每轮
+   3 个 GET）。
 2. 作为运维，我想批量创建集群时所有成员的 claim、Pod、证书操作并行执行，以便批量创建不被一个
    goroutine 拖慢。
 3. 作为运维，我想快照的列举只取本集群的快照，以便开了备份之后成本不随命名空间内快照总数增长。
@@ -99,9 +103,10 @@ Status: resolved
   后回收。
 - 归还：`Dial` 返回的 `Protocol` 的 `Close()` 只更新最近归还时间，不关连接。调用方每个 dial 恰好
   `Close` 一次，这点现有代码已满足。
-- 回收与上限：空闲超过 90 秒的条目由随 manager 启动的清扫循环（ticker + `ctx.Done()`）关闭并移除，
-  manager 停止时全部关闭；条目数超过 4096 时在获取路径上按 LRU 淘汰并关闭最旧的。同一键的并发获取
-  只拨一次（singleflight）。
+- 回收与上限：空闲超过 max(90 秒, 2 × 稳态周期) 的条目由随 manager 启动的清扫循环（ticker +
+  `ctx.Done()`）关闭并移除，manager 停止时全部关闭；一次调用撞到自己 deadline 的租用归还时不回池，
+  下一轮 pass 重新拨号；条目数超过 `MaxEtcdClients`（独立部署 `--max-etcd-clients`，默认 4096）时在
+  获取路径上按 LRU 淘汰并关闭最旧的。同一键的并发获取只拨一次（singleflight）。
 - 只有 operator 自带的 dialer 被包进连接池：`controller.SetupWithManager` 在调用方没有提供 `Dial`
   时建池、注册为 manager 的 Runnable、用池的 `Dial`。测试注入的 dialer 行为不变。
 - 指标：命中、未命中、淘汰三个计数与当前条目数一个 gauge，注册在 controller-runtime 的 registry 里，
@@ -112,15 +117,20 @@ Status: resolved
 - `controller.CacheOptions()` 新增三类按 cluster label 收窄的缓存：Secret、cert-manager Certificate、
   cert-manager Issuer。
 - 读写口径：operator 自己的 PKI 对象经 `Options.PKI` 读（可以是缓存客户端），写永远直连；用户自有的
-  PKI 对象经 `directReader()` 读——`spec.ca.issuerRef` 指的 Issuer、它的 CA Secret、Client CA Secret。
+  PKI 对象经 `directReader()` 读——`spec.ca.issuerRef` 指的 Issuer、它的 CA Secret、Client CA Secret，
+  带 `spec.ca.issuerRef` 的 Ready 集群每轮 pass 为此付 3 个 GET（Issuer 两次、CA Secret 一次）。
   不可逆决定（删除集群或成员的 Secret / Certificate、创建撞名后的归属判定、要求 cert-manager 重签）
   之前的读走 `directReader()`。收敛用的创建撞名兜底读也走 `directReader()`。
 - 独立部署不再单独建直连 PKI client：`PKI` 留空取 manager 的 client。嵌入方可以继续传直连 client
   （行为与现状一致，只是没有收益），或合并 `CacheOptions()` 后传 manager 的 client。
-- 续期不需要 watch：稳态周期仍然是上限，证书续期最晚在下一次稳态 pass 被看到，和现状一样。
-- Client CA Secret：进程内缓存「全部命名空间里带 client-ca 标签的 Secret」的证书列表，最多每个稳态
-  周期列举一次（`Options.ClientCATTL`，零表示不缓存；harness 不缓存），用 `Options.Now` 的时钟。
-  新增或删除一个 Client CA Secret 最晚一个稳态周期后进信任包，与现状的上限相同。
+- 续期不需要 watch：稳态周期仍然是证书续期的上限，最晚在下一次稳态 pass 被看到，和现状一样。
+- Client CA Secret：进程内一张表，按命名空间各存一份该命名空间里带 client-ca 标签的 Secret 的证书
+  列表，每份最多每个稳态周期列举一次，`List` 限定在该命名空间（`Options.ClientCAs`，一个
+  `NewClientCAStore(ttl, now)`，`etcd.SetupWithManager` 总是以稳态周期为 TTL 建它，用 `Options.Now`
+  的时钟；harness 不设它，每次列举）。只管一个命名空间的 `--namespace` 部署只列自己的命名空间，一个
+  命名空间级的 Role 就够。列表活一个稳态周期，而一个集群的 pass 每周期来一次：新增或删除一个 Client
+  CA Secret 最晚两个稳态周期（默认 60 秒）后进信任包或从信任包消失，原来每轮 pass 列举一次时上限是
+  一个稳态周期；换来的是每个命名空间每周期一次 LIST，而不是每轮 pass 一次。
 - 稳态周期：新增 `Options.SettledRequeue`，零取 30 秒；取代所有用 `settledRequeue` 常量的地方
   （Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效）。独立部署的 flag 是
   `--settled-requeue`，校验不小于 1 秒。
@@ -144,7 +154,7 @@ Status: resolved
 - 票据 07 实测：clientv3 v3.7.5 的 `Status(ctx, endpoint)` 每次调用新开一条 TLS 连接，稳态 pass 仍是
   m 次握手（1000 个集群每秒 100 次）。改后：每个列出成员从连接池租一条单端点连接，先 `Status` 后告警，
   再归还；主连接只剩 `MemberList` 与 `AuthStatus`；失 quorum 时的回退探测同样走池化连接。稳态握手为 0，
-  etcd RPC 从 3 + 2m 降到 2 + m。
+  etcd RPC 仍是 2 + 2m（只省掉主连接上那次 `AlarmList`：改前是 3 + 2m）。
 - `Protocol`：`Members` 只列成员；新增 `Status`；删除 `MemberStatuses`；告警收集并入逐成员探测。
 - 连接池上限可配：`MaxEtcdClients` / `--max-etcd-clients`（默认 4096）。每条真实连接有内存成本
   （主连接 281 KiB、单端点 100 KiB），一个进程的容量由它和内存上限共同决定。
@@ -152,7 +162,8 @@ Status: resolved
 **告警并行与不可达退避（票据 05）**
 
 - `collectAlarms`：主连接照旧问一次，然后对每个有 client URL 的列出成员并行拨号、问告警，各自带
-  3 秒超时（新常量，与成员 Status 探测同量级），结果去重。拨号失败的成员照旧跳过。
+  3 秒超时（新常量，与成员 Status 探测同量级），结果去重。拨号失败的成员照旧跳过。票据 09 之后告警
+  并入逐成员的探测，主连接不再问告警，见下。
 - 退避：reconciler 内一张按 EtcdCluster 键的表，记「连续多少次 pass 实时 etcd 不可达（`MemberList`
   失败）」。第 n 次不可达的 pass 以 `memberRequeue × 2^(n-1)` 重排队，封顶 2 分钟；一旦可达就清零，
   集群不存在（`NotFound`）时遗忘。它只是重排队提示，不是决策输入：Pod 事件仍然立即唤醒集群。部分
@@ -171,13 +182,14 @@ Status: resolved
 - `make scale`（`-tags scale`，不进常规套件）：`SCALE_CLUSTERS`（默认 300）个集群，稳定后观察一个窗口，
   报告每 controller 的 reconcile 速率与平均/最大耗时、按动词的 API 请求数、连接池命中/未命中、RSS、
   队列深度，并以预算断言（稳态 API 请求率、reconcile 速率 ≈ N / 稳态周期、RSS / 集群上限）。
-- Deployment 的资源数值取自 1000 集群的那次运行。
+- Deployment 的 limit 与 `GOMEMLIMIT` 取自 1000 集群的那次运行；request 取约 400 个集群的需要。
 
 **部署与文档（票据 07）**
 
-- Deployment：显式传 `-max-concurrent-reconciles`；CPU / 内存 request 与 limit、`GOMEMLIMIT` 按 1000
-  集群 × 3 成员的实测 RSS 与 CPU 设定并留余量，注释写明依据；`-warm-standby` 让备机副本预热缓存
-  （controller-runtime 的 `EnableWarmup`，manager 级，默认关）。
+- Deployment：显式传 `-max-concurrent-reconciles`；CPU / 内存的 limit 与 `GOMEMLIMIT` 按 1000 集群 × 3
+  成员的实测 RSS 与 CPU 设定并留余量；request 是例外：按 400 个集群左右的需要设定（250m CPU / 512Mi），
+  让小集群调度得下两个副本，接近目标规模的 fleet 调到预期用量；注释写明依据；`-warm-standby` 让
+  备机副本预热缓存（controller-runtime 的 `EnableWarmup`，manager 级，默认关）。
 - README 的规模段落改成新的成本模型与开关；`AGENTS.md` 的架构描述、Important Files 与 Verification
   清单对齐；术语表新增 **Settled requeue**、**Protocol client pool**、**Unreachable backoff**，修订
   **Client CA Secret** 的时效描述；ADR：PKI 读走缓存、快照按 selectable field 列举、etcd 连接池与慢 pass
@@ -189,8 +201,8 @@ Status: resolved
   几次关了几次；不断言内部调用顺序。
 - **envtest + 真 manager + `controller.SetupWithManager`**（新增的缝，票据 01、04、06 用）：并发度
   （ barrier 让三个对象的第一次读等到三个同时在飞）、reconcile deadline（dialer 收到的 context 带
-  deadline）、稳态零 API 请求、`spec.ca.issuerRef` 的集群在缓存模式下照常收敛、规模数字。先例：
-  `TestAMemberAUserCreatedEnqueuesItsCluster`。
+  deadline）、自建 CA 的稳态零 API 请求、`spec.ca.issuerRef` 的集群在缓存模式下照常收敛并钉住每轮
+  3 个 GET、规模数字。先例：`TestAMemberAUserCreatedEnqueuesItsCluster`。
 - **现有 harness（直连 client + fakeProtocol）**：快照按字段列举（直连客户端走 API server 的 selectable
   field，备份与串行化的既有用例全部保留并新增「同命名空间另一个集群的快照不被列出」）、退避表、
   告警并行（barrier 证明三个成员的探测同时在飞）、Client CA 缓存的时效。
@@ -210,8 +222,9 @@ Status: resolved
 ## Further Notes
 
 - 评估时数出来的稳态成本（自签 CA、m 个成员）：直连 API server 13 + 2m 次请求、1 + m 次新建 TLS 连接、
-  3 + 2m 次 etcd RPC，每 30 秒一次。本次之后稳态 pass 的直连请求应为 0（Client CA 列举每个稳态周期
-  每进程一次），握手为 0，etcd RPC 不变。
+  3 + 2m 次 etcd RPC，每 30 秒一次。本次之后自签 CA 的稳态 pass 直连请求为 0（Client CA 列举每个稳态
+  周期每个命名空间一次；带 `spec.ca.issuerRef` 的集群每轮 3 个 GET），握手为 0，etcd RPC 不变
+  （2 + 2m）。
 - 默认限速器是按项指数退避、没有全局桶；`GetConfig` 关闭了客户端限速，上限由 APF 决定。本次不动。
 - 用户决定：稳态周期默认保持 30 秒（可配）；快照列举用 field index + selectable field（修订 ADR 0007
   的判断）；不做标签分片。

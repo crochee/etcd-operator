@@ -1,6 +1,6 @@
 ---
 status: accepted
-note: 「握手没有归零」与复审触发里的 Status 握手由本记录修订：每个成员一条池化的单端点连接承载它的 Status 与告警，稳态 pass 不握手；连接池上限改为可配（`MaxEtcdClients` / `--max-etcd-clients`，默认 4096）
+note: 「握手没有归零」与复审触发里的 Status 握手由本记录修订：每个成员一条池化的单端点连接承载它的 Status 与告警，稳态 pass 不握手；连接池上限改为可配（`MaxEtcdClients` / `--max-etcd-clients`，默认 4096）；空闲时限改为 max(90 秒, 2 × 稳态周期)，撞到自己 deadline 的租用归还时不回池
 ---
 
 # etcd 客户端进连接池复用，慢 pass 设界：并行成员探测、不可达退避与 reconcile 超时
@@ -26,10 +26,12 @@ note: 「握手没有归零」与复审触发里的 Status 握手由本记录修
 - **Protocol client pool**（`internal/etcd/pool.go`）：一个 `DialFunc`，包在 operator 自带的 dialer 外面。
   键 = 排序后的 endpoints + 身份（CA、证书、私钥）的 SHA-256；值 = 内层 dialer 开出的客户端与它最近一次
   归还的时间。`Dial` 返回的 `Protocol` 是一次租用，`Close()` 只归还、不关连接；调用方每个 dial 恰好
-  `Close` 一次，现有代码已满足。空闲超过 90 秒的条目由随 manager 启停的清扫循环（每 30 秒一次）关闭并
-  移除，manager 停止时全部关闭；条目超过上限时在获取路径上按 LRU 关闭最久未归还的；上限是
-  `Options.MaxEtcdClients`（独立部署 `--max-etcd-clients`，至少 1，零值取 4096）：每条真实连接有内存
-  成本，一个进程能管多少集群由它与内存上限共同决定，更大的部署不必改代码；同一个键的并发
+  `Close` 一次，现有代码已满足。空闲超过 max(90 秒, 2 × 稳态周期) 的条目由随 manager 启停的清扫循环
+  （每空闲时限的三分之一一次，默认稳态周期下即每 30 秒）关闭并移除，manager 停止时全部关闭；一次
+  调用撞到自己 deadline 的租用在归还时不回池，下一轮 pass 重新拨号——对端节点消失后留下的连接不会被
+  复用到空闲回收，长连接曾因此有 15 分钟的黑洞；条目超过上限时在获取路径上按 LRU 关闭最久未归还的；
+  上限是 `Options.MaxEtcdClients`（独立部署 `--max-etcd-clients`，至少 1，零值取 4096）：每条真实连接
+  有内存成本，一个进程能管多少集群由它与内存上限共同决定，更大的部署不必改代码；同一个键的并发
   获取只拨一次。只在调用方没有注入 `Dial` 时建池，注册为 manager 的 Runnable，需要 leader 选举：备机
   副本不持有 etcd 连接。指标注册在 controller-runtime 的 registry 里，无对象标签：命中、未命中、淘汰
   三个计数与当前条目数一个 gauge（`etcd_operator_client_pool_*`）。
@@ -81,25 +83,30 @@ note: 「握手没有归零」与复审触发里的 Status 握手由本记录修
   按 `--namespace` 拆分，不做标签分片。实测（`Dialer`
   开出的真客户端，`client_test.go` 的假 etcd 跑在另一个进程里）：单 endpoint 的客户端常驻约 100 KiB
   RSS——1 条连接、5 个 goroutine；三成员集群的主客户端约 281 KiB——round robin 给每个 endpoint 一条
-  连接，9 个 goroutine。4000 个约 567 MiB，与 `make scale` 的 391 MiB（假协议，不含 etcd 客户端）相加
-  是 Deployment 内存（request 1Gi、limit 1536Mi、`GOMEMLIMIT` 1280MiB）的依据。
+  连接，9 个 goroutine。4000 个约 567 MiB，与 `make scale` 的 396 MiB（假协议，不含 etcd 客户端）相加
+  是 Deployment 内存上限（limit 1536Mi、`GOMEMLIMIT` 1280MiB）的依据；request 是 512Mi，按约 400 个集群
+  的需要预留，让小集群也调度得下两个副本，接近目标规模的 fleet 把它调到预期用量（1Gi）。
 - **握手归零**：稳态 pass 的 2 + 2m 个 RPC（主连接上的 `MemberList` 与 `AuthStatus`，每个成员自己连接上
   的 `Status` 与 `AlarmList`）全部走池里保持的连接，0 次握手（协议测试数假 etcd 的连接：两轮 pass 每个
   成员一条探测连接，`Status` 不再新开）。`make scale` 的假协议量不到 RPC 的 CPU：按真客户端上测得的
   「不含 Status 的六个 RPC 约 1.5 毫秒」折成每个约 0.25 毫秒，一轮 8 个 RPC 约 2 毫秒，1000 集群 33
-  pass/s 约 0.07 核；Deployment 的 CPU 按 0.2 核实测 + 这 0.07 核估算（request 1、limit 2）。
-- **实测**（`make scale`，一个命名空间、稳态周期 30 秒、假协议）：300 集群 × 3 成员 10.0 pass/s、平均
-  3.7 毫秒、40 秒窗口 1 次 LIST、池 1200 条、0 未命中、RSS 168 MiB；1000 集群 33.3 pass/s、平均
-  6.0 毫秒、1 次 LIST、池 4000 条、0 未命中、队列深度 0、RSS 391 MiB、约 0.2 核。
+  pass/s 约 0.07 核；Deployment 的 CPU 按 0.16 核实测 + 这 0.07 核估算（limit 2；request 250m，按约
+  400 个集群的需要预留，接近目标规模时调到 1）。
+- **实测**（`make scale`，一个命名空间、稳态周期 30 秒、假协议，ADR 0020 的索引之下）：300 集群 × 3
+  成员 10.0 pass/s、平均 2.53 毫秒、40 秒窗口 1 次 LIST、池 1200 条、0 未命中、RSS 169 MiB；1000 集群
+  33.3 pass/s、平均 2.56 毫秒、1 次 LIST、池 4000 条、0 未命中、队列深度 0、RSS 396 MiB、约 0.16 核
+  （测试进程在窗口内的 CPU 时间）。
 - **不可达集群的恢复变慢**：没有 Pod 变化的不可达集群，恢复应答最晚 2 分钟被注意到（原来 5 秒）；有 Pod
   事件时立即。退避表在 reconciler 内存里，进程重启或 leader 切换后从 5 秒重新开始。
 - **超时的 pass 以错误返回**：超过 5 分钟的 reconcile 记一次错误并带退避重试；一次 S3 删除的 2 分钟上限
   在 5 分钟之内，不被截断。
 - **约定**：租来的 `Protocol` 用完必须 `Close()`，`Close` 之后不能再调用；不 `Close` 的租用永远算在用，
-  空闲回收收不走它。
-- **稳态周期不能越过空闲时限**：连接在两轮 pass 之间靠租用保活，稳态周期（ADR 0018，默认 30 秒）调到
-  90 秒以上时，连接在下一轮之前就被清扫，每轮 pass 的握手回来——省握手与省 RPC 不能同时往上调。
-- **部分失联的集群仍是 5 秒重排队**，每轮为失联成员多付 3 秒。
+  空闲回收收不走它。撞到自己 deadline 的租用归还时不回池，下一轮 pass 重新拨号。
+- **空闲时限跟着稳态周期走**：空闲时限是 max(90 秒, 2 × 稳态周期)，没有单独的旋钮。稳态周期（ADR
+  0018，默认 30 秒）调到 90 秒以上时，时限跟着变成它的两倍，连接在两轮 pass 之间不会被清扫，握手
+  不回来；默认之下仍是 90 秒。
+- **部分失联的集群仍是 5 秒重排队**，每轮为失联成员多付 3 秒，占着一个 worker：默认的 4 个 worker
+  被约七个这样的集群占满，一次节点丢失可能留下更多失联成员时调大 `MaxConcurrentReconciles`。
 - **怎么发现越界**：`etcd_operator_client_pool_entries` 贴近上限（默认 4096），或
   `etcd_operator_client_pool_evictions_total` 持续上涨——到了上限，内存允许就调大
   `--max-etcd-clients`，否则按 `--namespace` 拆；

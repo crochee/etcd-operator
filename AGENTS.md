@@ -137,52 +137,64 @@ of one S3 delete): a pass still running when it is over returns an error and
 the workqueue tries it again from what the pass kept. A pass whose live
 `MemberList` did not come back backs off 5s → 10s → … → 2m, a paused pass or
 a cluster still forming included, and is reset by the next pass `MemberList`
-answers; a cluster with a dead member but a live `MemberList` keeps its 5s
-(ADR 0019). A settled cluster is looked at every settled period
-(`SettledRequeue`, 30s, also the NOSPACE / CORRUPT alarm probe cadence and
-the TTL of the Client CA list). The standalone flags are
-`--max-concurrent-reconciles`, `--reconciliation-timeout`, `--settled-requeue`,
-`--max-etcd-clients` (how many etcd clients the protocol client pool holds,
-4096 by default) and `-warm-standby` (the standby replica starts the
-controller sources and fills its queues before it is leader,
-controller-runtime's `EnableWarmup`: off by default, on in the Deployment);
-`kcm` passes the first four through `controller.Options`.
+answers; a cluster with a member that does not answer but a live
+`MemberList` keeps its 5s (ADR 0019), and each of its passes holds a worker
+for the 3s that member's status is waited for (its alarms, when it answered,
+have 3s more): with 4 workers about seven such clusters occupy the cluster
+controller, so raise `--max-concurrent-reconciles` when a node loss can
+leave more members than that unanswered. A settled cluster is looked at
+every settled period (`SettledRequeue`, 30s, also the NOSPACE / CORRUPT
+alarm probe cadence and the TTL of the Client CA list). The standalone flags
+are `--max-concurrent-reconciles`, `--reconciliation-timeout`,
+`--settled-requeue`, `--max-etcd-clients` (how many etcd clients the
+protocol client pool holds, 4096 by default) and `-warm-standby` (the
+standby replica starts the controller sources and fills its queues before it
+is leader, controller-runtime's `EnableWarmup`: off by default, on in the
+Deployment); `kcm` passes the first four through `controller.Options`.
 
-**Steady-state cost and capacity.** A settled pass makes no request to the
-API server (ADR 0018) and writes nothing: `internal/etcd/steady_state_test.go`
-asserts it (5 clusters, settled requeue 1s: no GET, no write, at most one LIST
-per period for the whole process, no pool miss). It costs 2 + 2m etcd RPCs
-(m members: `MemberList` and `AuthEnabled` on the client of the cluster,
-`Status` then `AlarmList` on each member's own client) and no TLS
-handshake: every RPC rides a connection the pool keeps. clientv3's own
-`Status` opens a connection per call (2-3ms of CPU, 100 a second at 1000
-clusters); the operator asks it on the connection dialed to the member, which
-the probe of the member also asks for its alarms (ADR 0019). `make scale`
-(`internal/etcd/scale_test.go`, built with `-tags scale`, on the fleet
-`internal/etcd/fleet_test.go` builds; `SCALE_CLUSTERS`, `SCALE_WINDOW`)
-measures a settled fleet in one namespace at the 30s requeue and prints the
-table the Deployment is sized from: pass rate and mean duration per
-controller, API requests by verb, the pool, RSS and
+**Steady-state cost and capacity.** A settled pass of a cluster that builds
+its own CA makes no request to the API server (ADR 0018) and writes nothing:
+`internal/etcd/steady_state_test.go` asserts it (5 clusters in one
+namespace, settled requeue 1s: no GET, no write, at most one LIST per period
+for the whole process, no pool miss). A Ready cluster with
+`spec.ca.issuerRef` reads the user's Issuer and its CA Secret straight from
+the API server every pass: 3 GET (the Issuer twice, the Secret once), about
+100 requests/s at 1000 such clusters. The LIST is the Client CA Secrets, one
+per namespace per settled period for the whole process; a change to one
+reaches a cluster's trust bundle up to two settled periods later (60s at the
+default). A pass costs 2 + 2m etcd RPCs (m members: `MemberList` and
+`AuthEnabled` on the client of the cluster, `Status` then `AlarmList` on each
+member's own client) and no TLS handshake: every RPC rides a connection the
+pool keeps. clientv3's own `Status` opens a connection per call (2-3ms of
+CPU, 100 a second at 1000 clusters); the operator asks it on the connection
+dialed to the member, which the probe of the member also asks for its alarms
+(ADR 0019). `make scale` (`internal/etcd/scale_test.go`, built with
+`-tags scale`, on the fleet `internal/etcd/fleet_test.go` builds;
+`SCALE_CLUSTERS`, `SCALE_WINDOW`) measures a settled fleet in one namespace at
+the 30s requeue and prints the table the Deployment is sized from: pass rate
+and mean duration per controller, API requests by verb, the pool, RSS and
 `workqueue_depth{controller}`. Measured: 300 clusters × 3 members → 10.0
-passes/s, mean pass 3.7ms, 1 LIST per 40s, pool 1200 entries and 0 misses,
-168MiB; 1000 clusters → 33.3 passes/s, mean 6.0ms, 1 LIST, pool 4000 entries
-(cap 4096) and 0 misses, queue depth 0, 391MiB, about 0.2 core. That RSS is
-the test process with fake protocols in the pool: a real pooled etcd client,
-measured against a fake etcd in another process, costs about 100KiB of RSS
-for one connection (5 goroutines) and the main client of a three-member
-cluster about 281KiB (a connection per endpoint under clientv3's round robin,
-9 goroutines), so the 4000 clients of 1000 clusters add about 567MiB. The
-default cap of 4096 entries stands for 1024 three-member clusters (four
+passes/s, mean pass 2.53ms, 1 LIST per 40s, pool 1200 entries and 0 misses,
+169MiB; 1000 clusters → 33.3 passes/s, mean 2.56ms, 1 LIST, pool 4000 entries
+(cap 4096) and 0 misses, queue depth 0, 396MiB, about 0.16 core (the CPU
+time of the test process over the window). That RSS is the test process
+with fake protocols in the pool: a real pooled etcd client, measured against
+a fake etcd in another process, costs about 100KiB of RSS for one connection
+(5 goroutines) and the main client of a three-member cluster about 281KiB
+(a connection per endpoint under clientv3's round robin, 9 goroutines), so
+the 4000 clients of 1000 clusters add about 567MiB. The default cap of 4096
+entries stands for 1024 three-member clusters (four
 each: the main client and one client per member, which carries its `Status`
 and alarms) or 682 five-member clusters (six each); `--max-etcd-clients`
 raises it, together with the memory limit, since every client costs memory.
 Past the cap the evictions bring the handshakes back, and the fleet is split
 with `--namespace`. A pass lists the EtcdMembers and Pods of its cluster
 through the cluster label index (ADR 0020), so it costs the same whatever
-shares its namespace (mean 2.6ms at 300 clusters, 2.5ms at 1000); what grows
-is per cluster, its memory and its pool entries.
-`config/manager/deployment.yaml` carries the arithmetic of its resources in
-its comments.
+shares its namespace; what grows is per cluster, its memory and its pool
+entries. The Deployment ships requests of 250m CPU / 512Mi for about 400
+clusters, so a small cluster can schedule both replicas, and limits of 2 CPU
+/ 1536Mi with `GOMEMLIMIT=1280MiB` for 1000. `config/manager/deployment.yaml`
+carries the arithmetic of its resources in its comments.
 
 The module is both a standalone operator (`cmd/etcd-operator`) and a library
 (`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
@@ -227,11 +239,14 @@ operator with `--etcd-operator=external`.
    read before an irreversible decision (deleting a cluster's or a member's
    Secrets and Certificates, the ownership check after a create collision,
    asking cert-manager to reissue). The Client CA Secrets are listed through
-   a process-wide list (`Options.ClientCAs`, a `NewClientCAStore(ttl, now)`
-   with the settled period as its TTL when none is given) refreshed at most
-   once per settled period. A settled pass therefore makes no request to the
-   API server (see
-   `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`).
+   one list per namespace (`Options.ClientCAs`, always a
+   `NewClientCAStore(ttl, now)` with the settled period as its TTL), each
+   refreshed at most once per settled period; a `--namespace` operator lists
+   only its own namespace. A settled pass of a cluster that builds its own CA
+   therefore makes no request to the API server (see
+   `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`); one with
+   `spec.ca.issuerRef` makes 3 GET per pass, the user's Issuer twice and its
+   CA Secret once.
 2. Priority of actions, first match wins: `Paused` (status only) → unusable
    retained data refusal (with `replicas > 0` and a retained claim gone or
    deleting, or a live cluster ID that differs from the latch: stop, report
@@ -396,11 +411,11 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `internal/etcd/fleet_test.go` | the fleet N settled clusters are built with (real renderers, a real manager with the three controllers, a per-cluster fake etcd protocol); what the steady-state budget test and the scale test run on |
 | `internal/etcd/scale_test.go` | `TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
 | `internal/etcd/steady_state_test.go` | the steady-state budget on the fleet: 5 settled clusters over 5 periods, no GET, no write, at most one LIST per period, no pool miss |
-| `internal/etcd/client_ca_store.go` | the process-wide list of the Client CA Secrets, listed again at most once per settled period (`Options.ClientCAs`) |
+| `internal/etcd/client_ca_store.go` | the Client CA Secret lists, one per namespace, each listed again at most once per settled period (`Options.ClientCAs`) |
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
 | `internal/etcd/ca_rotation.go` | self-signed CA rotation |
 | `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
-| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two replicas behind the PDB, `-max-concurrent-reconciles=4`, `-warm-standby`, requests, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters, with the arithmetic in comments |
+| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two replicas behind the PDB, `-max-concurrent-reconciles=4`, `-warm-standby`, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters and requests for about 400 clusters, with the arithmetic in comments |
 | `GLOSSARY.md`, `docs/adr/` | the vocabulary and the decisions |
 
 ## Runtime/Tooling Preferences
@@ -427,7 +442,7 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | Seam | What it proves | Command |
 |---|---|---|
 | envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms (each member probed in parallel over its own pooled connection for its status and its alarms; a probe that never answers is skipped at its timeout), unreachable backoff sequence, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization by `spec.cluster` (another cluster's snapshots are not listed), backup schedule and retention, Client CA freshness, zero-write settled pass; a real manager with the three controllers: their shared concurrency, the deadline on a pass | `make test` (or `make test-envtest`) |
-| steady-state budget | envtest, a real manager with the three controllers and a per-cluster fake etcd protocol: 5 settled clusters, settled requeue 1s; once settled, a pass makes no request to the API server — GET and write deltas 0, LIST delta at most one per period (the Client CA list), the member and snapshot controllers reconcile nothing, the pool misses nothing | `make test` |
+| steady-state budget | envtest, a real manager with the three controllers and a per-cluster fake etcd protocol: 5 settled clusters in one namespace, settled requeue 1s; once settled, the pass of a cluster that builds its own CA makes no request to the API server — GET and write deltas 0, LIST delta at most one per period (the Client CA list), the member and snapshot controllers reconcile nothing, the pool misses nothing | `make test` |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS that counts its connections: `MemberList` opens none after the first pass, a member's `Status` rides the connection dialed to it (two connections per member over two passes: the cluster's client and the member's probe, where clientv3's own `Status` opened one per call), cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
 | scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors) | `make scale` (`-tags scale`; not in `make test`) |
@@ -540,8 +555,9 @@ drift repair. Never assert API semantics on the fake client.
 - [ ] `go test -race -shuffle=on ./...` passes; envtest suites pass with `KUBEBUILDER_ASSETS`
       set.
 - [ ] A second reconcile performs zero writes (asserted, not assumed).
-- [ ] A settled pass makes no request to the API server (asserted by the
-      steady-state budget test, not assumed).
+- [ ] A settled pass makes no request to the API server for a cluster that
+      builds its own CA (asserted by the steady-state budget test, not
+      assumed), and exactly its 3 GET for one with `spec.ca.issuerRef`.
 - [ ] The scale numbers and the Deployment's resources still hold: `make scale`
       is rerun when a change moves the steady-state cost.
 - [ ] Every `MatchingFields` has its index on the manager cache, and its
