@@ -4,10 +4,8 @@
 package controller
 
 import (
-	"fmt"
 	"time"
 
-	"go.uber.org/zap"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -20,9 +18,18 @@ import (
 type Options struct {
 	// Client reads and writes the management cluster through the cache of the
 	// manager: the EtcdClusters, their EtcdMembers, the objects they own.
+	// The EtcdMembers and Pods of a cluster are listed through the index on
+	// their cluster label that SetupWithManager registers on that cache, so
+	// Client is the client of the manager the reconcilers are registered on,
+	// never one talking straight to the API server: it refuses that field
+	// selector (see docs/adr/0020-etcdmembers-and-pods-listed-through-the-cluster-label-index.md).
 	Client client.Client
-	// PKI reads and writes the Secrets, Issuers and Certificates of an
-	// EtcdCluster straight to the API server. Left nil, Client is used.
+	// PKI reads the Secrets, Issuers and Certificates of an EtcdCluster and
+	// writes them. Left nil, Client is used: the operator's own PKI objects
+	// carry the cluster label, so a cache merged with CacheOptions holds
+	// them and a settled pass asks the API server for nothing. A client that
+	// talks straight to the API server keeps every PKI read a request, as a
+	// host that filters Secrets by another label may want.
 	PKI client.Client
 	// Scheme knows the types whose owner references are set. Left nil,
 	// options.Scheme of the manager is used.
@@ -30,8 +37,17 @@ type Options struct {
 	// Recorder records the events of the EtcdClusters. Left nil, the
 	// manager's event recorder is used.
 	Recorder events.EventRecorder
-	// Dial opens the etcd protocol. Left nil, the client/v3 dialer is used.
+	// Dial opens the etcd protocol. Left nil, the client/v3 dialer is used
+	// behind a protocol client pool that the manager starts and stops: a
+	// client stays open for the next pass of the same endpoints and
+	// identity.
 	Dial etcd.DialFunc
+	// MaxEtcdClients is how many etcd clients that pool holds open at once:
+	// a cluster of m members holds m + 1, each about 100KiB of resident
+	// memory against a real etcd. Past the cap the clients released longest
+	// ago are closed and dialed again, so the handshakes return. Zero takes
+	// the default (4096: 1024 three-member clusters).
+	MaxEtcdClients int
 	// Now is the clock condition times count on; nil takes time.Now.
 	Now func() time.Time
 	// MemberReadyTimeout is how long a member may stay unanswered before its
@@ -44,56 +60,43 @@ type Options struct {
 	// project's image): required by a cluster with spec.snapshot and by an
 	// EtcdSnapshot.
 	SnapshotAgentImage string
-	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
-	// zero takes the default (4). One cluster always serializes its passes.
+	// MaxConcurrentReconciles is how many objects the three controllers
+	// reconcile in parallel: as many EtcdClusters, as many EtcdMembers and
+	// as many EtcdSnapshots at once. Zero takes the default (4). One object
+	// always serializes its own passes.
 	MaxConcurrentReconciles int
+	// ReconciliationTimeout bounds every pass of the three controllers: a
+	// pass still running when it is over returns an error and is tried again
+	// later by the workqueue, from what the pass kept. Zero takes the default
+	// (5m).
+	ReconciliationTimeout time.Duration
+	// SettledRequeue is how long a cluster that is Ready, scaled to zero, or
+	// held by another finalizer waits before its next pass, and a member
+	// whose Pod template cannot be rendered: the pace NOSPACE and CORRUPT
+	// alarms are probed at. Zero takes the default (30s).
+	SettledRequeue time.Duration
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
-// reconcilers and their watches on mgr.
+// reconcilers and their watches on mgr, the protocol client pool behind their
+// dialer when opts.Dial is nil, and the cache of the Client CA Secrets. The
+// operator's own PKI objects are read through Client and PKI: merge
+// CacheOptions into the cache of mgr, or pass a client that talks straight to
+// the API server as PKI.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
-	if opts.Client == nil {
-		return fmt.Errorf("the etcd operator needs a client")
-	}
-	pki := opts.PKI
-	if pki == nil {
-		pki = opts.Client
-	}
-	scheme := opts.Scheme
-	if scheme == nil {
-		scheme = mgr.GetScheme()
-	}
-	recorder := opts.Recorder
-	if recorder == nil {
-		recorder = mgr.GetEventRecorder("etcd-operator")
-	}
-	dial := opts.Dial
-	if dial == nil {
-		dial = etcd.Dialer(zap.NewNop())
-	}
-	reconciler := &etcd.EtcdClusterReconciler{Options: etcd.Options{
+	return etcd.SetupWithManager(mgr, etcd.Options{
 		Client:                  opts.Client,
-		PKI:                     pki,
-		Scheme:                  scheme,
-		Recorder:                recorder,
-		Dial:                    dial,
+		PKI:                     opts.PKI,
+		Scheme:                  opts.Scheme,
+		Recorder:                opts.Recorder,
+		Dial:                    opts.Dial,
+		MaxEtcdClients:          opts.MaxEtcdClients,
 		Now:                     opts.Now,
-		APIReader:               mgr.GetAPIReader(),
 		MemberReadyTimeout:      opts.MemberReadyTimeout,
 		MaxRecreates:            opts.MaxRecreates,
 		SnapshotAgentImage:      opts.SnapshotAgentImage,
 		MaxConcurrentReconciles: opts.MaxConcurrentReconciles,
-	}}
-	if err := reconciler.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdCluster controller: %w", err)
-	}
-	members := &etcd.EtcdMemberReconciler{Options: reconciler.Options}
-	if err := members.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdMember controller: %w", err)
-	}
-	snapshots := &etcd.EtcdSnapshotReconciler{Options: reconciler.Options}
-	if err := snapshots.SetupWithManager(mgr); err != nil {
-		return fmt.Errorf("registering the EtcdSnapshot controller: %w", err)
-	}
-	return nil
+		ReconciliationTimeout:   opts.ReconciliationTimeout,
+		SettledRequeue:          opts.SettledRequeue,
+	})
 }

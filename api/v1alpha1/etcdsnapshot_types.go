@@ -188,6 +188,7 @@ type EtcdSnapshotStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +kubebuilder:resource:scope=Namespaced
+// +kubebuilder:selectablefield:JSONPath=".spec.cluster"
 // +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=".spec.cluster"
 // +kubebuilder:printcolumn:name="Member",type=string,JSONPath=".spec.member"
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=".status.phase"

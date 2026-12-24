@@ -44,7 +44,7 @@ func TestMemberCleanupLeavesSnapshotClaims(t *testing.T) {
 	if err := h.client.Create(ctx, snapshotClaim); err != nil {
 		t.Fatalf("creating the snapshot claim: %v", err)
 	}
-	if _, err := deleteMemberData(ctx, h.client, h.client, member); err != nil {
+	if _, err := deleteMemberData(ctx, h.client, h.client, h.client, member); err != nil {
 		t.Fatalf("deleteMemberData: %v", err)
 	}
 	stored := &corev1.PersistentVolumeClaim{}
@@ -196,7 +196,7 @@ func TestClusterDeletionIgnoresAlreadyGoneSecrets(t *testing.T) {
 	if err := h.client.Delete(ctx, cluster); err != nil {
 		t.Fatalf("deleting the EtcdCluster: %v", err)
 	}
-	rec := *h.reconciler
+	rec := &EtcdClusterReconciler{Options: h.reconciler.Options}
 	rec.PKI = &notFoundSecretDeleteClient{Client: h.client}
 	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
 		t.Fatalf("a Secret that is already gone must not fail the deletion: %v", err)

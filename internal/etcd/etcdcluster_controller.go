@@ -11,13 +11,13 @@
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete;patch
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;create;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;patch
-// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;create;patch
-// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;create;patch;delete
+// +kubebuilder:rbac:groups=cert-manager.io,resources=issuers,verbs=get;list;watch;create;patch
+// +kubebuilder:rbac:groups=cert-manager.io,resources=certificates,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=cert-manager.io,resources=certificates/status,verbs=patch
 
 package etcd
@@ -28,6 +28,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -51,9 +52,14 @@ import (
 const (
 	// memberRequeue comes back after a change or while waiting for etcd.
 	memberRequeue = 5 * time.Second
-	// settledRequeue looks again at a settled cluster: certificate Secrets
-	// are read straight from the API server, where no watch sees a renewal.
-	settledRequeue = 30 * time.Second
+	// unreachableRequeueMax is the longest a cluster etcd does not answer
+	// waits between two passes: the wait doubles with every unreachable pass
+	// in a row and stops there.
+	unreachableRequeueMax = 2 * time.Minute
+	// defaultSettledRequeue is how long a settled cluster waits for its next
+	// pass when Options.SettledRequeue is left out: the pace the NOSPACE and
+	// CORRUPT alarms are probed at too, etcd having no alarm push.
+	defaultSettledRequeue = 30 * time.Second
 	// retryDelay comes back after a failure nothing the operator does fixes.
 	retryDelay = time.Minute
 
@@ -63,9 +69,16 @@ const (
 	// defaultMaxRecreates is how many Pod recreates a member gets before it
 	// is replaced at the same ordinal.
 	defaultMaxRecreates = 3
-	// defaultMaxConcurrentReconciles is how many clusters reconcile in
-	// parallel; one cluster always reconciles one pass at a time.
+	// defaultMaxConcurrentReconciles is how many objects each of the three
+	// controllers reconciles in parallel; one object always reconciles one
+	// pass at a time.
 	defaultMaxConcurrentReconciles = 4
+	// defaultReconciliationTimeout bounds one pass of any of the three
+	// controllers: a pass still running when it is over returns an error and
+	// is retried through the workqueue. It leaves room for the slowest step a
+	// pass waits on, the DELETE of a pruned snapshot's S3 object
+	// (s3DeleteTimeout), after everything that leads to it.
+	defaultReconciliationTimeout = 5 * time.Minute
 
 	// etcdRootUser is the user etcd insists on before authentication can be
 	// turned on, holding the root role. It gets no password.
@@ -99,16 +112,29 @@ const (
 type Options struct {
 	// Client reads and writes the management cluster through the cache of the
 	// manager: the EtcdClusters, their EtcdMembers, the Services, the
-	// ConfigMaps, the Pods, the claims and the PDBs.
+	// ConfigMaps, the Pods, the claims and the PDBs. The EtcdMembers and the
+	// Pods of a cluster are listed through the index on their cluster label
+	// that SetupWithManager registers on that cache: a client talking
+	// straight to the API server is refused that field selector.
 	Client client.Client
 	// APIReader reads straight from the API server, outside the cache of the
 	// manager. The operator uses it where a cached read does not see an object
 	// whose name it must converge or clean up: a collision with an object of
-	// another owner, or a Pod whose create raced. Left nil, Client is used.
+	// another owner, or a Pod whose create raced; for the PKI objects a user
+	// owns, which carry no cluster label; and before every irreversible
+	// decision on a PKI object, a delete, an adoption or a request to
+	// re-issue. Left nil, PKI is read through, and Client when that is left
+	// out too.
 	APIReader client.Reader
-	// PKI reads and writes the Secrets, the Issuers and the Certificates of
-	// an EtcdCluster straight to the API server: a manager embedding this
-	// operator may filter Secrets by another label.
+	// PKI reads the PKI objects the operator created and labelled for their
+	// EtcdCluster: the Issuers, the Certificates and the Secrets cert-manager
+	// issues for them. It writes every PKI object. It may be the client of the
+	// manager once its cache is scoped by CacheOptions: the operator's own PKI
+	// objects carry the cluster label, and a settled pass then asks the API
+	// server for nothing. The PKI objects a user owns are never read through
+	// it: see APIReader. A client that talks straight to the API server keeps
+	// every read a request, as a host that filters Secrets by another label
+	// may want. Left nil, Client is used.
 	PKI client.Client
 	// Scheme knows the types whose owner references the reconciler sets.
 	Scheme *runtime.Scheme
@@ -128,9 +154,44 @@ type Options struct {
 	// image itself: required by a cluster with spec.snapshot and by an
 	// EtcdSnapshot.
 	SnapshotAgentImage string
-	// MaxConcurrentReconciles is how many clusters reconcile in parallel;
-	// zero takes defaultMaxConcurrentReconciles.
+	// MaxConcurrentReconciles is how many objects each of the three
+	// controllers reconciles in parallel: as many EtcdClusters, as many
+	// EtcdMembers and as many EtcdSnapshots at once. One object always
+	// reconciles one pass at a time. Zero takes the default,
+	// defaultMaxConcurrentReconciles.
 	MaxConcurrentReconciles int
+	// ReconciliationTimeout bounds every pass of the three controllers: a
+	// pass still running when it is over returns an error and comes back
+	// through the backoff of the workqueue. What a pass kept stays (the
+	// progress of an alarm remediation is in status.maintenance), and the
+	// next pass carries on from there. Zero takes the default,
+	// defaultReconciliationTimeout.
+	ReconciliationTimeout time.Duration
+	// SettledRequeue is how long a pass that found nothing to do comes back:
+	// a Ready cluster, one scaled to zero, one being deleted that another
+	// finalizer holds, and a member whose Pod template cannot be rendered. It
+	// is also the pace certificate renewals and Client CA Secrets are noticed
+	// at. Zero takes the default, defaultSettledRequeue.
+	SettledRequeue time.Duration
+	// ClientCAs caches the Client CA Secrets of each namespace, listed again
+	// at most once per its TTL instead of once per pass: the Secrets of the
+	// namespace of the cluster alone, all an operator scoped to namespaces
+	// may list, holding a Role in each. A change to a Client CA Secret
+	// reaches the trust bundle of its clusters within two settled periods:
+	// the list lives one, and a cluster's pass comes once per one.
+	// etcd.SetupWithManager always sets it, with the settled requeue as its
+	// TTL; it is nil only when the reconcilers are built directly, as the
+	// test harness builds them, and every pass then lists the Secrets of the
+	// namespace of its cluster.
+	ClientCAs *clientCAStore
+	// MaxEtcdClients is how many etcd clients the protocol client pool holds
+	// open at once when Dial is left nil, leased or idle. A cluster of m
+	// members holds m + 1: the client of its pass and one per member, which
+	// carries that member's Status and alarms. At the cap the client released
+	// longest ago is closed and dialed again, a handshake, on its next pass.
+	// Zero takes the default, defaultPoolMaxSize (4096): 1024 three-member
+	// clusters.
+	MaxEtcdClients int
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
@@ -138,17 +199,22 @@ type Options struct {
 // cluster, different clusters reconcile in parallel.
 type EtcdClusterReconciler struct {
 	Options
+	// unreachable is the backoff of the clusters etcd stopped answering; its
+	// zero value is ready.
+	unreachable unreachableBackoff
 }
 
 // Reconcile converges the EtcdCluster named in req. It is level-triggered: it
 // reads the EtcdCluster and its EtcdMembers, refreshes live state from etcd,
 // recomputes everything and writes only what differs. A deleted EtcdCluster
-// that is gone is a finished reconcile; one whose members are orphaned by a
-// cluster that no longer exists has their finalizers released.
+// that is gone is a finished reconcile that forgets the cluster; one whose
+// members are orphaned by a cluster that no longer exists has their
+// finalizers released.
 func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var cluster etcdv1alpha1.EtcdCluster
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
+			r.unreachable.forget(req.NamespacedName)
 			return ctrl.Result{}, r.releaseOrphanMembers(ctx, req.NamespacedName)
 		}
 		return ctrl.Result{}, fmt.Errorf("reading EtcdCluster %s: %w", req.NamespacedName, err)
@@ -202,10 +268,53 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 	return p.run(ctx)
 }
 
-// directReader returns the reader that bypasses the cache of the manager.
+// unreachableBackoff remembers, per EtcdCluster, how many passes in a row
+// its member list did not come back from etcd: the wait of such a pass
+// doubles with every one of them, at most unreachableRequeueMax. It is a
+// requeue hint only — a Pod event wakes the cluster at once — and its zero
+// value is ready to use.
+type unreachableBackoff struct {
+	mu     sync.Mutex
+	misses map[client.ObjectKey]uint
+}
+
+// next counts one more unreachable pass of the cluster and returns how long
+// that pass waits before it comes back.
+func (b *unreachableBackoff) next(key client.ObjectKey) time.Duration {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.misses == nil {
+		b.misses = map[client.ObjectKey]uint{}
+	}
+	b.misses[key]++
+	wait := memberRequeue
+	// Doubling stops at the cap: every pass after it waits the same.
+	for range b.misses[key] - 1 {
+		if wait >= unreachableRequeueMax {
+			break
+		}
+		wait *= 2
+	}
+	return min(wait, unreachableRequeueMax)
+}
+
+// forget drops the cluster from the table: etcd answered it again, or it no
+// longer exists.
+func (b *unreachableBackoff) forget(key client.ObjectKey) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.misses, key)
+}
+
+// directReader returns the reader that bypasses the cache of the manager:
+// what a user owns, and what an irreversible decision is about to act on,
+// are read through it.
 func (o *Options) directReader() client.Reader {
 	if o.APIReader != nil {
 		return o.APIReader
+	}
+	if o.PKI != nil {
+		return o.PKI
 	}
 	return o.Client
 }
@@ -228,7 +337,7 @@ func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
 func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key client.ObjectKey) error {
 	var list etcdv1alpha1.EtcdMemberList
 	if err := r.Client.List(ctx, &list, client.InNamespace(key.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: key.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: key.Name}); err != nil {
 		return fmt.Errorf("listing the EtcdMembers of a missing EtcdCluster %s: %w", key.Name, err)
 	}
 	for i := range list.Items {
@@ -254,7 +363,7 @@ func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key cl
 func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	members []*etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
 	if len(cluster.Finalizers) > 1 {
-		return ctrl.Result{RequeueAfter: settledRequeue}, nil
+		return ctrl.Result{RequeueAfter: r.settledRequeue()}, nil
 	}
 	if !slices.Contains(cluster.Finalizers, etcdv1alpha1.EtcdClusterFinalizer) {
 		return ctrl.Result{}, nil
@@ -272,13 +381,14 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 	// reference by default, so nothing deletes them with the Certificates:
 	// they hold the private keys of an etcd cluster that is going, and go
 	// here. Only Secrets carrying the cluster's label are the cluster's: a
-	// user's Secret that merely shares the name is left alone. They are read
-	// and deleted straight through the PKI client, which does not cache
-	// Secrets.
+	// user's Secret that merely shares the name is left alone. Each is read
+	// straight from the API server before it goes, whatever the cache holds:
+	// a delete is not undone. The write itself goes through PKI like every
+	// write.
 	for _, suffix := range []string{caSuffix, caRotatingSuffix, adminSuffix} {
 		secret := &corev1.Secret{}
 		key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + suffix}
-		switch err := r.PKI.Get(ctx, key, secret); {
+		switch err := r.directReader().Get(ctx, key, secret); {
 		case apierrors.IsNotFound(err):
 			continue
 		case err != nil:
@@ -302,7 +412,7 @@ func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *
 func (r *EtcdClusterReconciler) etcdMembers(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([]*etcdv1alpha1.EtcdMember, error) {
 	var list etcdv1alpha1.EtcdMemberList
 	if err := r.Client.List(ctx, &list, client.InNamespace(cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: cluster.Name}); err != nil {
 		return nil, fmt.Errorf("listing the EtcdMembers of EtcdCluster %s: %w", cluster.Name, err)
 	}
 	members := make([]*etcdv1alpha1.EtcdMember, 0, len(list.Items))
@@ -364,10 +474,11 @@ func failed(reason, format string, args ...any) stage {
 		message: fmt.Sprintf(format, args...), requeue: retryDelay}
 }
 
-// ready is a settled pass.
-func readyStage(format string, args ...any) stage {
+// readyStage is a settled pass: the cluster is Ready and comes back after the
+// settled requeue.
+func (r *EtcdClusterReconciler) readyStage(format string, args ...any) stage {
 	return stage{phase: etcdv1alpha1.EtcdClusterPhaseReady, reason: etcdv1alpha1.ReasonEtcdMembersReady,
-		message: fmt.Sprintf(format, args...), requeue: settledRequeue}
+		message: fmt.Sprintf(format, args...), requeue: r.settledRequeue()}
 }
 
 // stopped reports a pass that ended over an error of the cluster's objects:
@@ -519,17 +630,49 @@ func (r *EtcdClusterReconciler) maxRecreates() int32 {
 	return defaultMaxRecreates
 }
 
+// settledRequeue returns how long a settled pass comes back after.
+func (o *Options) settledRequeue() time.Duration {
+	if o.SettledRequeue > 0 {
+		return o.SettledRequeue
+	}
+	return defaultSettledRequeue
+}
+
+// controllerOptions is what the three controllers ask of controller-runtime:
+// the same concurrency and the same bound on a pass for each, an option left
+// unset taking its default.
+func (o *Options) controllerOptions() controller.Options {
+	options := controller.Options{
+		MaxConcurrentReconciles: o.MaxConcurrentReconciles,
+		ReconciliationTimeout:   o.ReconciliationTimeout,
+	}
+	if options.MaxConcurrentReconciles <= 0 {
+		options.MaxConcurrentReconciles = defaultMaxConcurrentReconciles
+	}
+	if options.ReconciliationTimeout <= 0 {
+		options.ReconciliationTimeout = defaultReconciliationTimeout
+	}
+	return options
+}
+
 // SetupWithManager registers the reconciler with its watches: the
 // EtcdClusters, their EtcdMembers (mapped by the cluster label), the Pods
-// and claims of the members (mapped by the cluster label), and the Secrets
-// labelled as client CAs. Different clusters reconcile in parallel; one
-// cluster reconciles one pass at a time.
+// and claims of the members (mapped by the cluster label). Different clusters
+// reconcile in parallel, Options.MaxConcurrentReconciles at a time; one
+// cluster reconciles one pass at a time, each pass bounded by
+// Options.ReconciliationTimeout. It also indexes the EtcdMembers and the
+// Pods of the cache by etcdv1alpha1.EtcdClusterLabel, here and nowhere else:
+// this reconciler is the only one that lists them by it, and the cache
+// refuses the same index twice. Recording an index never waits on the cache,
+// so context.Background() is all the call needs.
 func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
-	concurrency := r.MaxConcurrentReconciles
-	if concurrency <= 0 {
-		concurrency = defaultMaxConcurrentReconciles
+	for _, kind := range []client.Object{&etcdv1alpha1.EtcdMember{}, &corev1.Pod{}} {
+		if err := mgr.GetFieldIndexer().IndexField(context.Background(), kind, etcdv1alpha1.EtcdClusterLabel,
+			clusterLabelIndexValue); err != nil {
+			return fmt.Errorf("indexing the %Ts by the %s label: %w", kind, etcdv1alpha1.EtcdClusterLabel, err)
+		}
 	}
+	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdCluster{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember),
@@ -539,8 +682,20 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.And(labelled, clusterPodUpdates()))).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
 			builder.WithPredicates(predicate.And(labelled, statusOnlyUpdatesIgnored()))).
-		WithOptions(controller.Options{MaxConcurrentReconciles: concurrency}).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// clusterLabelIndexValue is the bucket of an object in the indexes the
+// cluster reconciler keeps on the cache of its manager, the EtcdMembers and
+// the Pods: the EtcdCluster its cluster label names. An object without the
+// label is in no bucket.
+func clusterLabelIndexValue(object client.Object) []string {
+	name := object.GetLabels()[etcdv1alpha1.EtcdClusterLabel]
+	if name == "" {
+		return nil
+	}
+	return []string{name}
 }
 
 // belongsToAnEtcdCluster reports whether an object is one of an EtcdCluster:

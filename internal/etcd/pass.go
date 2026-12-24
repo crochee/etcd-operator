@@ -129,7 +129,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if done, s, err := p.protocolActions(ctx); done {
 		return p.finish(ctx, s, err)
 	}
-	return p.finish(ctx, readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
+	return p.finish(ctx, p.r.readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
 }
 
 // refuseRetainedData is the one answer to a non-empty message from a
@@ -251,8 +251,8 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 		return ctrl.Result{}, err
 	}
 	entries := p.membership.statusEntries()
-	s := progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "EtcdCluster is paused; %d of %d members answer the etcd protocol",
-		readyCount(entries), len(entries))
+	s := p.backedOff(progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+		"EtcdCluster is paused; %d of %d members answer the etcd protocol", readyCount(entries), len(entries)))
 	listed := p.membership.listedMembers()
 	if p.membership.isLive() && len(listed) > 0 {
 		all := true
@@ -262,7 +262,7 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 			}
 		}
 		if all && len(listed) == len(p.membership.all()) {
-			s = readyStage("EtcdCluster is paused; all %d members are Ready voters", len(listed))
+			s = p.r.readyStage("EtcdCluster is paused; all %d members are Ready voters", len(listed))
 		}
 	}
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
@@ -279,15 +279,20 @@ func (p *pass) podStateOf(ctx context.Context, member *etcdv1alpha1.EtcdMember,
 }
 
 // refresh queries live etcd through the membership module: the member list
-// with each member's status, the cluster ID, and the alarms. A cluster with
-// no member yet, or without its certificates, has nothing to query.
+// with each member probed on its own connection for its status and its
+// alarms, and the cluster ID. A cluster with no member yet, or without its
+// certificates, has nothing to query. A cluster that answered leaves the
+// unreachable backoff of the reconciler.
 func (p *pass) refresh(ctx context.Context) {
 	if p.secrets == nil {
 		return
 	}
 	admin := p.secrets[p.cluster.Name+adminSuffix]
 	p.identity = Identity{CA: admin.Data["ca.crt"], Certificate: admin.Data["tls.crt"], Key: admin.Data["tls.key"]}
-	p.protocol = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	p.protocol, p.alarms = p.membership.refresh(ctx, p.r.Dial, p.identity)
+	if p.membership.isLive() {
+		p.r.unreachable.forget(client.ObjectKeyFromObject(p.cluster))
+	}
 	// A pass that reports before it finishes still carries the members of
 	// this observation.
 	p.status.Members = p.membership.statusEntries()
@@ -297,14 +302,13 @@ func (p *pass) refresh(ctx context.Context) {
 	if clusterID := p.membership.observedClusterID(); clusterID != 0 && p.status.ClusterID == "" {
 		p.status.ClusterID = strconv.FormatUint(clusterID, 10)
 	}
-	listed := p.membership.listedMembers()
-	p.status.Version = observedVersion(p.cluster, listed)
-	p.alarms = p.collectAlarms(ctx, listed)
+	p.status.Version = observedVersion(p.cluster, p.membership.listedMembers())
 }
 
-// closeProtocol closes the client the pass opened: it lives for the pass, a
-// closing failure leaves nothing a retry fixes, and the next pass opens its
-// own.
+// closeProtocol releases the client the pass dialed: the protocol client
+// pool keeps it for the next pass of the cluster, a call of which stalled
+// on it closes it instead, and a dialer the host injected closes it. A
+// closing failure leaves nothing a retry fixes.
 func (p *pass) closeProtocol() {
 	if p.protocol != nil {
 		_ = p.protocol.Close()
@@ -317,55 +321,13 @@ func (p *pass) loadPods(ctx context.Context) error {
 	p.pods = map[string]*corev1.Pod{}
 	var pods corev1.PodList
 	if err := p.r.Client.List(ctx, &pods, client.InNamespace(p.cluster.Namespace),
-		client.MatchingLabels{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name}); err != nil {
+		client.MatchingFields{etcdv1alpha1.EtcdClusterLabel: p.cluster.Name}); err != nil {
 		return fmt.Errorf("listing the Pods of EtcdCluster %s: %w", p.cluster.Name, err)
 	}
 	for i := range pods.Items {
 		p.pods[pods.Items[i].Name] = &pods.Items[i]
 	}
 	return nil
-}
-
-// collectAlarms lists the active alarms of the cluster: the cluster-wide
-// connection is asked, and every listed member with a client URL is asked in
-// turn, each alarm counted once.
-func (p *pass) collectAlarms(ctx context.Context, listed []Member) []Alarm {
-	seen := map[string]bool{}
-	var alarms []Alarm
-	add := func(found []Alarm) {
-		for _, alarm := range found {
-			key := fmt.Sprintf("%s/%d", alarm.Type, alarm.MemberID)
-			if seen[key] {
-				continue
-			}
-			seen[key] = true
-			alarms = append(alarms, alarm)
-		}
-	}
-	appendFrom := func(protocol Protocol) {
-		protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
-		defer cancel()
-		found, err := protocol.Alarms(protocolCtx)
-		if err == nil {
-			add(found)
-		}
-	}
-	if p.protocol != nil {
-		appendFrom(p.protocol)
-	}
-	for _, member := range listed {
-		if member.ClientURL == "" {
-			continue
-		}
-		protocol, err := p.r.Dial(ctx, []string{member.ClientURL}, p.identity)
-		if err != nil {
-			continue
-		}
-		appendFrom(protocol)
-		// Closing failure leaves nothing a retry fixes.
-		_ = protocol.Close()
-	}
-	return alarms
 }
 
 // unreachableStage is the stage of a pass whose live refresh failed.
@@ -376,17 +338,31 @@ func (p *pass) unreachableStage() stage {
 			name = members[0].Name
 		}
 		if p.cluster.Spec.Snapshot != nil {
-			return p.snapshotStage(name)
+			return p.backedOff(p.snapshotStage(name))
 		}
 		if err := p.membership.liveError(); err != nil {
-			return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; etcd does not answer yet: %v", name, err)
+			return p.backedOff(progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
+				"%s is forming the cluster; etcd does not answer yet: %v", name, err))
 		}
 		return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady, "%s is forming the cluster; no member answers yet", name)
 	}
 	if err := p.membership.liveError(); err != nil {
-		return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", err)
+		return p.backedOff(progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol: %v", err))
 	}
 	return progressing(etcdv1alpha1.ReasonEtcdUnavailable, "no member answers the etcd protocol")
+}
+
+// backedOff is s with the wait of the next unreachable pass of the cluster:
+// etcd was asked for its members and did not answer, and the wait of such a
+// pass doubles with every one in a row. A pass that had nothing to ask keeps
+// the wait of s, and so does a stage that waits for a reason of its own: a
+// failed snapshot restore is a failure a user fixes.
+func (p *pass) backedOff(s stage) stage {
+	if p.membership.liveError() == nil || s.requeue != memberRequeue {
+		return s
+	}
+	s.requeue = p.r.unreachable.next(client.ObjectKeyFromObject(p.cluster))
+	return s
 }
 
 // scaledToZeroStage is the stage of a cluster scaled to zero: no member runs,
@@ -398,7 +374,7 @@ func (p *pass) scaledToZeroStage() stage {
 		message = fmt.Sprintf("scaled to 0 members: no member runs; the data claim %s is retained", p.status.RetainedDataClaim)
 	}
 	return stage{phase: etcdv1alpha1.EtcdClusterPhasePending, reason: etcdv1alpha1.ReasonEtcdScaledToZero,
-		message: message, requeue: settledRequeue}
+		message: message, requeue: p.r.settledRequeue()}
 }
 
 // formingStage is the stage while nothing is listed yet: the seed is forming

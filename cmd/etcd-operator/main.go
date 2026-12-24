@@ -19,9 +19,10 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -53,7 +54,11 @@ type options struct {
 	memberReadyTimeout      time.Duration
 	maxRecreates            int
 	maxConcurrentReconciles int
+	reconciliationTimeout   time.Duration
+	settledRequeue          time.Duration
+	maxEtcdClients          int
 	snapshotAgentImage      string
+	warmStandby             bool
 }
 
 // validate refuses option combinations that would silently fall back to a
@@ -67,6 +72,15 @@ func (o options) validate() error {
 	}
 	if o.maxConcurrentReconciles < 1 {
 		return fmt.Errorf("--max-concurrent-reconciles must be at least 1, got %d", o.maxConcurrentReconciles)
+	}
+	if o.reconciliationTimeout <= 0 {
+		return fmt.Errorf("--reconciliation-timeout must be positive, got %s", o.reconciliationTimeout)
+	}
+	if o.settledRequeue < time.Second {
+		return fmt.Errorf("--settled-requeue must be at least 1s, got %s", o.settledRequeue)
+	}
+	if o.maxEtcdClients < 1 {
+		return fmt.Errorf("--max-etcd-clients must be at least 1, got %d", o.maxEtcdClients)
 	}
 	return nil
 }
@@ -90,9 +104,17 @@ func main() {
 	fs.IntVar(&o.maxRecreates, "max-recreates", 3,
 		"How many Pod recreates a member gets before it is replaced at the same ordinal.")
 	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
-		"How many EtcdClusters reconcile in parallel; one cluster serializes its own passes.")
+		"How many EtcdClusters, EtcdMembers and EtcdSnapshots reconcile in parallel; one object serializes its own passes.")
+	fs.DurationVar(&o.reconciliationTimeout, "reconciliation-timeout", 5*time.Minute,
+		"How long one pass over an EtcdCluster, an EtcdMember or an EtcdSnapshot may run before it returns an error and is retried.")
+	fs.DurationVar(&o.settledRequeue, "settled-requeue", 30*time.Second,
+		"How long a settled EtcdCluster, one that is Ready, scaled to zero or held by another finalizer, waits before its next pass; the pace NOSPACE and CORRUPT alarms are probed at.")
+	fs.IntVar(&o.maxEtcdClients, "max-etcd-clients", 4096,
+		"How many etcd clients the protocol client pool holds open at once; a cluster of m members holds m + 1, and past the cap a pass dials again, a TLS handshake each time.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
+	fs.BoolVar(&o.warmStandby, "warm-standby", false,
+		"Lets the standby replica start the controller sources and fill its queues before it is leader, so that a leader switch does not begin with a cold cache (controller-runtime EnableWarmup, beta).")
 	zapOpts := zap.Options{Development: false}
 	zapOpts.BindFlags(fs)
 	flag.Parse()
@@ -145,24 +167,26 @@ func run(o options) error {
 		LeaderElectionID:              leaderElectionID,
 		LeaderElectionNamespace:       o.leaderElectionNamespace,
 		LeaderElectionReleaseOnCancel: true,
+		Controller:                    controllerConfigFor(o.warmStandby),
 	})
 	if err != nil {
 		return fmt.Errorf("starting the manager: %w", err)
 	}
-	// The PKI reads and writes Secrets straight to the API server; the cache
-	// does not hold Secrets.
-	pki, err := client.New(cfg, client.Options{Scheme: scheme})
-	if err != nil {
-		return fmt.Errorf("the client for the certificates of an EtcdCluster: %w", err)
-	}
+	// The PKI objects are read through the client of the manager, and so a
+	// settled pass asks the API server for nothing: the operator's own carry
+	// the cluster label and sit in the cache CacheOptions scopes, and the
+	// user's own, the Issuer spec.ca.issuerRef names and its CA Secret, are
+	// read through the API reader of the manager.
 	if err := controller.SetupWithManager(mgr, controller.Options{
 		Client:                  mgr.GetClient(),
-		PKI:                     pki,
 		Scheme:                  scheme,
 		MemberReadyTimeout:      o.memberReadyTimeout,
 		MaxRecreates:            int32(o.maxRecreates),
 		SnapshotAgentImage:      o.snapshotAgentImage,
 		MaxConcurrentReconciles: o.maxConcurrentReconciles,
+		ReconciliationTimeout:   o.reconciliationTimeout,
+		SettledRequeue:          o.settledRequeue,
+		MaxEtcdClients:          o.maxEtcdClients,
 	}); err != nil {
 		return err
 	}
@@ -190,6 +214,19 @@ func cacheOptionsFor(namespace string) (cache.Options, error) {
 		opts.DefaultNamespaces = map[string]cache.Config{namespace: {}}
 	}
 	return opts, nil
+}
+
+// controllerConfigFor returns the controller configuration of the manager:
+// with warmStandby, the controllers start their sources before the replica is
+// leader (controller-runtime's EnableWarmup, beta), so the standby replica
+// holds a synced cache and filled queues when leadership passes to it;
+// without, the zero value leaves every controller on the default of
+// controller-runtime.
+func controllerConfigFor(warmStandby bool) config.Controller {
+	if !warmStandby {
+		return config.Controller{}
+	}
+	return config.Controller{EnableWarmup: ptr.To(true)}
 }
 
 // cacheReady returns the readiness check: the manager is ready once its cache

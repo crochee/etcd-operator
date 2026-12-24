@@ -721,6 +721,26 @@ func TestSnapshotAnotherSnapshotRunning(t *testing.T) {
 	jobOf(t, h, cluster.Namespace, second.Name)
 }
 
+// Snapshots serialize per cluster: a snapshot in flight of another EtcdCluster
+// in the namespace, even one naming the same member and ordered first, is not
+// in the way. The reconciler asks for spec.cluster alone.
+func TestSnapshotIsNotBlockedByASnapshotOfAnotherCluster(t *testing.T) {
+	h := newHarness(t)
+	server, _ := snapshotS3(t)
+	cluster, members := h.readyCluster("east", 1)
+	other := &etcdv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Name: "west", Namespace: cluster.Namespace}}
+	// a- sorts before the snapshot of east when the two share a second.
+	createS3Snapshot(t, h, "a-west", other, members[0].Name, server.URL, "backups", "etcd/west.db")
+	snapshot := createS3Snapshot(t, h, objectName(t), cluster, members[0].Name, server.URL, "backups", "etcd/east.db")
+
+	h.reconcileSnapshot(snapshot)
+	stored := h.storedSnapshot(snapshot)
+	if stored.Status.Phase != etcdv1alpha1.EtcdSnapshotPhaseRunning || stored.Status.JobName != snapshot.Name {
+		t.Errorf("a snapshot in flight of west should not be in the way, got %+v", stored.Status)
+	}
+	jobOf(t, h, cluster.Namespace, snapshot.Name)
+}
+
 // Deleting a snapshot of a user releases its finalizer and leaves S3 alone.
 func TestSnapshotDeletionReleasesFinalizerWithoutS3Requests(t *testing.T) {
 	h := newHarness(t)

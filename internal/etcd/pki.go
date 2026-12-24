@@ -3,8 +3,6 @@ package etcd
 import (
 	"context"
 	"fmt"
-	"slices"
-	"strings"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -37,7 +35,7 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 		return &permanentError{err: err}
 	}
 	for _, issuer := range issuers {
-		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Issuer{}, issuer,
+		if _, err := converge(ctx, r.PKI, r.directReader(), &certmanagerv1.Issuer{}, issuer,
 			adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Issuer", replaceField(issuerSpec))); err != nil {
 			return fmt.Errorf("the Issuer %s/%s: %w", cluster.Namespace, issuer.Name, err)
 		}
@@ -49,7 +47,7 @@ func (r *EtcdClusterReconciler) ensureObjects(ctx context.Context, cluster *etcd
 		return &permanentError{err: err}
 	}
 	for _, certificate := range certificates {
-		if _, err := converge(ctx, r.PKI, r.PKI, &certmanagerv1.Certificate{}, certificate,
+		if _, err := converge(ctx, r.PKI, r.directReader(), &certmanagerv1.Certificate{}, certificate,
 			adoptObject(cluster, etcdv1alpha1.EtcdClusterLabel, "Certificate", replaceField(certificateSpec))); err != nil {
 			return fmt.Errorf("the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)
 		}
@@ -68,9 +66,11 @@ const legacyPodTemplateSuffix = "-pod-template"
 func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) error {
 	key := client.ObjectKey{Namespace: cluster.Namespace, Name: cluster.Name + legacyPodTemplateSuffix}
 	stored := &corev1.ConfigMap{}
-	// Read outside the cache: a ConfigMap an earlier version wrote may carry
-	// no cluster label, and then the scoped cache does not see it.
-	switch err := r.directReader().Get(ctx, key, stored); {
+	// Read from the cache, as every object of the cluster is: the earlier
+	// version labelled the ConfigMap for the cluster too, so the scoped cache
+	// holds it, and the pass asks the API server for nothing on its account.
+	// A leftover whose label was taken off is not seen, and stays.
+	switch err := r.Client.Get(ctx, key, stored); {
 	case apierrors.IsNotFound(err):
 		return nil
 	case err != nil:
@@ -96,8 +96,10 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	issuerName := cluster.Name + caSuffix
 	if cluster.Spec.CA != nil && cluster.Spec.CA.IssuerRef != nil {
 		issuerName = cluster.Spec.CA.IssuerRef.Name
+		// The Issuer of the user carries no cluster label: it is in no cache
+		// scoped by it, and is read straight from the API server.
 		named := &certmanagerv1.Issuer{}
-		err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: issuerName}, named)
+		err := r.directReader().Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: issuerName}, named)
 		switch {
 		case apierrors.IsNotFound(err):
 			return nil, failed(etcdv1alpha1.ReasonEtcdIssuerMissing, "Issuer %s does not exist in namespace %s; create it, or leave spec.ca.issuerRef out to have the operator build a CA",
@@ -149,9 +151,9 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	return secrets, stage{}
 }
 
-// readSecrets reads the admin Secret of the cluster straight from the API
-// server, without writing anything: what a paused pass refreshes from. The
-// second result is false while it is missing or incomplete.
+// readSecrets reads the admin Secret of the cluster through PKI, without
+// writing anything: what a paused pass refreshes from. The second result is
+// false while it is missing or incomplete.
 func (r *EtcdClusterReconciler) readSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) (map[string]*corev1.Secret, bool, error) {
 	secret := &corev1.Secret{}
 	name := cluster.Name + adminSuffix
@@ -171,22 +173,22 @@ func (r *EtcdClusterReconciler) readSecrets(ctx context.Context, cluster *etcdv1
 // clientCAs returns the client CA PEMs declared by Secrets in the namespace
 // of the EtcdCluster labelled with EtcdClientCALabel, in the order of their
 // names. A consumer outside the operator declares its CA this way and keeps
-// its own users and roles.
+// its own users and roles. The Secrets carry no cluster label, so no cache of
+// the manager holds them: they are read straight from the API server, through
+// the store of the reconciler when it has one, which lists them again at most
+// once per settled requeue instead of once per pass. The namespace alone is
+// listed: an operator scoped to namespaces holds a Role in each of them,
+// and a List across every namespace is refused.
 func (r *EtcdClusterReconciler) clientCAs(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster) ([][]byte, error) {
-	var list corev1.SecretList
-	if err := r.PKI.List(ctx, &list, client.InNamespace(cluster.Namespace), client.HasLabels{etcdv1alpha1.EtcdClientCALabel}); err != nil {
+	var cas [][]byte
+	var err error
+	if store := r.ClientCAs; store != nil {
+		cas, err = store.list(ctx, r.directReader(), cluster.Namespace)
+	} else {
+		cas, err = listClientCAs(ctx, r.directReader(), cluster.Namespace)
+	}
+	if err != nil {
 		return nil, fmt.Errorf("listing the client CA Secrets of EtcdCluster %s: %w", cluster.Name, err)
-	}
-	secrets := make([]*corev1.Secret, 0, len(list.Items))
-	for i := range list.Items {
-		secrets = append(secrets, &list.Items[i])
-	}
-	slices.SortFunc(secrets, func(a, b *corev1.Secret) int { return strings.Compare(a.Name, b.Name) })
-	cas := make([][]byte, 0, len(secrets))
-	for _, secret := range secrets {
-		if pem := secret.Data[etcdv1alpha1.EtcdClientCAKey]; len(pem) > 0 {
-			cas = append(cas, pem)
-		}
 	}
 	return cas, nil
 }

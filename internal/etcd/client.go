@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sync"
 	"time"
 
 	pb "go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -19,10 +18,6 @@ import (
 // dialTimeout is how long the etcd client takes to settle its connection
 // before its first call.
 const dialTimeout = 5 * time.Second
-
-// memberStatusTimeout bounds the Status call to one member: a member that is
-// restarting cannot spend the budget of the others.
-const memberStatusTimeout = 3 * time.Second
 
 // Dialer returns the DialFunc on go.etcd.io/etcd/client/v3: the membership,
 // authentication, client users and maintenance of the etcd cluster answering
@@ -53,22 +48,30 @@ func Dialer(logger *zap.Logger) DialFunc {
 		if err != nil {
 			return nil, fmt.Errorf("opening the etcd client: %w", err)
 		}
-		return &etcdClient{client: client, endpoints: slices.Clone(endpoints)}, nil
+		return &etcdClient{
+			client: client,
+			// The maintenance client is bound to the connection the client
+			// holds, with the client's call options and retries: Status is
+			// asked through it. clientv3's own Status dials a connection
+			// for the endpoint on every call, a TLS handshake each time.
+			maintenance: clientv3.NewMaintenanceFromMaintenanceClient(
+				clientv3.RetryMaintenanceClient(client, client.ActiveConnection()), client),
+			endpoints: slices.Clone(endpoints),
+		}, nil
 	}
 }
 
 // etcdClient is the Protocol on a clientv3 client, remembering the
 // endpoints it was dialed with for the operations that name one.
 type etcdClient struct {
-	client    *clientv3.Client
-	endpoints []string
+	client *clientv3.Client
+	// maintenance is the maintenance service on the client's own connection.
+	maintenance clientv3.Maintenance
+	endpoints   []string
 }
 
-// Members lists the members of the cluster and asks each for its status: a
-// member that answers is ready, one that names itself the leader leads, and
-// the status fills what the member reports about its Raft progress and
-// database. Only the member itself can say any of it. A member etcd has not
-// seen started has no client URL and is not asked.
+// Members lists the members of the cluster: how etcd knows them, and the
+// cluster ID. It asks nothing of the members themselves (see Status).
 func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 	response, err := c.client.MemberList(ctx)
 	if err != nil {
@@ -85,47 +88,27 @@ func (c *etcdClient) Members(ctx context.Context) ([]Member, uint64, error) {
 			Learner:   listed.IsLearner,
 		}
 	}
-	return c.probeStatuses(ctx, members), clusterID, nil
+	return members, clusterID, nil
 }
 
-// MemberStatuses probes each member's Status: see Reconfiguration.
-func (c *etcdClient) MemberStatuses(ctx context.Context, members []Member) []Member {
-	return c.probeStatuses(ctx, slices.Clone(members))
-}
-
-// probeStatuses runs the Status RPC of every member with a client URL beside
-// the others, each with its own bounded context: a member that does not
-// answer (restarting, unreachable) marks itself not ready and cannot starve
-// the status of the members after it. A member that does not answer is
-// simply not ready: the status is an observation, not a failure of the list.
-func (c *etcdClient) probeStatuses(ctx context.Context, members []Member) []Member {
-	var wg sync.WaitGroup
-	for i := range members {
-		members[i].Ready, members[i].Leader = false, false
-		if members[i].ClientURL == "" {
-			continue
-		}
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			statusCtx, cancel := context.WithTimeout(ctx, memberStatusTimeout)
-			defer cancel()
-			state, err := c.client.Status(statusCtx, members[i].ClientURL)
-			if err != nil {
-				return
-			}
-			members[i].Ready = true
-			members[i].Leader = state.Leader == state.Header.GetMemberId()
-			members[i].RaftIndex = state.RaftIndex
-			members[i].RaftAppliedIndex = state.RaftAppliedIndex
-			members[i].DbSize = state.DbSize
-			members[i].DbSizeInUse = state.DbSizeInUse
-			members[i].DbSizeQuota = state.DbSizeQuota
-			members[i].Version = state.Version
-		}(i)
+// Status returns the member the protocol was dialed with as its Status RPC
+// reports it: see Reconfiguration. The endpoint is left empty: the
+// maintenance client answers on the client's connection, whichever member
+// that reaches.
+func (c *etcdClient) Status(ctx context.Context) (Member, error) {
+	state, err := c.maintenance.Status(ctx, "")
+	if err != nil {
+		return Member{}, fmt.Errorf("asking %s for its status: %w", firstURL(c.endpoints), err)
 	}
-	wg.Wait()
-	return members
+	return Member{
+		Leader:           state.Leader == state.Header.GetMemberId(),
+		RaftIndex:        state.RaftIndex,
+		RaftAppliedIndex: state.RaftAppliedIndex,
+		DbSize:           state.DbSize,
+		DbSizeInUse:      state.DbSizeInUse,
+		DbSizeQuota:      state.DbSizeQuota,
+		Version:          state.Version,
+	}, nil
 }
 
 // AddLearner adds a member as a learner at the peer URL.

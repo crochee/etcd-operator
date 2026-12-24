@@ -15,16 +15,29 @@ func TestOptionsValidate(t *testing.T) {
 		memberReadyTimeout:      time.Minute,
 		maxRecreates:            3,
 		maxConcurrentReconciles: 4,
+		reconciliationTimeout:   5 * time.Minute,
+		settledRequeue:          30 * time.Second,
+		maxEtcdClients:          4096,
 	}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("valid options were refused: %v", err)
 	}
 	for name, mutate := range map[string]func(*options){
-		"zero ready timeout":     func(o *options) { o.memberReadyTimeout = 0 },
-		"negative ready timeout": func(o *options) { o.memberReadyTimeout = -time.Second },
-		"zero recreates":         func(o *options) { o.maxRecreates = 0 },
-		"negative concurrency":   func(o *options) { o.maxConcurrentReconciles = -1 },
-		"zero concurrency":       func(o *options) { o.maxConcurrentReconciles = 0 },
+		"zero ready timeout":              func(o *options) { o.memberReadyTimeout = 0 },
+		"negative ready timeout":          func(o *options) { o.memberReadyTimeout = -time.Second },
+		"zero recreates":                  func(o *options) { o.maxRecreates = 0 },
+		"negative concurrency":            func(o *options) { o.maxConcurrentReconciles = -1 },
+		"zero concurrency":                func(o *options) { o.maxConcurrentReconciles = 0 },
+		"zero reconciliation timeout":     func(o *options) { o.reconciliationTimeout = 0 },
+		"negative reconciliation timeout": func(o *options) { o.reconciliationTimeout = -time.Second },
+		// The settled requeue is the alarm probe pace: a sub-second one would
+		// hammer etcd and the API server for nothing.
+		"sub-second settled requeue": func(o *options) { o.settledRequeue = 500 * time.Millisecond },
+		"zero settled requeue":       func(o *options) { o.settledRequeue = 0 },
+		"negative settled requeue":   func(o *options) { o.settledRequeue = -time.Second },
+		// A pool without a client holds nothing: every dial would be a handshake.
+		"zero etcd clients":     func(o *options) { o.maxEtcdClients = 0 },
+		"negative etcd clients": func(o *options) { o.maxEtcdClients = -1 },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := valid
@@ -41,6 +54,9 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 		memberReadyTimeout:      time.Nanosecond,
 		maxRecreates:            1,
 		maxConcurrentReconciles: 1,
+		reconciliationTimeout:   time.Nanosecond,
+		settledRequeue:          time.Second,
+		maxEtcdClients:          1,
 	}
 	if err := smallest.validate(); err != nil {
 		t.Errorf("the smallest values are valid: %v", err)
@@ -83,6 +99,20 @@ func TestCacheOptionsForNamespace(t *testing.T) {
 	}
 	if len(opts.ByObject) == 0 {
 		t.Error("the scoped cache options should keep the operator's ByObject scopes")
+	}
+}
+
+// The standby replica is of use after a leader switch only with its cache and
+// its queues warm: with -warm-standby the manager lets the controllers start
+// their sources before the replica is leader; without it controller-runtime's
+// default stands, and nothing warms up.
+func TestControllerConfigForWarmStandby(t *testing.T) {
+	if config := controllerConfigFor(false); config.EnableWarmup != nil {
+		t.Errorf("without -warm-standby the manager should take controller-runtime's default, got EnableWarmup %v", *config.EnableWarmup)
+	}
+	config := controllerConfigFor(true)
+	if config.EnableWarmup == nil || !*config.EnableWarmup {
+		t.Errorf("with -warm-standby the controllers should start their sources before the replica is leader, got %+v", config)
 	}
 }
 

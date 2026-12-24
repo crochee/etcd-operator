@@ -65,6 +65,13 @@ const (
 	eventSnapshotSucceeded = "SnapshotSucceeded"
 	eventSnapshotFailed    = "SnapshotFailed"
 	actionSnapshot         = "EtcdSnapshot"
+
+	// snapshotClusterField is the field the EtcdSnapshots of one EtcdCluster
+	// are listed by. It is a selectable field of the CRD, so the API server
+	// answers a field selector on it, and SetupWithManager indexes it in the
+	// cache of the manager: a client reading the cache and one talking
+	// straight to the API server take the same selector.
+	snapshotClusterField = "spec.cluster"
 )
 
 // EtcdSnapshotReconciler reconciles an EtcdSnapshot: one Job per snapshot
@@ -78,11 +85,25 @@ type EtcdSnapshotReconciler struct {
 // SetupWithManager registers the snapshot reconciler: each EtcdSnapshot and
 // the Job it owns. The claim of a snapshot has no owner reference on purpose
 // so its data outlives the snapshot, so it is not watched; pruning comes
-// back on its own requeue while the claim is still there.
+// back on its own requeue while the claim is still there. Snapshots reconcile
+// in parallel, Options.MaxConcurrentReconciles at a time, one pass per
+// snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
+// It also indexes the EtcdSnapshots of the cache by snapshotClusterField,
+// here and nowhere else: the cache refuses the same index twice, and the
+// backup schedule of the EtcdCluster reconciler lists the snapshots through
+// the same client. Recording the index never waits on the cache, so
+// context.Background() is all the call needs.
 func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &etcdv1alpha1.EtcdSnapshot{},
+		snapshotClusterField, func(object client.Object) []string {
+			return []string{object.(*etcdv1alpha1.EtcdSnapshot).Spec.Cluster}
+		}); err != nil {
+		return fmt.Errorf("indexing the EtcdSnapshots by %s: %w", snapshotClusterField, err)
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
+		WithOptions(r.controllerOptions()).
 		Complete(r)
 }
 
@@ -281,13 +302,14 @@ func (r *EtcdSnapshotReconciler) reportSnapshot(ctx context.Context, snap *etcdv
 func (r *EtcdSnapshotReconciler) earlierSnapshot(ctx context.Context,
 	snap *etcdv1alpha1.EtcdSnapshot) (*etcdv1alpha1.EtcdSnapshot, error) {
 	var list etcdv1alpha1.EtcdSnapshotList
-	if err := r.Client.List(ctx, &list, client.InNamespace(snap.Namespace)); err != nil {
+	if err := r.Client.List(ctx, &list, client.InNamespace(snap.Namespace),
+		client.MatchingFields{snapshotClusterField: snap.Spec.Cluster}); err != nil {
 		return nil, fmt.Errorf("listing the EtcdSnapshots of EtcdCluster %s: %w", snap.Spec.Cluster, err)
 	}
 	var blocker *etcdv1alpha1.EtcdSnapshot
 	for i := range list.Items {
 		other := &list.Items[i]
-		if other.Name == snap.Name || other.Spec.Cluster != snap.Spec.Cluster || !other.DeletionTimestamp.IsZero() {
+		if other.Name == snap.Name || !other.DeletionTimestamp.IsZero() {
 			continue
 		}
 		if snapshotFinished(other) {
@@ -475,11 +497,12 @@ func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap 
 	if region == "" {
 		region = "us-east-1"
 	}
-	// The credentials and CA are read through the direct client: the cache
-	// of the manager does not watch Secrets.
+	// The credentials and the CA are the user's own Secrets: they carry no
+	// cluster label, sit in no cache scoped by it, and are read straight from
+	// the API server.
 	credentials := &corev1.Secret{}
 	key := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CredentialsSecret.Name}
-	if err := r.PKI.Get(ctx, key, credentials); err != nil {
+	if err := r.directReader().Get(ctx, key, credentials); err != nil {
 		return fmt.Errorf("reading the credentials Secret %s of EtcdSnapshot %s: %w", key, snap.Name, err)
 	}
 	accessKeyID := strings.TrimSpace(string(credentials.Data["accessKeyID"]))
@@ -491,7 +514,7 @@ func (r *EtcdSnapshotReconciler) deleteSnapshotObject(ctx context.Context, snap 
 	if s3.CACertSecret != nil {
 		caSecret := &corev1.Secret{}
 		caKey := client.ObjectKey{Namespace: snap.Namespace, Name: s3.CACertSecret.Name}
-		if err := r.PKI.Get(ctx, caKey, caSecret); err != nil {
+		if err := r.directReader().Get(ctx, caKey, caSecret); err != nil {
 			return fmt.Errorf("reading the S3 CA Secret %s of EtcdSnapshot %s: %w", caKey, snap.Name, err)
 		}
 		caCert = caSecret.Data["ca.crt"]

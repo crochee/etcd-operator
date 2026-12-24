@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
@@ -17,7 +18,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -176,14 +179,84 @@ func newWriteCounter() *writeCounter {
 // writes.
 func newClient(t *testing.T, counter *writeCounter) client.Client {
 	t.Helper()
+	if counter == nil {
+		return newDirectClient(t, interceptor.Funcs{})
+	}
+	return newDirectClient(t, counter.funcs)
+}
+
+// newDirectClient returns a client talking straight to the envtest API
+// server with funcs in front of it, and next to the API server the one every
+// list by the cluster label index needs on its way out:
+// clusterLabelIndexAsLabel.
+func newDirectClient(t *testing.T, funcs interceptor.Funcs) client.WithWatch {
+	t.Helper()
 	c, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
 	if err != nil {
 		t.Fatalf("creating client: %v", err)
 	}
-	if counter != nil {
-		return interceptor.NewClient(c, counter.funcs)
+	return interceptor.NewClient(clusterLabelIndexAsLabel(c), funcs)
+}
+
+// clusterLabelIndexAsLabel wraps a client talking straight to the API server
+// so that a list selecting the cluster label index, the field selector the
+// cluster reconciler lists EtcdMembers and Pods with and the cache of a
+// manager serves, is asked as a list by that label: the API server refuses a
+// field selector on a label. The field alone moves, with its key and value;
+// every other field selector goes out as it is, spec.cluster of EtcdSnapshot
+// among them, which the API server answers through the selectable field of
+// the CRD.
+func clusterLabelIndexAsLabel(c client.WithWatch) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			translated, err := clusterLabelAsLabelSelector(opts)
+			if err != nil {
+				return err
+			}
+			return c.List(ctx, list, translated...)
+		},
+	})
+}
+
+// clusterLabelAsLabelSelector returns the options of a list with an exact
+// match on the cluster label moved from its field selector to its label
+// selector, every other field requirement and option kept. Options without
+// such a match come back as they are.
+func clusterLabelAsLabelSelector(opts []client.ListOption) ([]client.ListOption, error) {
+	var options client.ListOptions
+	for _, opt := range opts {
+		opt.ApplyToList(&options)
 	}
-	return c
+	if options.FieldSelector == nil {
+		return opts, nil
+	}
+	name, exact := options.FieldSelector.RequiresExactMatch(etcdv1alpha1.EtcdClusterLabel)
+	if !exact {
+		return opts, nil
+	}
+	// A term transformed to nothing is dropped from the selector.
+	others, err := options.FieldSelector.Transform(func(field, value string) (string, string, error) {
+		if field == etcdv1alpha1.EtcdClusterLabel {
+			return "", "", nil
+		}
+		return field, value, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	requirement, err := labels.NewRequirement(etcdv1alpha1.EtcdClusterLabel, selection.Equals, []string{name})
+	if err != nil {
+		return nil, err
+	}
+	options.FieldSelector = nil
+	if !others.Empty() {
+		options.FieldSelector = others
+	}
+	if options.LabelSelector == nil {
+		options.LabelSelector = labels.Everything()
+	}
+	options.LabelSelector = options.LabelSelector.Add(*requirement)
+	return []client.ListOption{&options}, nil
 }
 
 // maxObjectName is the length the name of a test's objects must fit in: an
@@ -209,11 +282,16 @@ func objectName(t *testing.T) string {
 	return strings.Trim(string(name), "-")
 }
 
+// namespaceSeq tells the namespaces of one process apart: envtest has no
+// namespace controller, so a namespace is never retired, and a test run again
+// (go test -count) needs one of its own.
+var namespaceSeq atomic.Uint64
+
 // newNamespace creates a namespace unique to the test that asks for it, and
 // returns its name.
 func newNamespace(t *testing.T, c client.Client) string {
 	t.Helper()
-	name := objectName(t)
+	name := fmt.Sprintf("%s-%08x", objectName(t), namespaceSeq.Add(1))
 	if err := c.Create(context.Background(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: name}}); err != nil {
 		t.Fatalf("creating namespace %s: %v", name, err)
 	}
