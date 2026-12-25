@@ -56,6 +56,8 @@ type options struct {
 	maxConcurrentReconciles int
 	reconciliationTimeout   time.Duration
 	settledRequeue          time.Duration
+	formingProtocolTimeout  time.Duration
+	maxReconcilesPerSecond  int
 	maxEtcdClients          int
 	snapshotAgentImage      string
 	warmStandby             bool
@@ -78,6 +80,12 @@ func (o options) validate() error {
 	}
 	if o.settledRequeue < time.Second {
 		return fmt.Errorf("--settled-requeue must be at least 1s, got %s", o.settledRequeue)
+	}
+	if o.formingProtocolTimeout <= 0 {
+		return fmt.Errorf("--forming-protocol-timeout must be positive, got %s", o.formingProtocolTimeout)
+	}
+	if o.maxReconcilesPerSecond < 0 {
+		return fmt.Errorf("--max-reconciles-per-second must not be negative, got %d", o.maxReconcilesPerSecond)
 	}
 	if o.maxEtcdClients < 1 {
 		return fmt.Errorf("--max-etcd-clients must be at least 1, got %d", o.maxEtcdClients)
@@ -103,12 +111,16 @@ func main() {
 		"How long a member may stay unanswered by etcd before its Pod is recreated.")
 	fs.IntVar(&o.maxRecreates, "max-recreates", 3,
 		"How many Pod recreates a member gets before it is replaced at the same ordinal.")
-	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 4,
+	fs.IntVar(&o.maxConcurrentReconciles, "max-concurrent-reconciles", 16,
 		"How many EtcdClusters, EtcdMembers and EtcdSnapshots reconcile in parallel; one object serializes its own passes.")
 	fs.DurationVar(&o.reconciliationTimeout, "reconciliation-timeout", 5*time.Minute,
 		"How long one pass over an EtcdCluster, an EtcdMember or an EtcdSnapshot may run before it returns an error and is retried.")
 	fs.DurationVar(&o.settledRequeue, "settled-requeue", 30*time.Second,
 		"How long a settled EtcdCluster, one that is Ready, scaled to zero or held by another finalizer, waits before its next pass; the pace NOSPACE and CORRUPT alarms are probed at.")
+	fs.DurationVar(&o.formingProtocolTimeout, "forming-protocol-timeout", 2*time.Second,
+		"How long a pass over a cluster etcd has never answered waits for its member list; every other pass gets ten seconds.")
+	fs.IntVar(&o.maxReconcilesPerSecond, "max-reconciles-per-second", 0,
+		"How many passes a second each of the three controllers may start, however many of its objects are waiting; zero starts a pass as soon as a worker is free.")
 	fs.IntVar(&o.maxEtcdClients, "max-etcd-clients", 4096,
 		"How many etcd clients the protocol client pool holds open at once; a cluster of m members holds m + 1, and past the cap a pass dials again, a TLS handshake each time.")
 	fs.StringVar(&o.snapshotAgentImage, "snapshot-agent-image", "",
@@ -186,6 +198,8 @@ func run(o options) error {
 		MaxConcurrentReconciles: o.maxConcurrentReconciles,
 		ReconciliationTimeout:   o.reconciliationTimeout,
 		SettledRequeue:          o.settledRequeue,
+		FormingProtocolTimeout:  o.formingProtocolTimeout,
+		MaxReconcilesPerSecond:  o.maxReconcilesPerSecond,
 		MaxEtcdClients:          o.maxEtcdClients,
 	}); err != nil {
 		return err

@@ -62,7 +62,7 @@ type Options struct {
 	SnapshotAgentImage string
 	// MaxConcurrentReconciles is how many objects the three controllers
 	// reconcile in parallel: as many EtcdClusters, as many EtcdMembers and
-	// as many EtcdSnapshots at once. Zero takes the default (4). One object
+	// as many EtcdSnapshots at once. Zero takes the default (16). One object
 	// always serializes its own passes.
 	MaxConcurrentReconciles int
 	// ReconciliationTimeout bounds every pass of the three controllers: a
@@ -75,14 +75,33 @@ type Options struct {
 	// whose Pod template cannot be rendered: the pace NOSPACE and CORRUPT
 	// alarms are probed at. Zero takes the default (30s).
 	SettledRequeue time.Duration
+	// FormingProtocolTimeout is how long a pass over a cluster etcd has never
+	// answered waits for the member list, in place of the ten seconds every
+	// other pass gets: the seed Pod is still starting, so the wait is spent
+	// on a member that is not there, and it holds a worker of the cluster
+	// controller. Zero takes the default (2s).
+	FormingProtocolTimeout time.Duration
+	// MaxReconcilesPerSecond is how many passes a second each of the three
+	// controllers may start, however many of its objects are waiting: the
+	// queue of a controller spaces the starts of its passes instead of
+	// letting every worker take an item at once, which bounds what a burst
+	// of events asks of the API server. A backlog of N objects is first
+	// looked at N / MaxReconcilesPerSecond seconds after it was queued. It is
+	// not a throughput knob: measured, it does not make more than 16 workers
+	// useful (ADR 0023). Zero, the default, starts a pass as soon as a worker
+	// is free.
+	MaxReconcilesPerSecond int
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
 // reconcilers and their watches on mgr, the protocol client pool behind their
 // dialer when opts.Dial is nil, and the cache of the Client CA Secrets. The
-// operator's own PKI objects are read through Client and PKI: merge
-// CacheOptions into the cache of mgr, or pass a client that talks straight to
-// the API server as PKI.
+// cluster and member controllers watch the Secrets and Certificates of their
+// clusters, so that a pass waiting for cert-manager to issue them is woken
+// by them. The operator's own PKI objects are read through Client and PKI:
+// merge CacheOptions into the cache of mgr, which scopes those two kinds to
+// the operator's labels, or pass a client that talks straight to the API
+// server as PKI.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	return etcd.SetupWithManager(mgr, etcd.Options{
 		Client:                  opts.Client,
@@ -98,5 +117,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		MaxConcurrentReconciles: opts.MaxConcurrentReconciles,
 		ReconciliationTimeout:   opts.ReconciliationTimeout,
 		SettledRequeue:          opts.SettledRequeue,
+		FormingProtocolTimeout:  opts.FormingProtocolTimeout,
+		MaxReconcilesPerSecond:  opts.MaxReconcilesPerSecond,
 	})
 }

@@ -84,7 +84,12 @@ and the order of a roll. `EtcdMemberReconciler` (one key per member) owns the
 member's local objects: its peer and server Certificates and Secrets, its
 claims and its Pod from the template its spec carries, restarts and recreates,
 and the cleanup of a deleted member (Certificate, Secret, Pod, claims except
-a retained data claim, finalizer). `EtcdSnapshotReconciler` (one key per snapshot) owns the
+a retained data claim, finalizer). Both watch the Secrets and
+cert-manager Certificates of their object — the cluster its own (cluster
+label, no member label), the member those that carry the member label — so
+that a pass waiting for cert-manager is woken by the issued object and not
+by its next requeue; an update wakes only when it changed what a pass reads
+(ADR 0022). `EtcdSnapshotReconciler` (one key per snapshot) owns the
 snapshot's Job and claim: it checks the member is Ready and that no earlier
 snapshot of the same cluster is in flight (cluster-level serialization by
 creation time then name), creates the Job and PVC without waiting for the
@@ -130,27 +135,33 @@ remediated ahead of everything else; `Paused` stops mutations but not
 observation.
 
 The three controllers share one concurrency (`MaxConcurrentReconciles`, zero
-takes 4): as many EtcdClusters, as many EtcdMembers and as many EtcdSnapshots
+takes 16): as many EtcdClusters, as many EtcdMembers and as many EtcdSnapshots
 reconcile at once; one object always serializes its own passes. Every pass
 carries a deadline (`ReconciliationTimeout`, zero takes 5m, above the 2m bound
 of one S3 delete): a pass still running when it is over returns an error and
-the workqueue tries it again from what the pass kept. A pass whose live
+the workqueue tries it again from what the pass kept. A pass over a cluster
+etcd has never answered waits `FormingProtocolTimeout` (2s, the forming wait)
+for its `MemberList` instead of the 10s every other pass gets: its seed Pod
+is still starting, and the wait holds a worker. A pass whose live
 `MemberList` did not come back backs off 5s → 10s → … → 2m, a paused pass or
 a cluster still forming included, and is reset by the next pass `MemberList`
 answers; a cluster with a member that does not answer but a live
 `MemberList` keeps its 5s (ADR 0019), and each of its passes holds a worker
 for the 3s that member's status is waited for (its alarms, when it answered,
-have 3s more): with 4 workers about seven such clusters occupy the cluster
+have 3s more): with 16 workers about 28 such clusters occupy the cluster
 controller, so raise `--max-concurrent-reconciles` when a node loss can
 leave more members than that unanswered. A settled cluster is looked at
 every settled period (`SettledRequeue`, 30s, also the NOSPACE / CORRUPT
 alarm probe cadence and the TTL of the Client CA list). The standalone flags
 are `--max-concurrent-reconciles`, `--reconciliation-timeout`,
 `--settled-requeue`, `--max-etcd-clients` (how many etcd clients the
-protocol client pool holds, 4096 by default) and `-warm-standby` (the
+protocol client pool holds, 4096 by default), `--forming-protocol-timeout`
+(the forming wait, 2s by default), `--max-reconciles-per-second` (how many
+passes a second each controller may start, 0 = no limit by default, see
+ADR 0023) and `-warm-standby` (the
 standby replica starts the controller sources and fills its queues before it
 is leader, controller-runtime's `EnableWarmup`: off by default, on in the
-Deployment); `kcm` passes the first four through `controller.Options`.
+Deployment); `kcm` passes the first five through `controller.Options`.
 
 **Steady-state cost and capacity.** A settled pass of a cluster that builds
 its own CA makes no request to the API server (ADR 0018) and writes nothing:
@@ -195,6 +206,37 @@ entries. The Deployment ships requests of 250m CPU / 512Mi for about 400
 clusters, so a small cluster can schedule both replicas, and limits of 2 CPU
 / 1536Mi with `GOMEMLIMIT=1280MiB` for 1000. `config/manager/deployment.yaml`
 carries the arithmetic of its resources in its comments.
+
+**Creating a fleet.** `make create` (`internal/etcd/create_test.go`, built
+with `-tags scale`) creates `CREATE_CLUSTERS` (default 100) EtcdClusters of
+`CREATE_REPLICAS` (3) members at once on envtest, with the real manager, the
+three controllers and a fake etcd protocol per cluster, and with stand-ins
+for cert-manager (a Secret for every Certificate, at once) and for kubelet
+(a member answers `CREATE_POD_DELAY` after its Pod exists, which it reports
+Running); `CREATE_CONCURRENCY` and `CREATE_FORMING_TIMEOUT` override the two
+knobs. It prints the time to every cluster Ready, the passes and their
+durations per controller, the API requests, the pool, RSS and the workqueue
+depth, and fails on a pass that errors or a cluster that never comes Ready.
+A cluster costs about 65 writes and 13 to 27 passes of the cluster
+controller. Measured with the Secret and Certificate watches, Pods answering
+10s after they exist: 1000 clusters × 3 members → all Ready in 1m46s with 4
+workers (mean pass 33ms), 1m26s with 16 (75ms), and 2m15s with 64, where the
+envtest control plane saturates and 46 passes error; 300 clusters are Ready
+in 1m03s with 16 workers, and in 23s with Pods answering at once. Before the
+wakes (ADR 0021) the same storms took 2m01s, 1m37s and 1m31s at 4, 16 and 64
+workers, 38s for 300 clusters with Pods answering at once, and a forming wait
+of 10s instead of 2s cost 300 clusters 7 seconds at 16 workers and, at 4
+workers with Pods taking 30s, 16 seconds. The watches make the load bursty —
+as many passes wake as Secrets are issued — and the worker count is what
+turns a burst into concurrent writes. Pacing the starts of passes
+(`--max-reconciles-per-second`, `CREATE_RATE`, ADR 0023) takes the failures
+at 32 workers away (132 erroring passes → 0 over four runs) and buys no
+speed — 1m32s at best against 1m26s unpaced at 16 — and 64 workers stay
+unreliable (two of four runs failed): throughput follows the passes in
+flight (14 in flight: 186 passes a second; 21: 180; 46 to 49: 216 to 228
+with a pass three times as long), so 16 stays. The stand-ins issue at once
+and etcd answers in process: a real storm adds cert-manager's own issuance
+(5 workers by default) and the start of etcd itself.
 
 The module is both a standalone operator (`cmd/etcd-operator`) and a library
 (`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
@@ -397,7 +439,7 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | Path | Purpose |
 |---|---|
 | `go.mod` | module `github.com/crochee/etcd-operator`; the `go` floor; every tool pinned by a `tool` directive |
-| `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup scale` |
+| `Makefile` | `fmt vet test test-envtest lint manifests envtest-assets vuln images load-images deploy e2e e2e-cleanup scale create` |
 | `api/v1alpha1/etcdcluster_types.go`, `etcdsnapshot_types.go`, `etcdclient_types.go`, `carotation.go` | edit these, never the generated files |
 | `api/v1alpha1/zz_generated.deepcopy.go`, `config/crd/bases/*.yaml`, `config/rbac/cluster_role.yaml` | generated by `make manifests`; commit the result unchanged |
 | `internal/etcd/etcdcluster_controller.go`, `member_controller.go` | the cluster and member reconcilers: where a pass of each starts, the conditions, the RBAC markers |
@@ -409,13 +451,14 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `internal/etcd/pool.go` | the protocol client pool behind the operator's dialer: key, lease and release, idle sweep, cap (`MaxEtcdClients`, 4096) with LRU eviction, metrics |
 | `controller/cache.go` | `CacheOptions`: the manager cache scoped to the operator's labels, the PKI the operator owns included |
 | `internal/etcd/fleet_test.go` | the fleet N settled clusters are built with (real renderers, a real manager with the three controllers, a per-cluster fake etcd protocol); what the steady-state budget test and the scale test run on |
-| `internal/etcd/scale_test.go` | `TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
+| `internal/etcd/scale_test.go`|`TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
+| `internal/etcd/create_test.go`|`TestCreateStorm` (`-tags scale`, `make create`): what it costs to create `CREATE_CLUSTERS` clusters at once, to every one Ready, with stand-ins for cert-manager and kubelet |
 | `internal/etcd/steady_state_test.go` | the steady-state budget on the fleet: 5 settled clusters over 5 periods, no GET, no write, at most one LIST per period, no pool miss |
 | `internal/etcd/client_ca_store.go` | the Client CA Secret lists, one per namespace, each listed again at most once per settled period (`Options.ClientCAs`) |
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
 | `internal/etcd/ca_rotation.go` | self-signed CA rotation |
 | `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
-| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two replicas behind the PDB, `-max-concurrent-reconciles=4`, `-warm-standby`, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters and requests for about 400 clusters, with the arithmetic in comments |
+| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two replicas behind the PDB, `-max-concurrent-reconciles=16`, `-warm-standby`, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters and requests for about 400 clusters, with the arithmetic in comments |
 | `GLOSSARY.md`, `docs/adr/` | the vocabulary and the decisions |
 
 ## Runtime/Tooling Preferences
@@ -446,16 +489,25 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS that counts its connections: `MemberList` opens none after the first pass, a member's `Status` rides the connection dialed to it (two connections per member over two passes: the cluster's client and the member's probe, where clientv3's own `Status` opened one per call), cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
 | scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors) | `make scale` (`-tags scale`; not in `make test`) |
+| creation storm | capacity while forming, not correctness: `CREATE_CLUSTERS` (default 100) clusters created at once on envtest, a real manager and a per-cluster fake protocol, with stand-ins for cert-manager and kubelet; the log carries time to every cluster Ready, per-controller passes and durations, API requests by verb, the pool, RSS and workqueue depth; every cluster must come Ready and no pass may error | `make create` (`-tags scale`; not in `make test`) |
 | kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
 
+- The envtest control plane of a test binary has a guard (`TestMain`,
+  `internal/etcd/suite_test.go`): a copy of the binary that kills the API
+  server and etcd when the test process dies without stopping them — a panic,
+  a timeout of `go test`, a kill — after checking each still runs the command
+  line it was told of. A test binary that starts processes of its own is not
+  affected; one that must leave a process behind cannot, under this harness.
 - `make test` runs `go test -race -shuffle=on ./...` with `KUBEBUILDER_ASSETS`
   set, so the suites must not depend on their order: every object is named
   after its test (`objectName(t)`), and nothing is shared between tests except
   what a test cleans up itself.
-- `make scale` is the one test `make test` leaves out: it builds
-  `internal/etcd/scale_test.go` with `-tags scale`, so the regular suite never
-  pays for a fleet. `SCALE_CLUSTERS` (default 300) and `SCALE_WINDOW` (default
-  40s) size the run.
+- `make scale` and `make create` are the tests `make test` leaves out: both
+  are built with `-tags scale`, so the regular suite never pays for a fleet.
+  `make scale` runs `internal/etcd/scale_test.go` over `SCALE_CLUSTERS`
+  (default 300) settled clusters for `SCALE_WINDOW` (default 40s); `make
+  create` runs `internal/etcd/create_test.go` over `CREATE_CLUSTERS` (default
+  100) clusters created at once.
 - Per change: `make fmt`, `make vet`, `make lint`, `make manifests` (no diff)
   and `go mod tidy -diff` (empty), then `crapper .` and `dryer .` from the
   repository root, which must both pass; they report under `.metrics/`, which
@@ -497,7 +549,9 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   before deletion.
 - A change that moves what a pass reads, dials or holds is measured again:
   `make scale` at `SCALE_CLUSTERS=1000`, then `config/manager/deployment.yaml`
-  resized by the arithmetic in its comments.
+  resized by the arithmetic in its comments. A change to how a forming
+  cluster is waited for, or to the concurrency, is measured again with
+  `make create` at `CREATE_CLUSTERS=1000`.
 
 - A test that starts a manager starts it through `startManagerWithCache`
   (`internal/etcd/fleet_test.go`) and registers the controllers through

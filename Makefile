@@ -20,7 +20,7 @@ CERT_MANAGER_IMAGES = quay.io/jetstack/cert-manager-controller:$(CERT_MANAGER_VE
 LOCAL_PATH_IMAGE ?= rancher/local-path-provisioner:v0.0.28
 ETCD_LIFECYCLE_IMAGE ?= registry.k8s.io/etcd:3.7.1-0
 
-.PHONY: tools fmt vet test test-envtest scale lint manifests envtest-assets vuln images load-images deploy undeploy-kind e2e e2e-cleanup
+.PHONY: tools fmt vet test test-envtest scale create lint manifests envtest-assets vuln images load-images deploy undeploy-kind e2e e2e-cleanup
 
 tools: ## download modules and tools
 	$(GO) mod download
@@ -46,6 +46,21 @@ SCALE_WINDOW ?= 40s
 scale: ## the steady-state cost of SCALE_CLUSTERS settled clusters over SCALE_WINDOW
 	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" SCALE_CLUSTERS=$(SCALE_CLUSTERS) SCALE_WINDOW=$(SCALE_WINDOW) \
 		$(GO) test -tags scale ./internal/etcd/ -run '^TestScaleSteadyState$$' -count=1 -v -timeout 30m
+
+# The creation storm is built with the same tag and stays out of `make test`
+# for the same reason: it brings a whole fleet up from nothing.
+# CREATE_CONCURRENCY and CREATE_FORMING_TIMEOUT unset (0) take the operator's
+# own defaults; CREATE_POD_DELAY is how long a member Pod takes to answer.
+CREATE_CLUSTERS ?= 100
+CREATE_REPLICAS ?= 3
+CREATE_CONCURRENCY ?= 0
+CREATE_FORMING_TIMEOUT ?= 0s
+CREATE_POD_DELAY ?= 0s
+
+create: ## what it costs to create CREATE_CLUSTERS clusters of CREATE_REPLICAS members at once
+	KUBEBUILDER_ASSETS="$(KUBEBUILDER_ASSETS)" CREATE_CLUSTERS=$(CREATE_CLUSTERS) CREATE_REPLICAS=$(CREATE_REPLICAS) \
+	CREATE_CONCURRENCY=$(CREATE_CONCURRENCY) CREATE_FORMING_TIMEOUT=$(CREATE_FORMING_TIMEOUT) CREATE_POD_DELAY=$(CREATE_POD_DELAY) \
+		$(GO) test -tags scale ./internal/etcd/ -run '^TestCreateStorm$$' -count=1 -v -timeout 60m
 
 lint: ## golangci-lint (pinned in go.mod); the e2e package is built only with -tags e2e, the scale test with -tags scale
 	$(GO) tool golangci-lint run

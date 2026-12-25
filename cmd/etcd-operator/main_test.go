@@ -17,6 +17,7 @@ func TestOptionsValidate(t *testing.T) {
 		maxConcurrentReconciles: 4,
 		reconciliationTimeout:   5 * time.Minute,
 		settledRequeue:          30 * time.Second,
+		formingProtocolTimeout:  2 * time.Second,
 		maxEtcdClients:          4096,
 	}
 	if err := valid.validate(); err != nil {
@@ -35,6 +36,13 @@ func TestOptionsValidate(t *testing.T) {
 		"sub-second settled requeue": func(o *options) { o.settledRequeue = 500 * time.Millisecond },
 		"zero settled requeue":       func(o *options) { o.settledRequeue = 0 },
 		"negative settled requeue":   func(o *options) { o.settledRequeue = -time.Second },
+		// A pass over a cluster that is forming waits this long for a member
+		// that is not there yet: no wait at all asks etcd nothing.
+		"zero forming wait":     func(o *options) { o.formingProtocolTimeout = 0 },
+		"negative forming wait": func(o *options) { o.formingProtocolTimeout = -time.Second },
+		// A rate that paces nothing is the absence of a rate, zero; one that
+		// paces backwards would never start a pass.
+		"negative reconciles per second": func(o *options) { o.maxReconcilesPerSecond = -1 },
 		// A pool without a client holds nothing: every dial would be a handshake.
 		"zero etcd clients":     func(o *options) { o.maxEtcdClients = 0 },
 		"negative etcd clients": func(o *options) { o.maxEtcdClients = -1 },
@@ -56,6 +64,7 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 		maxConcurrentReconciles: 1,
 		reconciliationTimeout:   time.Nanosecond,
 		settledRequeue:          time.Second,
+		formingProtocolTimeout:  time.Nanosecond,
 		maxEtcdClients:          1,
 	}
 	if err := smallest.validate(); err != nil {

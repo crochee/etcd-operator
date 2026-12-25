@@ -34,9 +34,14 @@ spec:
           args:
             - -leader-election-namespace=etcd-operator-system
             - -snapshot-agent-image=ghcr.io/crochee/etcd-operator:dev
-            # 4 objects reconcile at once in each of the three controllers
-            # (the default, stated so the size below is read with it).
-            - -max-concurrent-reconciles=4
+            # 16 objects reconcile at once in each of the three controllers
+            # (the default, stated so the size below is read with it): the
+            # concurrency at which a creation storm stops being bound by the
+            # workers (make create), and past which every pass only takes
+            # longer and, as certificates wake passes in bursts, the API
+            # server saturates first; pacing the starts of passes was
+            # measured and does not make more workers useful (ADR 0023).
+            - -max-concurrent-reconciles=16
             # The standby replica starts the controller sources and fills its
             # queues before it is leader: a leader switch does not begin with
             # a cold cache. It holds no etcd client: the pool runs on the

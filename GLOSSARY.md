@@ -148,6 +148,14 @@ _Avoid_: status cache, snapshot（指状态时）
 一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期被看到的最长期限（Client CA Secret 的变化最晚两个稳态周期被看到，见 **Client CA Secret**）；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。自建 CA 的稳态 pass 不请求 API server、不写任何对象，带 `spec.ca.issuerRef` 的集群每轮为用户的 Issuer 与它的 CA Secret 付 3 个 GET（`make scale` 实测，全部自建 CA：300 集群 × 3 成员平均 2.53 毫秒、RSS 169 MiB，1000 集群平均 2.56 毫秒、RSS 396 MiB、约 0.16 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
 _Avoid_: poll interval, reconcile interval, idle period（泛称时）
 
+**Forming wait**:
+etcd 从未应答过的 `EtcdCluster`（`status.members` 为空，种子 Pod 还在启动）的一轮 pass 等待实时 `MemberList` 的时间：`Options.FormingProtocolTimeout`，独立部署的 flag 是 `--forming-protocol-timeout`，零值取 2 秒；其余 pass 的 `MemberList` 等满 10 秒（`protocolTimeout`）。种子还没起来时这段等待花在一个还不存在的成员上，占着 cluster controller 的一个 worker，所以它短；等超时的 pass 照常按 **Unreachable backoff** 重排队，Pod 变 Running 的事件立即唤醒下一轮。ADR 0021 实测（PKI wake-up 之前）它把成形期 pass 的最长时长从 11.3 秒压到 2.4 秒；300 个集群同时创建时早 1 秒（4 个 worker）到 7 秒（16 个 worker）全部 Ready，Pod 起得慢（30 秒）时早 16 秒。
+_Avoid_: seed timeout, bootstrap wait, unreachable wait（成形不是不可达：etcd 是还没起来，不是停止应答）
+
+**PKI wake-up**:
+operator 自己的 PKI 对象上的事件唤醒等证书的 pass：cluster controller 只被集群自己的对象唤醒（带 cluster label、不带 member label 的 Secret 与 Certificate），member controller 被带 member label 的唤醒；只有 pass 会读的变更才算（Secret 的 `data`、Certificate 的 spec／metadata／cert-manager 报告的状态），其余更新不唤醒。映射按 label 做（`clusterOfLabel`、`memberOfLabel`），不按 ownerRef：cert-manager 签出的 Secret 默认没有 owner reference。没有它，等证书的 pass 靠 5 秒的 `memberRequeue` 回来。
+_Avoid_: secret watch, cert watch, informer trigger
+
 **Unreachable backoff**:
 etcd 整体不可达（这轮 pass 的实时 `MemberList` 没有回来）的 `EtcdCluster` 的重排队节奏：第 n 轮连续不可达的 pass 以 5 秒 × 2^(n-1) 重排队——5、10、20、40、80、120 秒——封顶 2 分钟；之后哪一轮 pass 可达就清零，集群不存在（`NotFound`）时遗忘。它落在因不可达而等待的 pass 上：报 EtcdUnavailable 的、集群还在形成的（等快照恢复也是）、暂停集群只刷新状态却刷新不到的，一样计数、一样退避；做了事的 pass（补齐了成员模板、拒绝了一次移除）保持自己的 5 秒，用户才能修的失败（`MemberNeverReady`、快照恢复失败）保持自己的重试间隔。它只是重排队提示，不是决策输入：Pod 事件照旧立即唤醒集群，pass 里的判断不看它。只有 `MemberList` 失败才算不可达：部分成员失联但 `MemberList` 成功的集群不退避，仍是 5 秒重排队（扩容时等 learner 追上依赖它）。表在 reconciler 的内存里，不落盘。
 _Avoid_: error backoff, retry penalty, failure counter
@@ -163,6 +171,10 @@ _Avoid_: state（与 `status.state` 的 learner/voter 混淆时）
 **Operator embed**:
 `kcm-operator` 通过 `github.com/crochee/etcd-operator/controller` 把 etcd 控制器注册进自己的 manager，默认单进程运行；`--etcd-operator=external` 时不注册，由独立的 `etcd-operator` 接管。
 _Avoid_: sidecar, in-process mode
+
+**Pass start rate**:
+一个 controller 每秒最多开始的 pass 数（`--max-reconciles-per-second`，0 = 不限）：worker 从队列取出队首的项后等自己的轮次再开始，一个间隔一个。出队侧限流，令牌只花在真正开始的 pass 上；它给一簇事件对 API server 的并发写入一个上界，不是吞吐手段——实测它不让 16 个 worker 以上变得有用（ADR 0023）。
+_Avoid_: rate limiter（controller-runtime 的 RateLimiter 只管出错的 pass）, QPS limit, throttle
 
 **Protocol client pool**:
 包在 operator 自带 etcd dialer 外面的有界连接池（`ClientPool`）：键是排序后的 endpoints 加身份（CA、证书、私钥）的 SHA-256，值是内层 dialer 开出的客户端。`Dial` 返回的 `Protocol` 是一次租用，`Close()` 只归还、不关连接，下一轮 pass 同一个键直接复用——稳态 pass 的每个 RPC 都走在池里保持的连接上，不握手：主客户端承载 `MemberList` 与 `AuthStatus`，每个成员另有一条单端点客户端承载它的 `Status` 与 `AlarmList`（clientv3 自带的 `Status` 每次调用新开一条连接、用完即关，operator 改在拨到该成员的那条连接上问）。一次调用撞到自己 deadline 的租用不归还：下一轮 pass 重新拨号，对端消失后留下的连接不会被复用到空闲回收，长连接曾因此有 15 分钟的黑洞。证书续期或 CA 轮换后身份变了就是另一个键，旧条目空闲后回收。空闲超过 max(90 秒, 2 × 稳态周期) 的客户端由随 manager 启停的清扫循环关闭（默认稳态周期下是 90 秒，没有单独的旋钮），manager 停止时全部关闭；池里最多 `MaxEtcdClients` 个客户端（在用的加空闲的；独立部署的 flag 是 `--max-etcd-clients`，零值取 4096），满了按 LRU 关闭最久未归还的、它下一轮 pass 重新拨号（握手回来）；每条真实连接有内存成本，所以上限与内存上限一起定。同一个键的并发获取只拨一次。只在调用方没有注入 `Dial` 时建立，只在 leader 副本上运行：备机副本不持有 etcd 连接。指标无对象标签：命中、未命中、淘汰三个计数与当前条目数（`etcd_operator_client_pool_*`）。一个三成员集群占 4 个条目（主客户端 1 个，每个成员的探测 1 个），五成员集群占 6 个，所以 4096 的默认上限合 1024 个三成员集群。实测（假 etcd 在另一个进程里）：单 endpoint 的客户端常驻约 100 KiB RSS（1 条连接、5 个 goroutine），三成员集群的主客户端约 281 KiB（clientv3 的 round robin 给每个 endpoint 一条连接，9 个 goroutine），1000 集群的约 4000 个客户端合计约 567 MiB，不包含在 `make scale` 的 RSS 里。淘汰计数持续上涨说明到了上限：按 `--namespace` 拆分，或连同内存上限一起调大 `--max-etcd-clients`。

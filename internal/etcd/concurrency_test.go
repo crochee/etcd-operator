@@ -192,7 +192,7 @@ func TestMemberControllerReconcilesMembersInParallel(t *testing.T) {
 }
 
 // The snapshot controller reconciles as many EtcdSnapshots at once as
-// Options.MaxConcurrentReconciles says, the default (4) when it is left
+// Options.MaxConcurrentReconciles says, the default (16) when it is left
 // unset. The first read of each snapshot waits at a barrier until all of them
 // are in flight at once, and each pass then reports its snapshot: the
 // earliest runs its Job, the others wait for it.
@@ -203,7 +203,7 @@ func TestSnapshotControllerReconcilesSnapshotsInParallel(t *testing.T) {
 		snapshots   int
 	}{
 		{"configured", 3, 3},
-		{"default", 0, 4},
+		{"default", 0, 16},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)

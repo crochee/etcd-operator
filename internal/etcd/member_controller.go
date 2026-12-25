@@ -13,6 +13,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -32,17 +33,33 @@ type EtcdMemberReconciler struct {
 	Options
 }
 
-// SetupWithManager registers the member reconciler: each EtcdMember, and the
-// Pod and the claims it owns. Members reconcile in parallel,
-// Options.MaxConcurrentReconciles at a time, one pass per member at a time,
-// each pass bounded by Options.ReconciliationTimeout.
+// SetupWithManager registers the member reconciler: each EtcdMember, the Pod
+// and the claims it owns, and the PKI objects of the member (mapped by the
+// member label), so that a pass waiting for cert-manager to issue the
+// certificates of its Pod is woken by them instead of by its requeue.
+// Members reconcile in parallel, Options.MaxConcurrentReconciles at a time,
+// one pass per member at a time, each pass bounded by
+// Options.ReconciliationTimeout.
 func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdMember{}, builder.WithPredicates(memberUpdates())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(memberOfLabel),
+			builder.WithPredicates(memberPKIUpdates())).
+		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(memberOfLabel),
+			builder.WithPredicates(memberPKIUpdates())).
 		WithOptions(r.controllerOptions()).
 		Complete(r)
+}
+
+// memberOfLabel maps a PKI object to the EtcdMember its label names.
+func memberOfLabel(_ context.Context, object client.Object) []ctrl.Request {
+	name := object.GetLabels()[etcdv1alpha1.EtcdMemberLabel]
+	if name == "" {
+		return nil
+	}
+	return []ctrl.Request{{NamespacedName: client.ObjectKey{Namespace: object.GetNamespace(), Name: name}}}
 }
 
 // Reconcile converges the EtcdMember named in req: its claims from the claim

@@ -133,8 +133,8 @@ func TestAClusterSigningWithAnIssuerOfItsUserConvergesFromTheCache(t *testing.T)
 		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: protocol.dial, SettledRequeue: period,
 			Recorder: events.NewFakeRecorder(128), SnapshotAgentImage: testSnapshotAgentImage})
 	})
-	// The passes come back every 5 seconds while certificates are issued
-	// and the Pod comes up: nothing watches a Secret for them.
+	// The passes are woken by the Secrets and Certificates of the cluster
+	// as they are issued, and come back every 5 seconds for the Pod.
 	if err := wait.PollUntilContextTimeout(ctx, 20*time.Millisecond, 6*barrierTimeout, true, standIn); err != nil {
 		stored := &etcdv1alpha1.EtcdCluster{}
 		_ = c.Get(ctx, client.ObjectKeyFromObject(cluster), stored)

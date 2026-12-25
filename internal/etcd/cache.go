@@ -24,11 +24,15 @@ import (
 // The PKI scope is what lets a settled pass ask the API server for nothing:
 // the Issuers and Certificates the operator creates, and the Secrets
 // cert-manager issues for them (their spec.secretTemplate carries the cluster
-// label), are read from this cache through Options.PKI. The PKI objects a
-// user owns never carry the label (the Issuer spec.ca.issuerRef names and its
-// CA Secret, the S3 credentials Secret of a snapshot, the Client CA Secrets a
-// consumer declares), so they are read through the API reader of the manager,
-// as is whatever an irreversible decision is about to act on.
+// label), are read from this cache through Options.PKI. It is also what the
+// watches of the controllers run on: both watch the Secrets and Certificates
+// of their clusters to be woken when cert-manager issues them, so a host
+// that does not merge these settings caches every Secret of its namespaces
+// to watch it. The PKI objects a user owns never carry the label (the Issuer
+// spec.ca.issuerRef names and its CA Secret, the S3 credentials Secret of a
+// snapshot, the Client CA Secrets a consumer declares), so they are read
+// through the API reader of the manager, as is whatever an irreversible
+// decision is about to act on.
 func CacheOptions() (cache.Options, error) {
 	clusterLabel, err := labelExists(etcdv1alpha1.EtcdClusterLabel)
 	if err != nil {

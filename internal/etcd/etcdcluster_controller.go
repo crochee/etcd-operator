@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
@@ -71,14 +72,25 @@ const (
 	defaultMaxRecreates = 3
 	// defaultMaxConcurrentReconciles is how many objects each of the three
 	// controllers reconciles in parallel; one object always reconciles one
-	// pass at a time.
-	defaultMaxConcurrentReconciles = 4
+	// pass at a time. It is where a creation storm stops being bound by the
+	// workers: 1000 clusters of 3 members created at once come up in 86
+	// seconds with 16 workers and in 106 with 4 (`make create`), and with 64
+	// every pass takes three to nine times as long and runs fail, paced or
+	// not (docs/adr/0022-pki-objects-wake-the-pass-waiting-for-them.md,
+	// docs/adr/0023-pass-starts-can-be-paced-and-sixteen-workers-stay.md).
+	defaultMaxConcurrentReconciles = 16
 	// defaultReconciliationTimeout bounds one pass of any of the three
 	// controllers: a pass still running when it is over returns an error and
 	// is retried through the workqueue. It leaves room for the slowest step a
 	// pass waits on, the DELETE of a pruned snapshot's S3 object
 	// (s3DeleteTimeout), after everything that leads to it.
 	defaultReconciliationTimeout = 5 * time.Minute
+	// defaultFormingProtocolTimeout is how long a pass over a cluster etcd
+	// has never answered waits for the member list. The seed Pod of such a
+	// cluster is still starting, so the wait is spent on a member that is
+	// not there, and it holds a worker of the cluster controller for as long
+	// as it lasts.
+	defaultFormingProtocolTimeout = 2 * time.Second
 
 	// etcdRootUser is the user etcd insists on before authentication can be
 	// turned on, holding the root role. It gets no password.
@@ -173,6 +185,24 @@ type Options struct {
 	// is also the pace certificate renewals and Client CA Secrets are noticed
 	// at. Zero takes the default, defaultSettledRequeue.
 	SettledRequeue time.Duration
+	// FormingProtocolTimeout is how long a pass over a cluster etcd has never
+	// answered waits for the member list, in place of the ten seconds every
+	// other pass gets: the seed Pod is still starting, so the wait is spent
+	// on a member that is not there. A pass that waits it comes back through
+	// its requeue. Zero takes the default, defaultFormingProtocolTimeout.
+	FormingProtocolTimeout time.Duration
+	// MaxReconcilesPerSecond is how many passes a second each of the three
+	// controllers may start, however many of its objects are waiting: the
+	// queue of a controller spaces the starts of its passes, one interval
+	// apart, instead of letting every worker take an item at once. It bounds
+	// what a burst of events (a fleet created at once, the Secrets
+	// cert-manager issues for it) asks of the API server, and what it costs
+	// is the time a backlog takes: N objects waiting are first looked at
+	// N / MaxReconcilesPerSecond seconds after they were queued. It is not a
+	// throughput knob: measured, it does not make more than 16 workers
+	// useful (docs/adr/0023-pass-starts-can-be-paced-and-sixteen-workers-stay.md).
+	// Zero, the default, starts a pass as soon as a worker is free.
+	MaxReconcilesPerSecond int
 	// ClientCAs caches the Client CA Secrets of each namespace, listed again
 	// at most once per its TTL instead of once per pass: the Secrets of the
 	// namespace of the cluster alone, all an operator scoped to namespaces
@@ -256,6 +286,7 @@ func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		return r.report(ctx, &cluster, status, nil, failed(etcdv1alpha1.ReasonEtcdProtectedFlag, "%v", err))
 	}
 	membership := newMembership(&cluster, members, status.Members)
+	membership.formingTimeout = r.formingProtocolTimeout()
 	p := &pass{
 		r:          r,
 		cluster:    &cluster,
@@ -638,6 +669,15 @@ func (o *Options) settledRequeue() time.Duration {
 	return defaultSettledRequeue
 }
 
+// formingProtocolTimeout returns how long a pass over a cluster etcd has
+// never answered waits for the member list.
+func (o *Options) formingProtocolTimeout() time.Duration {
+	if o.FormingProtocolTimeout > 0 {
+		return o.FormingProtocolTimeout
+	}
+	return defaultFormingProtocolTimeout
+}
+
 // controllerOptions is what the three controllers ask of controller-runtime:
 // the same concurrency and the same bound on a pass for each, an option left
 // unset taking its default.
@@ -652,12 +692,18 @@ func (o *Options) controllerOptions() controller.Options {
 	if options.ReconciliationTimeout <= 0 {
 		options.ReconciliationTimeout = defaultReconciliationTimeout
 	}
+	if o.MaxReconcilesPerSecond > 0 {
+		options.NewQueue = pacedNewQueue(o.MaxReconcilesPerSecond)
+	}
 	return options
 }
 
 // SetupWithManager registers the reconciler with its watches: the
 // EtcdClusters, their EtcdMembers (mapped by the cluster label), the Pods
-// and claims of the members (mapped by the cluster label). Different clusters
+// and claims of the members (mapped by the cluster label), and the PKI
+// objects of the cluster itself (mapped by the cluster label), so that a
+// pass waiting for cert-manager to issue its certificates is woken by them
+// instead of by its requeue. Different clusters
 // reconcile in parallel, Options.MaxConcurrentReconciles at a time; one
 // cluster reconciles one pass at a time, each pass bounded by
 // Options.ReconciliationTimeout. It also indexes the EtcdMembers and the
@@ -682,6 +728,10 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(predicate.And(labelled, clusterPodUpdates()))).
 		Watches(&corev1.PersistentVolumeClaim{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
 			builder.WithPredicates(predicate.And(labelled, statusOnlyUpdatesIgnored()))).
+		Watches(&corev1.Secret{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
+			builder.WithPredicates(clusterPKIUpdates())).
+		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
+			builder.WithPredicates(clusterPKIUpdates())).
 		WithOptions(r.controllerOptions()).
 		Complete(r)
 }

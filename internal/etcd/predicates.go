@@ -1,16 +1,20 @@
 package etcd
 
 import (
+	"bytes"
 	"maps"
 	"slices"
 
+	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	corev1 "k8s.io/api/core/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+	certstate "github.com/crochee/etcd-operator/certificate"
 )
 
 // statusOnlyUpdatesIgnored lets create, delete and generic events through
@@ -101,4 +105,64 @@ func sameDeletionTimestamp(a, b *metav1.Time) bool {
 		return a == nil && b == nil
 	}
 	return a.Time.Equal(b.Time)
+}
+
+// clusterPKIUpdates lets through the events of the PKI objects of a cluster:
+// the Certificates it writes and the Secrets cert-manager issues for them,
+// which carry the cluster label and no member label. The PKI of a member is
+// the member controller's and does not wake the cluster: a pass of a forming
+// cluster is the expensive one. An object that stops being the cluster's own
+// no longer wakes it either; the next pass reads it by name.
+func clusterPKIUpdates() predicate.Predicate {
+	return pkiUpdates(func(object client.Object) bool {
+		labels := object.GetLabels()
+		return labels[etcdv1alpha1.EtcdClusterLabel] != "" && labels[etcdv1alpha1.EtcdMemberLabel] == ""
+	})
+}
+
+// memberPKIUpdates lets through the events of the PKI objects of a member:
+// the Certificates it writes and the Secrets cert-manager issues for them,
+// which carry the member label.
+func memberPKIUpdates() predicate.Predicate {
+	return pkiUpdates(func(object client.Object) bool {
+		return object.GetLabels()[etcdv1alpha1.EtcdMemberLabel] != ""
+	})
+}
+
+// pkiUpdates returns the predicate of the PKI objects matches selects: every
+// event of one, and of an update only one that changed what a pass reads.
+func pkiUpdates(matches func(client.Object) bool) predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return matches(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return matches(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return matches(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return matches(e.ObjectNew) && pkiChanged(e.ObjectOld, e.ObjectNew)
+		},
+	}
+}
+
+// pkiChanged reports whether an update of a PKI object changed what a pass
+// reads: beyond what metadataChanged covers, the data of a Secret and the
+// state cert-manager reports of a Certificate. A renewal that leaves the
+// state of a Certificate where it was is a rewrite of its status, which no
+// pass acts on.
+func pkiChanged(oldObj, newObj client.Object) bool {
+	if metadataChanged(oldObj, newObj) {
+		return true
+	}
+	switch old := oldObj.(type) {
+	case *corev1.Secret:
+		updated, ok := newObj.(*corev1.Secret)
+		return !ok || !maps.EqualFunc(old.Data, updated.Data, bytes.Equal)
+	case *certmanagerv1.Certificate:
+		updated, ok := newObj.(*certmanagerv1.Certificate)
+		if !ok {
+			return true
+		}
+		oldState, oldMessage := certstate.StateOf(old)
+		newState, newMessage := certstate.StateOf(updated)
+		return oldState != newState || oldMessage != newMessage
+	}
+	return true
 }

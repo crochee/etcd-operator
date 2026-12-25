@@ -42,13 +42,16 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   owns each member's Pod, claims and certificates; `EtcdSnapshotReconciler`
   owns each snapshot's Job and claim. The three reconcile the same number of
   objects in parallel (`--max-concurrent-reconciles`); one object always
-  serializes its own passes.
+  serializes its own passes. The cluster and member controllers watch the
+  Secrets and Certificates of their clusters: a pass waiting for cert-manager
+  to issue them is woken by the object, not by its next requeue.
 - The manager cache scopes what the operator reads to the labels it puts on
   its own objects (Pods, claims, ConfigMaps, Services, PodDisruptionBudgets,
   Jobs, and the PKI it owns: Secrets, cert-manager Certificates and Issuers
   by the cluster label) and strips managed fields; `--namespace` limits the
   whole watch to one namespace (default: every namespace). PKI the operator
-  owns is read from that cache and written straight to the API server (the
+  owns is read from that cache, watched through it and written straight to
+  the API server (the
   issued Secrets are in it because cert-manager copies
   `spec.secretTemplate.labels`, and nothing else of the Certificate, onto the
   Secret it issues, and the operator sets the cluster label there); user-owned
@@ -200,10 +203,95 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   pool: what real etcd clients cost comes on top (under Fixed bounds). The
   core figure is the CPU time of the test process over the window, sampled
   every 2s.
+- **Creating a fleet.** `make create` runs `internal/etcd/create_test.go`
+  (same tag, kept out of `make test`): it creates `CREATE_CLUSTERS` clusters
+  of `CREATE_REPLICAS` members at once and measures the time to every one
+  Ready, with a stand-in for cert-manager that issues a Secret for every
+  Certificate at once and a stand-in for kubelet and etcd under which a
+  member answers `CREATE_POD_DELAY` after its Pod exists (reported Running).
+  `CREATE_CONCURRENCY` and `CREATE_FORMING_TIMEOUT` override the two knobs.
+  A cluster costs about 65 writes and 13 to 27 passes of the cluster
+  controller.
+
+  Before certificates woke passes (ADR 0021), Pods answering 10s after they
+  exist:
+
+  | clusters × 3 | workers | forming wait | all Ready | median cluster | mean pass |
+  |---|---|---|---|---|---|
+  | 300 | 4 | 10s | 1m32s | 1m28s | 53ms |
+  | 300 | 4 | 2s | 1m33s | 1m27s | 52ms |
+  | 300 | 16 | 10s | 1m26s | 1m21s | 158ms |
+  | 300 | 16 | 2s | 1m19s | 1m15s | 131ms |
+  | 300 | 64 | 2s | 1m11s | 1m03s | 248ms |
+  | 1000 | 4 | 2s | 2m01s | 1m49s | 35ms |
+  | 1000 | 8 | 2s | 1m40s | 1m34s | 49ms |
+  | 1000 | 16 | 2s | 1m37s | 1m28s | 81ms |
+  | 1000 | 32 | 2s | 1m35s | 1m25s | 123ms |
+  | 1000 | 64 | 2s | 1m31s | 1m23s | 206ms |
+
+  With Pods answering after 30s, 1000 clusters take 2m58s at 16 workers and
+  2m36s at 64; at 300 clusters and 4 workers the forming wait alone tells:
+  3m13s at 10s against 2m57s at 2s. With Pods answering at once, 300 clusters
+  are Ready in 38s.
+
+  With the Secret and Certificate watches (ADR 0022), which wake a pass as
+  cert-manager issues instead of at its next requeue:
+
+  | clusters × 3 | Pods answer after | workers | all Ready | median cluster | mean pass | passes that errored |
+  |---|---|---|---|---|---|---|
+  | 300 | at once | 16 | **23s** (was 38s) | 20s | 75ms | 0 |
+  | 300 | 10s | 16 | **1m03s** (was 1m19s) | 1m01s | 130ms | 0 |
+  | 1000 | 10s | 4 | 1m46s (was 2m01s) | 1m37s | 33ms | 0 |
+  | 1000 | 10s | 8 | 1m34s (was 1m40s) | 1m25s | 53ms | 0 |
+  | 1000 | 10s | 16 | **1m26s** (was 1m37s) | 1m19s | 75ms | 0 |
+  | 1000 | 10s | 64 | 2m15s (was 1m31s) | 2m08s | 325ms | 46 |
+  | 1000 | 30s | 16 | 2m48s (was 2m58s) | 2m40s | 82ms | 0 |
+
+  Sixteen stays the default. The watches make the load come in bursts — as
+  many passes wake as Secrets are issued — and worker count is what turns a
+  burst into concurrent writes: at 32 and 64 workers the envtest control
+  plane of the run saturates first (passes time out, watches drop), and 64
+  is slower than 16. The stand-in issues everything at once, in burstier
+  fashion than cert-manager (5 workers by default), and etcd answers in
+  process: a real storm adds cert-manager's own issuance and the start of
+  etcd itself.
+
+  Pacing the starts of passes (`--max-reconciles-per-second`, ADR 0023)
+  takes the failures at 32 workers away but buys no speed, and 64 workers
+  stay unreliable; 1000 clusters, Pods answering after 10s:
+
+  | workers | starts a second | all Ready | cluster passes | mean pass | in flight | outcome |
+  |---|---|---|---|---|---|---|
+  | 16 | unpaced | 1m26s | 186/s | 75ms | 14 | clean |
+  | 16 | 300 | 1m34s | 165/s | 72ms | 12 | clean, 10% slower |
+  | 32 | 190 | 1m55s | 147/s | 102ms | 15 | clean |
+  | 32 | 300 | 1m32s, 1m33s | 180/s | 119ms | 21 | clean, twice |
+  | 32 | 400 | 1m43s | 167/s | 156ms | 26 | clean |
+  | 64 | 400 | 3m53s | 86/s | 668ms | 58 | a pass errored |
+  | 64 | 400 | 1m28s | 216/s | 214ms | 46 | clean |
+  | 64 | 800 | 1m23s | 228/s | 216ms | 49 | clean |
+  | 64 | 800 | 459 of 1000 | — | — | — | API server timed out |
+
+  Throughput follows the passes in flight, not the workers: 14 in flight
+  make 186 passes a second, 21 make 180, 46 to 49 make 216 to 228 with a
+  pass three times as long, and two of the four runs at 64 workers failed.
 - **Knobs.**
   - `--max-concurrent-reconciles`: how many objects each of the three
-    controllers reconciles at once (default 4). One object always serializes
+    controllers reconciles at once (default 16). One object always serializes
     its own passes.
+  - `--forming-protocol-timeout`: how long a pass over a cluster etcd has
+    never answered waits for its member list (default 2s); every other pass
+    gets 10s. The seed Pod of such a cluster is still starting, so the wait
+    is spent on a member that is not there and holds a worker of the cluster
+    controller; the Pod turning Running wakes the next pass.
+  - `--max-reconciles-per-second`: how many passes a second each of the
+    three controllers may start, however many of its objects are waiting
+    (default 0, no limit). The queue of a controller spaces the starts of
+    its passes instead of letting every worker take an item at once, which
+    bounds what a burst of events asks of the API server; a backlog of N
+    objects is first looked at N / rate seconds after it was queued. It is
+    not a throughput knob: measured, it does not make more than 16 workers
+    useful (ADR 0023).
   - `--settled-requeue`: how long a settled cluster waits for its next pass
     (default 30s, at least 1s). The default stays 30s because the pass is the
     NOSPACE / CORRUPT alarm probe (etcd has no alarm push) and the bound on
@@ -245,13 +333,15 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   cluster about 281KiB (one connection per endpoint under clientv3's round
   robin, 9 goroutines); the 4000 of 1000 clusters come to about 567MiB. The
   probes of the members run in parallel, 3s for the status of each and 3s
-  for its alarms. A pass whose live `MemberList`
+  for its alarms. A cluster etcd has never answered waits 2s for its
+  `MemberList` instead of 10s (`--forming-protocol-timeout`): its seed Pod is
+  still starting. A pass whose live `MemberList`
   did not come back backs off 5s → 10s → … → 2m, a paused pass or a cluster
   still forming included, and the next pass `MemberList` answers resets it;
   a cluster with a member that does not answer but a live `MemberList`
   keeps the 5s requeue, and each of its passes holds a worker for the 3s
   that member's status is waited for (its alarms, when it answered, have 3s
-  more): with 4 workers about seven such clusters occupy the cluster
+  more): with 16 workers about 28 such clusters occupy the cluster
   controller, so raise `--max-concurrent-reconciles` when a node loss can
   leave more members than that unanswered.
 - **What still grows with the fleet.** A pass costs the same whatever shares
@@ -273,7 +363,7 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   limit of 2. The requests reserve what about 400 clusters need (512Mi,
   250m CPU) so a small cluster can schedule both replicas; a fleet near the
   target raises them to its expected usage (1Gi, 1 CPU). It passes
-  `-max-concurrent-reconciles=4` and `-warm-standby`, and leaves the pool at
+  `-max-concurrent-reconciles=16` and `-warm-standby`, and leaves the pool at
   its default cap (`--max-etcd-clients`). A smaller fleet can lower the
   requests and the limits.
 - **What to watch.** `etcd_operator_client_pool_entries` near
@@ -297,6 +387,7 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
 ```sh
 make test          # envtest + unit + protocol tests
 make scale         # capacity of a settled fleet (-tags scale, not in make test)
+make create        # creating CREATE_CLUSTERS clusters at once (same tag)
 make lint vet fmt
 make manifests     # regenerate deepcopy, CRDs, RBAC
 make images        # operator image
@@ -337,8 +428,10 @@ take one of three ways:
   every object of the kind in the watched namespaces; the first read of a
   Secret, a Certificate and an Issuer each pays that list, and from then on
   every Secret of those namespaces sits in the host's memory, not only the
-  operator's. It converges and the settled pass of a cluster that builds
-  its own CA makes no request, but it is the caching the Direct way avoids.
+  operator's — and the controllers watch the Secrets and Certificates
+  through those informers. It converges and the settled pass of a cluster
+  that builds its own CA makes no request, but it is the caching the Direct
+  way avoids.
   The user-owned PKI is not affected: it is read through the manager's API
   reader (`directReader()`) either way.
 
@@ -356,7 +449,7 @@ warm standby is the host's to choose: controller-runtime's manager option
 knobs of the [Scale and cost](#scale-and-cost) section are
 `controller.Options` fields with the same defaults as the flags:
 `MaxConcurrentReconciles`, `ReconciliationTimeout`, `SettledRequeue`,
-`MaxEtcdClients`.
+`FormingProtocolTimeout`, `MaxEtcdClients`.
 
 `kcm` imports `github.com/crochee/etcd-operator/api/v1alpha1` and
 `github.com/crochee/etcd-operator/controller`, registers the scheme and calls

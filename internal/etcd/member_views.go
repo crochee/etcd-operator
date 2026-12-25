@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -44,6 +45,10 @@ type membership struct {
 	// endpoints is the client URLs of the non-terminating members of the
 	// last observation, what a protocol removal dials.
 	endpoints []string
+	// formingTimeout is how long the member list is waited for while the
+	// status knows no member, that is, while etcd has never answered this
+	// cluster; zero keeps the whole protocolTimeout.
+	formingTimeout time.Duration
 }
 
 // newMembership returns the membership of cluster over its members and the
@@ -272,7 +277,11 @@ func (m *membership) refresh(ctx context.Context, dial DialFunc, identity Identi
 // not. It returns the alarms the members raised: none when the list did not
 // answer, since nothing is remediated without a quorum.
 func (m *membership) observe(ctx context.Context, protocol Protocol, dial DialFunc, identity Identity) []Alarm {
-	protocolCtx, cancel := context.WithTimeout(ctx, protocolTimeout)
+	timeout := protocolTimeout
+	if len(m.status) == 0 && m.formingTimeout > 0 {
+		timeout = m.formingTimeout
+	}
+	protocolCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	listed, clusterID, err := protocol.Members(protocolCtx)
 	var alarms []Alarm
