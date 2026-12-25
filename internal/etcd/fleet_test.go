@@ -465,16 +465,17 @@ func fleetCacheOptions(t *testing.T, namespace string) cache.Options {
 	return opts
 }
 
-// startManagerWithCache runs a manager on cfg with cacheOptions until the
-// test ends, with the controllers register adds to it, and returns once the
-// cache is synced and every kind of fleetKinds has its synced informer. The
-// controllers start their sources after it. A source that is still waiting
-// for its informer when the test ends reports the cancellation as a failure
-// to get it, and its WaitForSync may return that failure instead of ending:
-// an informer already synced leaves a source the milliseconds between its
-// start and the sync of its handler, instead of the time a list takes.
-func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Options,
-	register func(ctrl.Manager) error) ctrl.Manager {
+// startManagerUntil runs a manager on cfg with cacheOptions until ctx is done,
+// with the controllers register adds to it, and returns the manager and what
+// its Start ended with, once it did. It returns once the cache is synced and
+// every kind of fleetKinds has its synced informer. The controllers start
+// their sources after it. A source that is still waiting for its informer
+// when ctx ends reports the cancellation as a failure to get it, and its
+// WaitForSync may return that failure instead of ending: an informer already
+// synced leaves a source the milliseconds between its start and the sync of
+// its handler, instead of the time a list takes.
+func startManagerUntil(t *testing.T, ctx context.Context, cfg *rest.Config, cacheOptions cache.Options,
+	register func(ctrl.Manager) error) (ctrl.Manager, <-chan error) {
 	t.Helper()
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  etcdScheme,
@@ -483,6 +484,10 @@ func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Op
 		// The managers of this package register controllers of the same names;
 		// a unique controller name only keeps the metrics of one apart.
 		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+		// The runnables of the manager start on the base context, cut off
+		// from cancellation: the manager stops them itself. The values of
+		// ctx reach them through it, a logger for a test to read back.
+		BaseContext: func() context.Context { return context.WithoutCancel(ctx) },
 	})
 	if err != nil {
 		t.Fatalf("creating the manager: %v", err)
@@ -491,22 +496,31 @@ func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Op
 		t.Fatalf("registering the controllers: %v", err)
 	}
 	stopped := make(chan error, 1)
-	go func() { stopped <- mgr.Start(t.Context()) }()
-	t.Cleanup(func() {
-		if err := <-stopped; err != nil {
-			t.Errorf("stopping the manager: %v", err)
-		}
-	})
-	if !mgr.GetCache().WaitForCacheSync(t.Context()) {
+	go func() { stopped <- mgr.Start(ctx) }()
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
 		t.Fatal("the cache of the manager did not sync")
 	}
 	// WaitForCacheSync covers the informers that exist by then; the sources
 	// of the controllers are still creating theirs. Getting each kind's
 	// informer creates it and returns once it is synced.
 	for _, kind := range fleetKinds {
-		if _, err := mgr.GetCache().GetInformer(t.Context(), kind); err != nil {
+		if _, err := mgr.GetCache().GetInformer(ctx, kind); err != nil {
 			t.Fatalf("syncing the informer of %T: %v", kind, err)
 		}
 	}
+	return mgr, stopped
+}
+
+// startManagerWithCache runs a manager as startManagerUntil does until the
+// test ends; the test fails when its Start ends with an error.
+func startManagerWithCache(t *testing.T, cfg *rest.Config, cacheOptions cache.Options,
+	register func(ctrl.Manager) error) ctrl.Manager {
+	t.Helper()
+	mgr, stopped := startManagerUntil(t, t.Context(), cfg, cacheOptions, register)
+	t.Cleanup(func() {
+		if err := <-stopped; err != nil {
+			t.Errorf("stopping the manager: %v", err)
+		}
+	})
 	return mgr
 }

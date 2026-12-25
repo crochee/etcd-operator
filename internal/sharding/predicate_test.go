@@ -6,7 +6,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -17,8 +16,8 @@ import (
 // shard is a Sharding that computed its ring once, for the replica self over
 // members: what Setup hands back once the manager runs, built without one.
 func shard(self string, members ...string) *Sharding {
-	s := &Sharding{cfg: Config{}.withRingDefaults()}
-	s.ring.Store(newRing(self, members, s.cfg))
+	s := &Sharding{}
+	s.ring.Store(newRing(self, members))
 	s.ready.Store(true)
 	return s
 }
@@ -68,7 +67,7 @@ func passes(filter predicate.Predicate, object client.Object) map[string]bool {
 func TestThePredicatePassesTheEventsOfTheKeysAReplicaOwns(t *testing.T) {
 	members := []string{"etcd-operator-a", "etcd-operator-b"}
 	a, b := shard("etcd-operator-a", members...), shard("etcd-operator-b", members...)
-	filter := a.Predicate(Key)
+	filter := a.Predicate()
 	var mine, theirs int
 	for _, key := range shardKeys(200) {
 		object := labelled(key)
@@ -99,7 +98,7 @@ func TestThePredicateJudgesAnUpdateByTheObjectAsItIsNow(t *testing.T) {
 	members := []string{"etcd-operator-a", "etcd-operator-b"}
 	a, b := shard("etcd-operator-a", members...), shard("etcd-operator-b", members...)
 	mine, theirs := split(t, a, b)
-	filter := a.Predicate(Key)
+	filter := a.Predicate()
 	if filter.Update(event.UpdateEvent{ObjectOld: labelled(mine), ObjectNew: labelled(theirs)}) {
 		t.Error("an update that moves the object to another replica's shard should not pass")
 	}
@@ -108,25 +107,39 @@ func TestThePredicateJudgesAnUpdateByTheObjectAsItIsNow(t *testing.T) {
 	}
 }
 
-// TestThePredicateDecidesOnTheKeyItIsGiven: a source whose requests are
-// placed under another key than the object it watches — the EtcdSnapshot
-// under its own name, though the backup schedule labels it with its
-// cluster — hands the filter the key of the request. The filter asks the
-// function it was given and never Key.
-func TestThePredicateDecidesOnTheKeyItIsGiven(t *testing.T) {
+// TestThePredicateFollowsTheKeyOfTheObject: over a ring of two replicas,
+// the filter of the one whose shard key is the object's lets the events of
+// the object through, of every kind of object of the key table — an
+// EtcdCluster another controller owns, one labelled with the cluster of
+// another, a snapshot with a name too long for its Job and that Job — and
+// the filter of the other lets none of them through. The key of each is the
+// table's, which is also the key of the request it enqueues: a filter that
+// placed an object under another key than its pass is admitted under would
+// hand its request to a replica that refuses it and keep it from the one
+// that owns it.
+func TestThePredicateFollowsTheKeyOfTheObject(t *testing.T) {
 	members := []string{"etcd-operator-a", "etcd-operator-b"}
 	a, b := shard("etcd-operator-a", members...), shard("etcd-operator-b", members...)
-	mine, theirs := split(t, a, b)
-	under := func(key string) func(client.Object) string {
-		return func(client.Object) string { return key }
-	}
-	// An object that Key places on this replica's shard.
-	object := labelled(mine)
-	if a.Predicate(under(theirs)).Create(event.CreateEvent{Object: object}) {
-		t.Errorf("an event whose request is placed on another replica's shard (%s) should not pass", theirs)
-	}
-	if !a.Predicate(under(mine)).Create(event.CreateEvent{Object: object}) {
-		t.Errorf("an event whose request is placed on this replica's shard (%s) should pass", mine)
+	for _, tt := range keyTable {
+		t.Run(tt.name, func(t *testing.T) {
+			owner, other := a, b
+			if !owner.Owns(tt.want) {
+				owner, other = b, a
+			}
+			if !owner.Owns(tt.want) || other.Owns(tt.want) {
+				t.Fatalf("the key %s is owned by both replicas or by neither", tt.want)
+			}
+			for kind, got := range passes(owner.Predicate(), tt.obj) {
+				if !got {
+					t.Errorf("the %s of an object whose shard key is %s should pass the filter of the replica that owns the key", kind, tt.want)
+				}
+			}
+			for kind, got := range passes(other.Predicate(), tt.obj) {
+				if got {
+					t.Errorf("the %s of an object whose shard key is %s should not pass the filter of the replica that does not own the key", kind, tt.want)
+				}
+			}
+		})
 	}
 }
 
@@ -137,27 +150,9 @@ func TestNothingPassesBeforeTheRingWasComputed(t *testing.T) {
 	if fresh.Ready() {
 		t.Fatal("a Sharding no manager started reports Ready")
 	}
-	for kind, got := range passes(fresh.Predicate(Key), labelled("team-1/db")) {
+	for kind, got := range passes(fresh.Predicate(), labelled("team-1/db")) {
 		if got {
 			t.Errorf("the %s should pass nothing before the ring was computed", kind)
-		}
-	}
-}
-
-// TestRequestKeyIsTheKeyOfTheObjectItNames: the key of a request is that of
-// the object it names when the object is placed under its own name, as an
-// EtcdCluster and an EtcdSnapshot are.
-func TestRequestKeyIsTheKeyOfTheObjectItNames(t *testing.T) {
-	req := ctrl.Request{NamespacedName: client.ObjectKey{Namespace: "team-1", Name: "db"}}
-	if got := RequestKey(req); got != "team-1/db" {
-		t.Errorf("RequestKey = %q, want %q", got, "team-1/db")
-	}
-	for _, object := range []client.Object{
-		&etcdv1alpha1.EtcdCluster{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}},
-		&etcdv1alpha1.EtcdSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: req.Namespace, Name: req.Name}},
-	} {
-		if got, want := RequestKey(req), Key(object); got != want {
-			t.Errorf("the key of a request for %T = %q, want the key of the object %q", object, got, want)
 		}
 	}
 }

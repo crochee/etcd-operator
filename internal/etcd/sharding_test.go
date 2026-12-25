@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -13,6 +15,9 @@ import (
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	zaplog "go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -20,6 +25,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -28,10 +34,11 @@ import (
 	"k8s.io/client-go/transport"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/config"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
@@ -451,6 +458,78 @@ func TestOneReplicaReconcilesACluster(t *testing.T) {
 	})
 }
 
+// An EtcdCluster is its own shard whatever it carries: one a controller owns
+// — a kcm Cluster, say — and one carrying the cluster label of another are
+// passed over by the replica whose shard their name is, and by the other
+// never. Their events used to be filtered out by that replica, which placed
+// the object under the owner's or the label's shard, and enqueued for the
+// other, which refused them at the entry of its pass: nobody passed over
+// them.
+func TestAClusterIsReconciledByTheReplicaThatOwnsItsNameWhateverItCarries(t *testing.T) {
+	const candidates = 32
+	c := newClient(t, nil)
+	namespace := newNamespace(t, c)
+	leaseNamespace := newNamespace(t, c)
+	s := newStorm(t, c, namespace, candidates, 0)
+	runWorld(t, s)
+
+	const a, b = "etcd-operator-a", "etcd-operator-b"
+	first := startReplica(t, namespace, sharding.Config{PodName: a, LeaseNamespace: leaseNamespace}, s.dial)
+	second := startReplica(t, namespace, sharding.Config{PodName: b, LeaseNamespace: leaseNamespace}, s.dial, a, b)
+	awaitRing(t, first.shard, a, b)
+
+	// For each replica, two clusters its shard holds by name: the first owned
+	// by a controller and the second labelled with the cluster of another,
+	// each placed on the other replica's shard by what it carries. The owner
+	// is a ConfigMap the API server gave a UID.
+	clusters := map[string]*replica{}
+	placed := map[string]string{}
+	ctx := t.Context()
+	for _, r := range []*replica{first, second} {
+		other := r.other(first, second)
+		mine, _ := splitNames(t, "c", r.ownsIn(namespace), 2)
+		foreign, _ := splitNames(t, "x", other.ownsIn(namespace), 2)
+		owner := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: foreign[0], Namespace: namespace}}
+		if err := c.Create(ctx, owner); err != nil {
+			t.Fatalf("creating the ConfigMap %s: %v", owner.Name, err)
+		}
+		// Both are created carrying what places them on the other's shard,
+		// so that no event of theirs reaches their owner before the fix.
+		owned := newClusterUnstructured(t, namespace, mine[0], fmt.Sprintf(`{"version": %q, "replicas": 1}`, stormEtcdVersion))
+		owned.SetOwnerReferences([]metav1.OwnerReference{{
+			APIVersion: "v1", Kind: "ConfigMap", Name: owner.Name, UID: owner.UID, Controller: ptr.To(true)}})
+		labelled := newClusterUnstructured(t, namespace, mine[1], fmt.Sprintf(`{"version": %q, "replicas": 1}`, stormEtcdVersion))
+		labelled.SetLabels(map[string]string{etcdv1alpha1.EtcdClusterLabel: foreign[1]})
+		for _, cluster := range []*unstructured.Unstructured{owned, labelled} {
+			clusters[cluster.GetName()] = r
+			if err := c.Create(ctx, cluster); err != nil {
+				t.Fatalf("creating EtcdCluster %s: %v", cluster.GetName(), err)
+			}
+		}
+		placed[mine[0]], placed[mine[1]] = owner.Name, foreign[1]
+	}
+	for name, by := range placed {
+		// What the cluster carries names a shard that is not its owner's:
+		// before, that was the shard its events were filtered by.
+		if clusters[name].owns(namespace, by) {
+			t.Fatalf("test bug: %s, which EtcdCluster %s is placed under, is on the shard of its owner %s", by, name, clusters[name].pod)
+		}
+	}
+
+	awaitReady(t, c, namespace, slices.Sorted(maps.Keys(clusters)))
+	for _, name := range slices.Sorted(maps.Keys(clusters)) {
+		owner, other := clusters[name], clusters[name].other(first, second)
+		if owner.dialled(name) == 0 || owner.wroteAbout(name) == 0 {
+			t.Errorf("%s owns EtcdCluster %s by its name and left %d dials and %d writes on it, want some",
+				owner.pod, name, owner.dialled(name), owner.wroteAbout(name))
+		}
+		if other.dialled(name) != 0 || other.wroteAbout(name) != 0 || other.eventsAbout(name) != 0 {
+			t.Errorf("%s does not own EtcdCluster %s by its name and still left %d dials, %d writes and %d events on it",
+				other.pod, name, other.dialled(name), other.wroteAbout(name), other.eventsAbout(name))
+		}
+	}
+}
+
 // takeoverClusters is how many settled clusters the takeover tests build
 // before any replica starts: enough that every ring of two or three replicas
 // hands each of them some.
@@ -771,6 +850,200 @@ func TestAManualMemberAndASnapshotFollowTheirShardThroughAMove(t *testing.T) {
 	}
 }
 
+// A shard takeover logs one line — the members of the ring and what it handed
+// over of each kind — and counts the same: the gauge of the ring members and
+// the gauges of what this replica owns of each kind read what the takeover
+// found. Alone in its ring the replica owns everything; a Lease nobody
+// renews puts a second replica in the ring, and it owns a share; the Lease
+// gone, everything is its again. The counters add up what the takeovers
+// handed over. The metrics are the process's, so the test runs alone.
+func TestAShardTakeoverLogsWhatItHandedOverAndTheGaugesSayWhatTheReplicaOwns(t *testing.T) {
+	const me, other = "etcd-operator-me", "etcd-operator-other"
+	f := newFleet(t, takeoverClusters, 1)
+	c := f.client
+	leaseNamespace := newNamespace(t, c)
+	// Four snapshots, as the backup schedule leaves them: one member answers
+	// per cluster, so a member is placed with its cluster.
+	const snapshots = 4
+	for i := range snapshots {
+		name := fmt.Sprintf("snap%d", i)
+		if err := c.Create(t.Context(), &etcdv1alpha1.EtcdSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.namespace},
+			Spec: etcdv1alpha1.EtcdSnapshotSpec{
+				Cluster: "c0", Member: "c0-0", Destination: s3Destination("backups", "etcd/"+name+".db")},
+		}); err != nil {
+			t.Fatalf("creating EtcdSnapshot %s: %v", name, err)
+		}
+	}
+	// The counters are the process's: what earlier tests handed over is
+	// left out of what this one reads.
+	before := handedOver(t)
+	lone := startReplica(t, f.namespace, sharding.Config{PodName: me, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"}, f.dial, me)
+
+	everything := map[string]int{"EtcdCluster": takeoverClusters, "EtcdMember": takeoverClusters, "EtcdSnapshot": snapshots}
+	if handed := awaitTakeover(t, lone, me); !maps.Equal(handed, everything) {
+		t.Errorf("alone in the ring the takeover handed over %v, want %v", handed, everything)
+	}
+	if members, owned := shardGauges(t); members != 1 || !maps.Equal(owned, everything) {
+		t.Errorf("alone in the ring the gauges read %v members and %v owned, want 1 and %v", members, owned, everything)
+	}
+
+	// A second replica comes into the ring by its Lease alone: nobody
+	// renews it, and it is good for an hour.
+	foreign := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: "shard-" + other, Namespace: leaseNamespace,
+			Labels: map[string]string{sharding.LeaseLabel: "true"}},
+		Spec: coordinationv1.LeaseSpec{
+			HolderIdentity: ptr.To(other), LeaseDurationSeconds: ptr.To[int32](3600), RenewTime: ptr.To(metav1.NowMicro())},
+	}
+	if err := c.Create(t.Context(), foreign); err != nil {
+		t.Fatalf("creating the Lease of %s: %v", other, err)
+	}
+	awaitRing(t, lone.shard, me, other)
+	share := map[string]int{"EtcdCluster": len(f.clustersOf(lone)), "EtcdSnapshot": 0}
+	share["EtcdMember"] = share["EtcdCluster"]
+	for i := range snapshots {
+		if lone.owns(f.namespace, fmt.Sprintf("snap%d", i)) {
+			share["EtcdSnapshot"]++
+		}
+	}
+	if share["EtcdCluster"] == 0 || share["EtcdCluster"] == takeoverClusters {
+		t.Fatalf("with %s in the ring the replica owns %d of %d clusters: the gauges cannot show a share", other, share["EtcdCluster"], takeoverClusters)
+	}
+	if handed := awaitTakeover(t, lone, me, other); !maps.Equal(handed, share) {
+		t.Errorf("with %s in the ring the takeover handed over %v, want %v", other, handed, share)
+	}
+	if members, owned := shardGauges(t); members != 2 || !maps.Equal(owned, share) {
+		t.Errorf("with %s in the ring the gauges read %v members and %v owned, want 2 and %v", other, members, owned, share)
+	}
+
+	// The Lease is gone: the ring loses the replica at once, and everything
+	// is the replica's again.
+	if err := c.Delete(t.Context(), foreign); err != nil {
+		t.Fatalf("deleting the Lease of %s: %v", other, err)
+	}
+	awaitRing(t, lone.shard, me)
+	if handed := awaitTakeover(t, lone, me); !maps.Equal(handed, everything) {
+		t.Errorf("back to one replica the takeover handed over %v, want %v", handed, everything)
+	}
+	if members, owned := shardGauges(t); members != 1 || !maps.Equal(owned, everything) {
+		t.Errorf("back to one replica the gauges read %v members and %v owned, want 1 and %v", members, owned, everything)
+	}
+	for _, kind := range takeoverKinds {
+		if handed := handedOver(t)[kind] - before[kind]; handed != float64(2*everything[kind]+share[kind]) {
+			t.Errorf("the takeovers handed over %v %ss in all, want %v", handed, kind, 2*everything[kind]+share[kind])
+		}
+	}
+}
+
+// takeoverKinds are the kinds the takeover hands over, as its metric label
+// names them.
+var takeoverKinds = []string{"EtcdCluster", "EtcdMember", "EtcdSnapshot"}
+
+// awaitTakeover waits until the last takeover the replica logged is one of
+// the ring of members, and returns what it says it handed over, by kind.
+func awaitTakeover(t *testing.T, r *replica, members ...string) map[string]int {
+	t.Helper()
+	var last takeoverLine
+	if err := wait.PollUntilContextTimeout(t.Context(), 20*time.Millisecond, barrierTimeout, true,
+		func(context.Context) (bool, error) {
+			var ok bool
+			if last, ok = lastTakeover(r); !ok || !slices.Equal(last.members, members) {
+				return false, nil
+			}
+			return true, nil
+		}); err != nil {
+		lines := r.logs.FilterMessage("the shard takeover").All()
+		t.Fatalf("%s logged %d takeovers, none last of the ring %v: %v", r.pod, len(lines), members, err)
+	}
+	return last.handed
+}
+
+// takeoverLine is what the log line of one shard takeover says: the members
+// of the ring, and what the takeover handed over, by kind.
+type takeoverLine struct {
+	members []string
+	handed  map[string]int
+}
+
+// lastTakeover returns the last takeover the replica logged, and false when
+// it logged none.
+func lastTakeover(r *replica) (takeoverLine, bool) {
+	lines := r.logs.FilterMessage("the shard takeover").All()
+	if len(lines) == 0 {
+		return takeoverLine{}, false
+	}
+	encoded := zapcore.NewMapObjectEncoder()
+	for _, field := range lines[len(lines)-1].Context {
+		field.AddTo(encoded)
+	}
+	line := takeoverLine{handed: map[string]int{}}
+	for _, member := range encoded.Fields["members"].([]any) {
+		line.members = append(line.members, member.(string))
+	}
+	for _, kind := range takeoverKinds {
+		count, _ := strconv.Atoi(fmt.Sprint(encoded.Fields[strings.ToLower(kind)+"s"]))
+		line.handed[kind] = count
+	}
+	return line, true
+}
+
+// shardGauges reads the gauges of the sharding off the registry of the
+// process: how many members the ring holds, and what this replica owns of
+// each kind, by kind. Both count objects, so both read whole.
+func shardGauges(t *testing.T) (members int, owned map[string]int) {
+	t.Helper()
+	owned = map[string]int{}
+	for name, byKind := range readShardMetrics(t) {
+		switch name {
+		case "etcd_operator_shard_ring_members":
+			for _, value := range byKind {
+				members = int(value)
+			}
+		case "etcd_operator_shard_owned_objects":
+			for kind, value := range byKind {
+				owned[kind] = int(value)
+			}
+		}
+	}
+	return members, owned
+}
+
+// handedOver reads the counter of what the shard takeovers of the process
+// handed over, by kind.
+func handedOver(t *testing.T) map[string]float64 {
+	t.Helper()
+	return readShardMetrics(t)["etcd_operator_shard_takeover_objects_total"]
+}
+
+// readShardMetrics reads the sharding metrics of the process off the
+// registry of the manager, by name and label.
+func readShardMetrics(t *testing.T) map[string]map[string]float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	read := map[string]map[string]float64{}
+	for _, family := range families {
+		name := family.GetName()
+		if name != "etcd_operator_shard_ring_members" && name != "etcd_operator_shard_owned_objects" &&
+			name != "etcd_operator_shard_takeover_objects_total" {
+			continue
+		}
+		byKind := map[string]float64{}
+		for _, metric := range family.GetMetric() {
+			kind := ""
+			for _, label := range metric.GetLabel() {
+				kind = label.GetValue()
+			}
+			byKind[kind] += metric.GetCounter().GetValue() + metric.GetGauge().GetValue()
+		}
+		read[name] = byKind
+	}
+	return read
+}
+
 // A replica that starts over objects that are there already is handed them
 // by its first ring. The events of the initial lists of its controllers come
 // before the ring was computed, and are dropped as every event is until
@@ -919,6 +1192,9 @@ type replica struct {
 	dials   *clusterDials
 	events  *replicaRecorder
 	writes  *objectWrites
+	// logs holds what the runnables of its manager logged, for a test that
+	// reads a line of it back.
+	logs *observer.ObservedLogs
 	// stop ends the replica gracefully and returns what its manager ended
 	// with; the test ends the replica so when it did not.
 	stop func() error
@@ -949,7 +1225,14 @@ func startReplicaOn(t *testing.T, cfg *rest.Config, namespace string, shard shar
 	t.Helper()
 	r := &replica{pod: shard.PodName, dials: &clusterDials{inner: dial}, events: newReplicaRecorder(t.Context()), writes: &objectWrites{}}
 	ctx, cancel := context.WithCancel(t.Context())
-	done := startManagerUntil(t, ctx, cfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+	// What the runnables of the replica's manager log goes to stderr as
+	// before and to the observer: they log through the context the manager
+	// starts them with, which carries what the context here does.
+	observed, logs := observer.New(zapcore.InfoLevel)
+	r.logs = logs
+	ctx = logf.IntoContext(ctx, zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true),
+		zap.RawZapOpts(zaplog.WrapCore(func(core zapcore.Core) zapcore.Core { return zapcore.NewTee(core, observed) }))))
+	_, done := startManagerUntil(t, ctx, cfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
 		registered := &runnablesOf{Manager: mgr}
 		r.options = Options{
 			Client: r.writes.client(mgr.GetClient()), Scheme: etcdScheme, Recorder: r.events, Dial: r.dials.dial,
@@ -985,42 +1268,6 @@ func startReplicaOn(t *testing.T, cfg *rest.Config, namespace string, shard shar
 	})
 	awaitRing(t, r.shard, members...)
 	return r
-}
-
-// startManagerUntil is startManagerWithCache with the manager running until
-// ctx is done rather than until the test ends: a test that stops a replica
-// while it goes on needs the two apart. It returns what the manager ended
-// with, once it did.
-func startManagerUntil(t *testing.T, ctx context.Context, cfg *rest.Config, cacheOptions cache.Options,
-	register func(ctrl.Manager) error) <-chan error {
-	t.Helper()
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:  etcdScheme,
-		Metrics: metricsserver.Options{BindAddress: "0"},
-		Cache:   cacheOptions,
-		// The managers of this package register controllers of the same names;
-		// a unique controller name only keeps the metrics of one apart.
-		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
-	})
-	if err != nil {
-		t.Fatalf("creating the manager: %v", err)
-	}
-	if err := register(mgr); err != nil {
-		t.Fatalf("registering the controllers: %v", err)
-	}
-	done := make(chan error, 1)
-	go func() { done <- mgr.Start(ctx) }()
-	if !mgr.GetCache().WaitForCacheSync(ctx) {
-		t.Fatal("the cache of the manager did not sync")
-	}
-	// The sources of the controllers create their informers after this;
-	// getting each kind's informer creates it and returns once it is synced.
-	for _, kind := range fleetKinds {
-		if _, err := mgr.GetCache().GetInformer(ctx, kind); err != nil {
-			t.Fatalf("syncing the informer of %T: %v", kind, err)
-		}
-	}
-	return done
 }
 
 // settledEverySecond is the tune of a replica whose settled clusters come
@@ -1416,6 +1663,14 @@ func seeNoPass(t *testing.T, before reconcileCounts, within time.Duration) {
 		}); err == nil {
 		t.Errorf("a pass was started over objects the replica does not own: %v", readReconcileCounts(t).since(before))
 	}
+}
+
+// other returns the one of a and b that is not r.
+func (r *replica) other(a, b *replica) *replica {
+	if r == a {
+		return b
+	}
+	return a
 }
 
 // awaitReady waits until every EtcdCluster of the names is Ready, and fails

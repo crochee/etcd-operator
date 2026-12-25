@@ -1,4 +1,4 @@
-package etcd
+package testguard
 
 import (
 	"context"
@@ -12,30 +12,21 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 )
 
-// A test that panics aborts this process before TestMain can stop the
-// control plane envtest started: the API server and etcd of the package
-// would keep running, holding their ports and a third of a gigabyte. The
-// guard is a copy of this binary that waits for the process that started it
-// to die (the end of its standard input, which that process holds open) and
-// then kills exactly the processes it was told of, and only while each still
-// runs the command it was told of. These are its rules, on processes of the
-// test itself.
+// The rules of the guard, on processes of the test itself: it kills exactly
+// the processes it was told of, only while each still runs the command it was
+// told of, and only once the process that started it is gone.
 
-// TestTheGuardKillsOnlyWhatItWasToldTo kills one of two sleepers and leaves
-// the other: the guard is told of the first by the command line it runs, and
-// of the second by a command line it does not run, as a process that took
-// over a pid of a control plane that is gone would.
 func TestTheGuardKillsOnlyWhatItWasToldTo(t *testing.T) {
 	victim, bystander := startSleeper(t, "300"), startSleeper(t, "301")
 	told := commandLineOf(t, victim.Cmd)
 
-	if !killGuarded(guardTarget{Pid: victim.Process.Pid, Command: told}) {
+	if !kill(target{Pid: victim.Process.Pid, Command: told}) {
 		t.Fatalf("the guard did not kill the process %d running %q", victim.Process.Pid, told)
 	}
 	if !victim.gone(5 * time.Second) {
 		t.Errorf("the process the guard was told of still runs")
 	}
-	if killGuarded(guardTarget{Pid: bystander.Process.Pid, Command: "sleep 999"}) {
+	if kill(target{Pid: bystander.Process.Pid, Command: "sleep 999"}) {
 		t.Errorf("the guard killed the process %d, which runs %q and not what it was told of",
 			bystander.Process.Pid, commandLineOf(t, bystander.Cmd))
 	}
@@ -43,7 +34,7 @@ func TestTheGuardKillsOnlyWhatItWasToldTo(t *testing.T) {
 		t.Errorf("the process the guard was not told of is gone")
 	}
 	// A pid nothing runs is nothing to kill.
-	if killGuarded(guardTarget{Pid: victim.Process.Pid, Command: told}) {
+	if kill(target{Pid: victim.Process.Pid, Command: told}) {
 		t.Errorf("the guard reported killing a process that is gone")
 	}
 }
@@ -53,7 +44,7 @@ func TestTheGuardKillsOnlyWhatItWasToldTo(t *testing.T) {
 // input ends.
 func TestTheGuardActsWhenItsStandardInputEnds(t *testing.T) {
 	victim := startSleeper(t, "300")
-	spec, err := json.Marshal([]guardTarget{{Pid: victim.Process.Pid, Command: commandLineOf(t, victim.Cmd)}})
+	spec, err := json.Marshal([]target{{Pid: victim.Process.Pid, Command: commandLineOf(t, victim.Cmd)}})
 	if err != nil {
 		t.Fatalf("encoding what the guard is told of: %v", err)
 	}
@@ -62,7 +53,7 @@ func TestTheGuardActsWhenItsStandardInputEnds(t *testing.T) {
 		t.Fatalf("opening the input of the guard: %v", err)
 	}
 	ended := make(chan int, 1)
-	go func() { ended <- runGuard(reader, string(spec)) }()
+	go func() { ended <- run(reader, string(spec)) }()
 
 	select {
 	case code := <-ended:
@@ -88,10 +79,10 @@ func TestTheGuardActsWhenItsStandardInputEnds(t *testing.T) {
 	}
 }
 
-// TestControlPlaneTargetsAreTheAPIServerAndEtcdAmongTheChildren is what the
-// guard is told of: the children of this process that run the API server or
-// the etcd of the assets, and nothing else this process started.
-func TestControlPlaneTargetsAreTheAPIServerAndEtcdAmongTheChildren(t *testing.T) {
+// TestTheGuardIsToldOfTheAPIServerAndEtcdAmongTheChildren is what the guard
+// is told of: the children of this process that run the API server or the
+// etcd of the assets, and nothing else this process started.
+func TestTheGuardIsToldOfTheAPIServerAndEtcdAmongTheChildren(t *testing.T) {
 	sleep, err := exec.LookPath("sleep")
 	if err != nil {
 		t.Skipf("no sleep to stand in for a process of the control plane: %v", err)
@@ -103,11 +94,11 @@ func TestControlPlaneTargetsAreTheAPIServerAndEtcdAmongTheChildren(t *testing.T)
 	standingIn := startProcess(t, etcd, "300")
 	bystander := startSleeper(t, "301")
 
-	targets, err := controlPlaneTargets()
+	targets, err := children()
 	if err != nil {
 		t.Fatalf("finding what the guard is told of: %v", err)
 	}
-	var found []guardTarget
+	var found []target
 	for _, target := range targets {
 		if target.Pid == bystander.Process.Pid {
 			t.Errorf("the guard is told of the process %d, which is not the API server or etcd", target.Pid)
@@ -129,7 +120,7 @@ func TestControlPlaneTargetsAreTheAPIServerAndEtcdAmongTheChildren(t *testing.T)
 // decode.
 func TestTheGuardRefusesWhatItCannotRead(t *testing.T) {
 	victim := startSleeper(t, "300")
-	if code := runGuard(closedReader{}, "{not json"); code == 0 {
+	if code := run(closedReader{}, "{not json"); code == 0 {
 		t.Errorf("the guard ended with 0 over a spec it cannot decode")
 	}
 	if victim.gone(time.Second) {

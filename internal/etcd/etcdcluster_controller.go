@@ -728,11 +728,11 @@ func (o *Options) controllerOptions() controller.Options {
 // objects of the cluster itself (mapped by the cluster label), so that a
 // pass waiting for cert-manager to issue its certificates is woken by them
 // instead of by its requeue. Sharded (Options.Sharding), every source is
-// filtered besides: the event of an object of a shard another replica owns
-// enqueues nothing, and the objects that come to be this replica's when the
-// ring changes are enqueued. Different clusters reconcile in parallel,
-// Options.MaxConcurrentReconciles at a time; one cluster reconciles one pass
-// at a time, each pass bounded by Options.ReconciliationTimeout. It also
+// filtered besides, and the objects that come to be this replica's when the
+// ring changes are enqueued (Options.sharded). Different clusters reconcile
+// in parallel, Options.MaxConcurrentReconciles at a time; one cluster
+// reconciles one pass at a time, each pass bounded by
+// Options.ReconciliationTimeout. It also
 // indexes the EtcdMembers and the Pods of the cache by
 // etcdv1alpha1.EtcdClusterLabel, here and nowhere else:
 // this reconciler is the only one that lists them by it, and the cache
@@ -760,15 +760,10 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
 			builder.WithPredicates(clusterPKIUpdates())).
 		WithOptions(r.controllerOptions())
-	if r.shard != nil {
-		// Every source maps its object to the EtcdCluster, and the shard key
-		// of each is that cluster's: everything it watches of a cluster
-		// carries the cluster label. The filter is one for all the sources,
-		// and each keeps its own.
-		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
-		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.clusters, sharding.Key))
-	}
-	return controllers.Complete(r)
+	// Every source maps its object to the EtcdCluster, and the shard key of
+	// each is that cluster's: the EtcdCluster under its own name, whatever it
+	// carries, and everything of it the other sources carry under its label.
+	return r.sharded(controllers, clusters).Complete(r)
 }
 
 // clusterLabelIndexValue is the bucket of an object in the indexes the

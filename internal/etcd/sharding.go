@@ -3,9 +3,13 @@ package etcd
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -22,43 +26,37 @@ import (
 // replica alone, and every object would look like this replica's.
 const ringSyncRequeue = time.Second
 
-// awaitsRing is how a request ends that came before the ring was computed
-// the first time: a requeue, and true. An operator that is not sharded, and
-// one whose ring was computed, wait for nothing.
-func (o *Options) awaitsRing() (ctrl.Result, bool) {
-	if o.shard != nil && !o.shard.Ready() {
-		return ctrl.Result{RequeueAfter: ringSyncRequeue}, true
-	}
-	return ctrl.Result{}, false
-}
-
-// admits reports whether a pass over a request of the shard key key goes
+// admits reports whether a pass over an object of the shard key key goes
 // ahead on this replica, and with what result it ends when it does not. Not
-// sharded, every pass goes ahead. Sharded, a pass over what another replica
-// owns ends with nothing written and no requeue: the events of the object
-// reach that replica and not this one, and a RequeueAfter reaches this one
-// all the same, as it skips the event filters.
+// sharded, every pass goes ahead. Sharded, no pass goes ahead before the
+// ring was computed the first time: the request comes back after a second. A
+// pass over what another replica owns ends with nothing written and no
+// requeue: the events of the object reach that replica and not this one, and
+// a RequeueAfter reaches this one all the same, as it skips the event
+// filters.
 func (o *Options) admits(key string) (ctrl.Result, bool) {
-	if result, waiting := o.awaitsRing(); waiting {
-		return result, false
+	if o.shard == nil {
+		return ctrl.Result{}, true
 	}
-	return ctrl.Result{}, o.shard == nil || o.shard.Owns(key)
+	if !o.shard.Ready() {
+		return ctrl.Result{RequeueAfter: ringSyncRequeue}, false
+	}
+	return ctrl.Result{}, o.shard.Owns(key)
 }
 
-// snapshotShardKey is the shard key of the request an event of the snapshot
-// controller maps its object to: the namespace and name of the EtcdSnapshot,
-// or of its Job, which is named after the snapshot. An EtcdSnapshot is placed
-// under its own name whatever it carries, the backup schedule labels it with
-// its cluster, so the one key serves both sources.
-func snapshotShardKey(object client.Object) string {
-	return ownNameKey(object)
-}
-
-// ownNameKey is the shard key of an object placed under its own name, as an
-// EtcdCluster and an EtcdSnapshot are: their namespace and name, what their
-// passes are admitted under.
-func ownNameKey(object client.Object) string {
-	return sharding.RequestKey(ctrl.Request{NamespacedName: client.ObjectKeyFromObject(object)})
+// sharded wires b, the builder of the controller of kind, into the sharding
+// of the replica. Not sharded, b is the builder it was. Sharded, every
+// source of the controller stands behind the shard predicate, under the one
+// key function, and the objects the shard takeover hands the replica of the
+// kind are a source of its own. The entry of the pass is admits: the filter
+// and the entry go by the same key, so an event a source maps to a request
+// enqueues it for the replica whose pass over it goes ahead.
+func (o *Options) sharded(b *builder.Builder, kind shardKind) *builder.Builder {
+	if o.shard == nil {
+		return b
+	}
+	return b.WithEventFilter(o.shard.Predicate()).
+		WatchesRawSource(o.takeover.source(kind))
 }
 
 // A replica waits for an event of an object to pass over it, and a replica
@@ -71,40 +69,58 @@ func ownNameKey(object client.Object) string {
 // controller, which enqueues it. One runnable serves the three controllers of
 // a manager.
 
-// takeover is the shard takeover of a replica: what it hands the three
-// controllers, fed by its runnable from the cache of the manager.
+// shardKind tells the three controllers of the operator apart, each with its
+// row in the takeover of a replica.
+type shardKind int
+
+const (
+	clusters shardKind = iota
+	members
+	snapshots
+	shardKinds
+)
+
+// shardRow is one controller of a sharded replica in the takeover of it: the
+// kind of the objects it reconciles, where the takeover hands them over, and
+// how an empty list of them is made for the cache of the manager to fill.
+type shardRow struct {
+	// kind names the objects, in the error of a list, in a metric label and
+	// in the log line of a takeover.
+	kind   string
+	events chan event.GenericEvent
+	list   func() client.ObjectList
+}
+
+// takeover is the shard takeover of a replica: one row per controller, fed by
+// its runnable from the cache of the manager.
 type takeover struct {
 	client client.Client
 	shard  *sharding.Sharding
-	// clusters, members and snapshots carry the objects the takeover hands
-	// the controller of each kind.
-	clusters, members, snapshots chan event.GenericEvent
+	rows   [shardKinds]shardRow
 }
 
 // newTakeover registers on mgr the takeover of the replica whose sharding is
-// shard, and returns it: the sources it returns feed the controllers.
+// shard: the three rows of the controllers of the operator, and the runnable
+// that feeds them.
 func newTakeover(mgr ctrl.Manager, shard *sharding.Sharding) (*takeover, error) {
-	t := &takeover{
-		client:    mgr.GetClient(),
-		shard:     shard,
-		clusters:  make(chan event.GenericEvent),
-		members:   make(chan event.GenericEvent),
-		snapshots: make(chan event.GenericEvent),
-	}
+	t := &takeover{client: mgr.GetClient(), shard: shard}
+	t.rows[clusters] = shardRow{kind: "EtcdCluster", events: make(chan event.GenericEvent), list: func() client.ObjectList { return &etcdv1alpha1.EtcdClusterList{} }}
+	t.rows[members] = shardRow{kind: "EtcdMember", events: make(chan event.GenericEvent), list: func() client.ObjectList { return &etcdv1alpha1.EtcdMemberList{} }}
+	t.rows[snapshots] = shardRow{kind: "EtcdSnapshot", events: make(chan event.GenericEvent), list: func() client.ObjectList { return &etcdv1alpha1.EtcdSnapshotList{} }}
 	if err := mgr.Add(t); err != nil {
-		return nil, fmt.Errorf("registering the shard takeover: %w", err)
+		return nil, err
 	}
 	return t, nil
 }
 
-// source is the channel source of a controller over the objects the takeover
-// hands it: each event enqueues the object under its own name, and the shard
-// predicate of the controller stands on it — WatchesRawSource leaves the
-// event filter of the builder out — so that a list the ring left stale behind
-// meanwhile enqueues nothing the replica no longer owns.
-func (t *takeover) source(events <-chan event.GenericEvent, keyOf func(client.Object) string) source.Source {
-	return source.Channel[client.Object](events, &handler.EnqueueRequestForObject{},
-		source.WithPredicates[client.Object, reconcile.Request](t.shard.Predicate(keyOf)))
+// source is the channel source of the controller of kind over the objects
+// the takeover hands it: each event enqueues the object under its own name,
+// and the shard predicate of the controller stands on it — WatchesRawSource
+// leaves the event filter of the builder out — so that a list the ring left
+// stale behind meanwhile enqueues nothing the replica no longer owns.
+func (t *takeover) source(kind shardKind) source.Source {
+	return source.Channel[client.Object](t.rows[kind].events, &handler.EnqueueRequestForObject{},
+		source.WithPredicates[client.Object, reconcile.Request](t.shard.Predicate()))
 }
 
 // Start hands over what the replica comes to own, each time the members of
@@ -128,48 +144,35 @@ func (t *takeover) NeedLeaderElection() bool {
 	return false
 }
 
-// handOver lists the EtcdClusters, EtcdMembers and EtcdSnapshots of the cache
-// whose shard key this replica owns — the keys their passes are admitted
-// under — and sends one event per object down the channel of its controller.
-// A send waits for the controller to take the event: none is dropped.
+// handOver lists, for each kind, the objects of the cache whose shard key
+// this replica owns and sends one event per object down the channel of its
+// controller. A send waits for the controller to take the event: none is
+// dropped. It counts what it handed over of each kind, says so in one log
+// line with the members of the ring, and reports the counts to the metrics.
 func (t *takeover) handOver(ctx context.Context) error {
-	var clusters etcdv1alpha1.EtcdClusterList
-	if err := t.client.List(ctx, &clusters); err != nil {
-		return fmt.Errorf("listing the EtcdClusters: %w", err)
-	}
-	for i := range clusters.Items {
-		object := &clusters.Items[i]
-		if t.shard.Owns(ownNameKey(object)) {
-			if err := t.send(ctx, t.clusters, object); err != nil {
-				return err
-			}
+	line := []any{"members", t.shard.Members()}
+	for i := range t.rows {
+		row := &t.rows[i]
+		list := row.list()
+		if err := t.client.List(ctx, list); err != nil {
+			return fmt.Errorf("listing the %ss: %w", row.kind, err)
 		}
-	}
-	var members etcdv1alpha1.EtcdMemberList
-	if err := t.client.List(ctx, &members); err != nil {
-		return fmt.Errorf("listing the EtcdMembers: %w", err)
-	}
-	for i := range members.Items {
-		object := &members.Items[i]
-		// A member is placed with the cluster its label names.
-		if t.shard.Owns(sharding.Key(object)) {
-			if err := t.send(ctx, t.members, object); err != nil {
-				return err
+		handed := 0
+		err := meta.EachListItem(list, func(item runtime.Object) error {
+			object := item.(client.Object) // the items of a typed list are objects
+			if !t.shard.Owns(sharding.Key(object)) {
+				return nil
 			}
+			handed++
+			return t.send(ctx, row.events, object)
+		})
+		if err != nil {
+			return err
 		}
+		t.shard.TookOver(row.kind, handed)
+		line = append(line, strings.ToLower(row.kind)+"s", handed)
 	}
-	var snapshots etcdv1alpha1.EtcdSnapshotList
-	if err := t.client.List(ctx, &snapshots); err != nil {
-		return fmt.Errorf("listing the EtcdSnapshots: %w", err)
-	}
-	for i := range snapshots.Items {
-		object := &snapshots.Items[i]
-		if t.shard.Owns(ownNameKey(object)) {
-			if err := t.send(ctx, t.snapshots, object); err != nil {
-				return err
-			}
-		}
-	}
+	logf.FromContext(ctx).Info("the shard takeover", line...)
 	return nil
 }
 

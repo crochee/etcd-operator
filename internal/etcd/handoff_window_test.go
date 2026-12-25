@@ -49,7 +49,9 @@ import (
 // none a ghost; every member has its claims; authentication is on; the status
 // agrees with etcd; a roll and a rotation change no identity and recreate no
 // claim. The same scenarios run under one manager alone: what is left is the
-// same, so a difference would be the concurrency and not the scenario.
+// same, so a difference would be the concurrency and not the scenario. Both
+// run under the two ways etcd answers two passes adding one member as a
+// learner at once, the second add accepted or refused.
 
 const (
 	// handoffEtcdVersion is the etcd version the cluster runs.
@@ -69,6 +71,27 @@ const (
 	pvProtectionFinalizer = "kubernetes.io/pvc-protection"
 )
 
+// handoffAdds are the two ways etcd answers two passes adding the same member
+// as a learner at once. The scripted protocol by default accepts the second
+// add and lists a second entry at the peer URL, the ghost; etcd 3.7 refuses
+// it with "etcdserver: Peer URLs already exists", and the pass that got the
+// refusal errors out and comes back to a member that is listed already. The
+// invariants once both settle are the same.
+var handoffAdds = []struct {
+	name string
+	etcd func(*fakeProtocol) *fakeProtocol
+	// refuses says the two managers are expected to get a refusal: they add
+	// the same member at once, and the second add is the one refused.
+	refuses bool
+}{
+	{"the accepted add", func(p *fakeProtocol) *fakeProtocol { return p }, false},
+	{"the refused add", func(p *fakeProtocol) *fakeProtocol { return p.refusingAListedPeerURL() }, true},
+}
+
+// The subtests — a way etcd answers by a scenario by a replica count — run
+// side by side: each owns its namespace, its managers and its protocol. What
+// one manager leaves is the control the two managers are held against, so a
+// scenario compares the two once both of its replica counts are over.
 func TestTheHandoffWindowIsHarmless(t *testing.T) {
 	scenarios := []struct {
 		name string
@@ -78,20 +101,39 @@ func TestTheHandoffWindowIsHarmless(t *testing.T) {
 		{"a roll", func(t *testing.T, h *handoff) { h.roll(t) }},
 		{"a CA rotation", func(t *testing.T, h *handoff) { h.rotateCA(t) }},
 	}
-	// What each scenario leaves, by scenario: what one manager left is the
-	// control the two managers are held against.
-	left := map[string]string{}
-	for _, managers := range []int{1, 2} {
-		t.Run(fmt.Sprintf("%d manager(s)", managers), func(t *testing.T) {
+	for _, add := range handoffAdds {
+		t.Run(add.name, func(t *testing.T) {
+			t.Parallel()
 			for _, scenario := range scenarios {
 				t.Run(scenario.name, func(t *testing.T) {
-					h := newHandoff(t, managers)
-					scenario.run(t, h)
-					outcome := h.left(t)
-					if control, ok := left[scenario.name]; ok && control != outcome {
-						t.Errorf("under %d managers the scenario left %s; under one it left %s", managers, outcome, control)
+					t.Parallel()
+					// left is what the scenario left under each replica
+					// count, by the count.
+					var left [3]string
+					t.Cleanup(func() {
+						if left[2] != left[1] {
+							t.Errorf("under two managers the scenario left %s; under one it left %s", left[2], left[1])
+						}
+					})
+					for _, managers := range []int{1, 2} {
+						t.Run(fmt.Sprintf("%d manager(s)", managers), func(t *testing.T) {
+							t.Parallel()
+							h := newHandoff(t, managers, add.etcd)
+							scenario.run(t, h)
+							// A refusal is what tells the refused add apart:
+							// two managers add the same member at once, and
+							// the second add is the one refused.
+							refused := h.world.protocol.refusedLearners.Load()
+							if refused > 0 {
+								t.Logf("etcd refused %d adds as a learner", refused)
+							}
+							if (refused > 0) != (add.refuses && managers == 2) {
+								t.Errorf("under %d managers etcd refused %d adds as a learner; a refusal was expected here: %t",
+									managers, refused, add.refuses && managers == 2)
+							}
+							left[managers] = h.left(t)
+						})
 					}
-					left[scenario.name] = outcome
 				})
 			}
 		})
@@ -203,15 +245,16 @@ type handoffManager struct {
 }
 
 // newHandoff starts managers managers over one namespace, none of them
-// sharded, and the stand-ins for cert-manager and kubelet; then it creates
-// one EtcdCluster of one member under the rendezvous and waits until it
-// settles.
-func newHandoff(t *testing.T, managers int) *handoff {
+// sharded, and the stand-ins for cert-manager and kubelet; the etcd the
+// members answer from is the one etcd makes of a new fake protocol. Then it
+// creates one EtcdCluster of one member under the rendezvous and waits until
+// it settles.
+func newHandoff(t *testing.T, managers int, etcd func(*fakeProtocol) *fakeProtocol) *handoff {
 	t.Helper()
 	c := newClient(t, nil)
 	world := &handoffWorld{
 		t: t, client: c, namespace: newNamespace(t, c), name: objectName(t),
-		protocol: newFakeProtocol(), gate: newRendezvous(), started: make(chan struct{}),
+		protocol: etcd(newFakeProtocol()), gate: newRendezvous(), started: make(chan struct{}),
 	}
 	world.protocol.clusterID = 7
 	world.run(t.Context())

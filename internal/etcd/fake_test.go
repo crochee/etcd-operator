@@ -7,6 +7,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 )
 
 // dialRecord is one dial the fake handed itself out for: the endpoints and
@@ -35,6 +38,12 @@ type fakeProtocol struct {
 	calls []string
 	// nextID is the ID the next added member gets; the first one is 1001.
 	nextID uint64
+	// listedPeerURLRefused makes AddLearner at a peer URL the fake already
+	// lists fail, the error etcd 3.7 returns; left off, the fake accepts it
+	// and lists a second entry at the URL. refusedLearners counts the adds
+	// that were refused.
+	listedPeerURLRefused bool
+	refusedLearners      atomic.Int64
 	// dials records the endpoints and identity of every dial.
 	dials []dialRecord
 }
@@ -122,6 +131,17 @@ func (f *dialedFake) Status(ctx context.Context) (Member, error) {
 	return Member{}, fmt.Errorf("member %s does not answer its status", name)
 }
 
+// refusingAListedPeerURL makes the fake refuse an AddLearner at a peer URL it
+// already lists, as etcd 3.7 does: the member list it validates the change
+// against holds the peer URL, and the client gets rpctypes.ErrPeerURLExist —
+// FailedPrecondition, "etcdserver: Peer URLs already exists". Left off, the
+// fake accepts the second add and lists a second entry at the URL: both are
+// what two passes adding one member as a learner at once can leave behind.
+func (f *fakeProtocol) refusingAListedPeerURL() *fakeProtocol {
+	f.listedPeerURLRefused = true
+	return f
+}
+
 // AddLearner adds the member to what the fake lists, as a learner that does
 // not answer yet and has no name: that is what etcd lists before it starts.
 func (f *fakeProtocol) AddLearner(ctx context.Context, peerURL string) (uint64, error) {
@@ -130,6 +150,10 @@ func (f *fakeProtocol) AddLearner(ctx context.Context, peerURL string) (uint64, 
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.listedPeerURLRefused && slices.ContainsFunc(f.members, func(member Member) bool { return member.PeerURL == peerURL }) {
+		f.refusedLearners.Add(1)
+		return 0, rpctypes.ErrPeerURLExist
+	}
 	f.nextID++
 	f.members = append(f.members, Member{ID: f.nextID, PeerURL: peerURL, Learner: true})
 	return f.nextID, nil

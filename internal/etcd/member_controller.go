@@ -54,16 +54,11 @@ func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(memberOfLabel),
 			builder.WithPredicates(memberPKIUpdates())).
 		WithOptions(r.controllerOptions())
-	if r.shard != nil {
-		// A member is placed with the cluster its label names, and so is
-		// everything of it these sources carry, its Pod, claims and PKI
-		// objects, all labelled with the cluster: the shard key of the
-		// object is that of the member it maps to. The filter is one for all
-		// the sources, and each keeps its own.
-		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
-		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.members, sharding.Key))
-	}
-	return controllers.Complete(r)
+	// A member is placed with the cluster its label names, and so is
+	// everything of it these sources carry, its Pod, claims and PKI objects,
+	// all labelled with the cluster: the shard key of the object is that of
+	// the member it maps to.
+	return r.sharded(controllers, members).Complete(r)
 }
 
 // memberOfLabel maps a PKI object to the EtcdMember its label names.
@@ -81,9 +76,6 @@ func memberOfLabel(_ context.Context, object client.Object) []ctrl.Request {
 // controller wrote on the member. A member the EtcdCluster controller took
 // out of etcd has its Pod and claims deleted and its finalizer released.
 func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	if result, waiting := r.awaitsRing(); waiting {
-		return result, nil
-	}
 	var member etcdv1alpha1.EtcdMember
 	if err := r.Client.Get(ctx, req.NamespacedName, &member); err != nil {
 		if apierrors.IsNotFound(err) {

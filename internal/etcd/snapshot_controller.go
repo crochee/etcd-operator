@@ -109,14 +109,10 @@ func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
 		WithOptions(r.controllerOptions())
-	if r.shard != nil {
-		// An EtcdSnapshot is placed under its own name, whatever cluster it
-		// is of, and so is its Job, named after it: one key serves both
-		// sources, and each keeps its own predicate.
-		controllers = controllers.WithEventFilter(r.shard.Predicate(snapshotShardKey))
-		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.snapshots, snapshotShardKey))
-	}
-	return controllers.Complete(r)
+	// An EtcdSnapshot is placed under its own name, whatever cluster it is
+	// of, and its Job with it, whatever the Job is called: the key of each
+	// is that of the request its source maps it to.
+	return r.sharded(controllers, snapshots).Complete(r)
 }
 
 // errSnapshotForeignObject marks a Job or claim named after an EtcdSnapshot

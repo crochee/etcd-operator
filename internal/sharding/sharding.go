@@ -56,10 +56,15 @@ type Sharding struct {
 // heartbeat that renews its Lease, and a watch of the Leases of the lease
 // namespace that recomputes the ring. Both run on every replica, whatever the
 // leader election of the manager says. It returns the Sharding to ask about
-// ownership; the ring is known once Ready reports so.
+// ownership; the ring is known once Ready reports so. The metrics of the
+// sharding are registered on the metrics registry of the manager, once per
+// process.
 func Setup(mgr ctrl.Manager, cfg Config) (*Sharding, error) {
 	cfg, err := cfg.resolve()
 	if err != nil {
+		return nil, err
+	}
+	if err := registerMetrics(); err != nil {
 		return nil, err
 	}
 	// A cache apart from the one of the manager: only the Leases of the lease
@@ -74,7 +79,7 @@ func Setup(mgr ctrl.Manager, cfg Config) (*Sharding, error) {
 		},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("the cache of the shard Leases: %w", err)
+		return nil, err
 	}
 	s := &Sharding{
 		cfg:     cfg,
@@ -84,7 +89,7 @@ func Setup(mgr ctrl.Manager, cfg Config) (*Sharding, error) {
 		dirty:   make(chan struct{}, 1),
 	}
 	if err := mgr.Add(s); err != nil {
-		return nil, fmt.Errorf("registering the sharding: %w", err)
+		return nil, err
 	}
 	return s, nil
 }
@@ -118,6 +123,15 @@ func (s *Sharding) Members() []string {
 // are read are one signal.
 func (s *Sharding) Changed() <-chan struct{} {
 	return s.changed
+}
+
+// TookOver records a shard takeover of this replica that handed count objects
+// of the kind to their controller: the counter of what the takeovers handed
+// over adds count, and the gauge of what this replica owns says count for the
+// kind, until the next takeover.
+func (s *Sharding) TookOver(kind string, count int) {
+	takeoverObjects.WithLabelValues(kind).Add(float64(count))
+	ownedObjects.WithLabelValues(kind).Set(float64(count))
 }
 
 // Start is the sharding on the manager: it watches the Leases of the ring,
@@ -207,8 +221,9 @@ func (s *Sharding) recompute(ctx context.Context) {
 	if last := s.ring.Load(); s.ready.Load() && slices.Equal(members, last.members) {
 		return
 	}
-	s.ring.Store(newRing(s.cfg.PodName, members, s.cfg))
+	s.ring.Store(newRing(s.cfg.PodName, members))
 	s.ready.Store(true)
+	ringMembers.Set(float64(len(members)))
 	mark(s.changed)
 	logf.FromContext(ctx).Info("the shard ring changed", "members", members)
 }
