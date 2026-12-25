@@ -8,9 +8,11 @@ metadata:
 spec:
   # Two active replicas and no leader election: every replica reconciles the
   # shards a ring over the Leases of the replicas gives it, so the replica
-  # count is the capacity, and a node drain or a rollout moves the clusters of
-  # the replica that goes to the others. The PDB allows one disruption at a
-  # time.
+  # count is the capacity. A replica that goes hands its clusters to the
+  # others; one that joins takes a share of every replica's, so a rollout of
+  # two moves most clusters twice, each time through the handoff window
+  # (docs/adr/0025-all-replicas-are-active-and-a-cluster-is-one-shard.md).
+  # The PDB allows one disruption at a time.
   replicas: 2
   selector:
     matchLabels:
