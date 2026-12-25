@@ -91,10 +91,10 @@ func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, 
 // the stage the pass reports. The Issuer the spec names has to exist, and a
 // Certificate cert-manager failed to issue is reported as such rather than
 // waited for. A Secret the scoped cache does not hold although its Certificate
-// is issued is confirmed straight from the API server: one that exists without
-// the label of the cluster is reported as the object in the way. The peer and
-// server certificates are the members' own: their Secrets are confirmed by
-// confirmMemberSecrets.
+// is issued is confirmed straight from the API server, by confirmMiss: one
+// that exists without the label of the cluster is reported as the object in
+// the way. The peer and server certificates are the members' own: their
+// Secrets are confirmed by confirmMemberSecrets.
 func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage) {
 	issuerName := cluster.Name + caSuffix
@@ -147,16 +147,14 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		err := r.PKI.Get(ctx, key, secret)
 		if apierrors.IsNotFound(err) {
 			if issued[name] {
-				// cert-manager issued the Certificate, so it wrote the Secret:
-				// the cache scoped to the cluster label not holding it means
-				// the Secret is not the cluster's, not that it is not there.
-				switch confirmErr := r.directReader().Get(ctx, key, secret); {
-				case confirmErr == nil && secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name:
-					return nil, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
-						"Secret %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it: put the label back, or delete the Secret for cert-manager to issue it again",
-						name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name)
-				case confirmErr != nil && !apierrors.IsNotFound(confirmErr):
-					return nil, stage{err: fmt.Errorf("confirming the Secret %s/%s: %w", cluster.Namespace, name, confirmErr)}
+				confirmed, confirmErr := r.confirmMiss(ctx, cluster, key, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
+					"Secret %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it: put the label back, or delete the Secret for cert-manager to issue it again",
+					name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name))
+				if confirmErr != nil {
+					return nil, stage{err: confirmErr}
+				}
+				if confirmed != nil {
+					return nil, *confirmed
 				}
 			}
 			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is missing", name)
@@ -172,15 +170,38 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	return secrets, stage{}
 }
 
+// confirmMiss is the confirmed miss of the cache scoped to the cluster label
+// for the Secret at key, which the cache does not hold although cert-manager
+// issued the Certificate it belongs to: since cert-manager wrote the Secret,
+// the cache not holding it means it is not the cluster's rather than not
+// there, so it is read straight from the API server once. The Secret exists
+// without the label of the cluster, and conflict is returned, the object in
+// the way. It is not there yet, or it carries the label and the cache has not
+// caught up, and nothing is returned: the Secret is waited for as before.
+func (r *EtcdClusterReconciler) confirmMiss(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	key client.ObjectKey, conflict stage) (*stage, error) {
+	secret := &corev1.Secret{}
+	switch err := r.directReader().Get(ctx, key, secret); {
+	case apierrors.IsNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, fmt.Errorf("confirming the Secret %s/%s: %w", key.Namespace, key.Name, err)
+	}
+	if secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name {
+		return &conflict, nil
+	}
+	return nil, nil
+}
+
 // confirmMemberSecrets is the confirmed miss of the scoped cache for a
 // member with no Pod to run: the peer and server Secrets its Certificates
-// say cert-manager issued, which the cache does not hold, are read straight
-// from the API server once. A Secret that exists without the label of the
-// cluster is not the cluster's and is reported as the object in the way; the
-// pass stops with the stage returned. Nil when nothing is: a Secret the cache
-// holds, a Certificate that is not issued (its Secret is rightly not there,
-// and nothing is confirmed), and a Secret cert-manager has not written or
-// wrote with the label, which are waited for as before.
+// say cert-manager issued, which the cache does not hold, go through
+// confirmMiss. A Secret that exists without the label of the cluster is not
+// the cluster's and is reported as the object in the way; the pass stops
+// with the stage returned. Nil when nothing is: a Secret the cache holds, a
+// Certificate that is not issued (its Secret is rightly not there, and
+// nothing is confirmed), and a Secret cert-manager has not written or wrote
+// with the label, which are waited for as before.
 func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	member *etcdv1alpha1.EtcdMember) (*stage, error) {
 	for _, suffix := range []string{peerSuffix, serverSuffix} {
@@ -204,17 +225,11 @@ func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluste
 		case !apierrors.IsNotFound(err):
 			return nil, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
 		}
-		// cert-manager issued the Certificate, so it wrote the Secret: the
-		// cache scoped to the cluster label not holding it means the Secret
-		// is not the cluster's, not that it is not there.
-		switch confirmErr := r.directReader().Get(ctx, key, secret); {
-		case confirmErr == nil && secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name:
-			s := failed(etcdv1alpha1.ReasonEtcdObjectConflict,
-				"Secret %s of EtcdMember %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it and the member has no Pod to run: put the label back, or delete the Secret for cert-manager to issue it again",
-				name, member.Name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name)
-			return &s, nil
-		case confirmErr != nil && !apierrors.IsNotFound(confirmErr):
-			return nil, fmt.Errorf("confirming the Secret %s/%s: %w", cluster.Namespace, name, confirmErr)
+		confirmed, confirmErr := r.confirmMiss(ctx, cluster, key, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
+			"Secret %s of EtcdMember %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it and the member has no Pod to run: put the label back, or delete the Secret for cert-manager to issue it again",
+			name, member.Name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name))
+		if confirmed != nil || confirmErr != nil {
+			return confirmed, confirmErr
 		}
 	}
 	return nil, nil
