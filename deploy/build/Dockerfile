@@ -6,6 +6,11 @@
 FROM golang:1.27 AS build
 ENV GOTOOLCHAIN=local
 WORKDIR /src
+# GOPROXY: `make images` passes the host's, so the build reuses its module proxy.
+# It has to be set before the download: declared after it, only the build step
+# read it, and the download still went to proxy.golang.org.
+ARG GOPROXY
+ENV GOPROXY=${GOPROXY:-https://proxy.golang.org,direct}
 COPY go.mod go.sum ./
 RUN go mod download
 COPY api/ api/
@@ -13,9 +18,6 @@ COPY certificate/ certificate/
 COPY cmd/ cmd/
 COPY controller/ controller/
 COPY internal/ internal/
-# GOPROXY: `make images` passes the host's, so the build reuses its module proxy.
-ARG GOPROXY
-ENV GOPROXY=${GOPROXY:-https://proxy.golang.org,direct}
 ARG TARGETOS TARGETARCH
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /out/etcd-operator ./cmd/etcd-operator
