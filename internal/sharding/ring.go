@@ -16,10 +16,11 @@ type ring struct {
 	owners  *consistent.Consistent
 }
 
-// newRing returns the ring of the alive members, for the replica self. The
-// replica owns nothing while it is not among them: its own Lease ran out
-// too, or no Lease is alive.
-func newRing(self string, members []string, cfg Config) *ring {
+// newRing returns the ring of the alive members, for the replica self, built
+// with the compiled-in parameters every replica builds it with. The replica
+// owns nothing while it is not among them: its own Lease ran out too, or no
+// Lease is alive.
+func newRing(self string, members []string) *ring {
 	r := &ring{self: self, members: slices.Clone(members)}
 	slices.Sort(r.members)
 	if len(r.members) == 0 {
@@ -31,9 +32,9 @@ func newRing(self string, members []string, cfg Config) *ring {
 	}
 	r.owners = consistent.New(names, consistent.Config{
 		Hasher:            fnv1a{},
-		PartitionCount:    cfg.PartitionCount,
-		ReplicationFactor: cfg.ReplicationFactor,
-		Load:              cfg.Load,
+		PartitionCount:    partitionCount,
+		ReplicationFactor: replicationFactor,
+		Load:              load,
 	})
 	return r
 }

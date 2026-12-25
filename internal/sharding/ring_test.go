@@ -24,7 +24,7 @@ func rings(members ...string) map[string]*ring {
 	for i, self := range members {
 		// A ring is the same whatever order the members arrived in.
 		order := append(slices.Clone(members[i:]), members[:i]...)
-		views[self] = newRing(self, order, Config{}.withRingDefaults())
+		views[self] = newRing(self, order)
 	}
 	return views
 }

@@ -14,6 +14,7 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
@@ -39,6 +40,11 @@ func TestReplicasDiscoverEachOtherOverTheirLeases(t *testing.T) {
 	// A heartbeat of 100ms: the test watches a Lease being renewed.
 	first := startReplica(t, Config{PodName: "etcd-operator-a", LeaseNamespace: namespace, HeartbeatInterval: 100 * time.Millisecond})
 	awaitMembers(t, 30*time.Second, first.shard, "etcd-operator-a")
+	// The gauge of the process says how many replicas the last ring computed
+	// holds: one, alone.
+	if got := ringMembersGauge(t); got != 1 {
+		t.Errorf("alone in the ring, etcd_operator_shard_ring_members reads %v, want 1", got)
+	}
 	created := awaitLease(t, c, namespace, "etcd-operator-a")
 	if label := created.Labels[LeaseLabel]; label != "true" {
 		t.Errorf("the Lease of a replica carries %s=%q, want %q", LeaseLabel, label, "true")
@@ -56,6 +62,9 @@ func TestReplicasDiscoverEachOtherOverTheirLeases(t *testing.T) {
 	awaitMembers(t, 30*time.Second, second.shard, "etcd-operator-a", "etcd-operator-b")
 	awaitLease(t, c, namespace, "etcd-operator-b")
 	awaitChange(t, first.shard.Changed())
+	if got := ringMembersGauge(t); got != 2 {
+		t.Errorf("two replicas in the ring, etcd_operator_shard_ring_members reads %v, want 2", got)
+	}
 	awaitRenewed(t, c, namespace, "etcd-operator-a", created)
 	for _, key := range shardKeys(64) {
 		if first.shard.Owns(key) == second.shard.Owns(key) {
@@ -68,6 +77,9 @@ func TestReplicasDiscoverEachOtherOverTheirLeases(t *testing.T) {
 	awaitGone(t, c, namespace, "etcd-operator-b")
 	awaitMembers(t, 30*time.Second, first.shard, "etcd-operator-a")
 	awaitChange(t, first.shard.Changed())
+	if got := ringMembersGauge(t); got != 1 {
+		t.Errorf("back to one replica in the ring, etcd_operator_shard_ring_members reads %v, want 1", got)
+	}
 	for _, key := range shardKeys(64) {
 		if !first.shard.Owns(key) {
 			t.Fatalf("key %s is owned by no replica once etcd-operator-b stopped", key)
@@ -135,6 +147,25 @@ func startReplica(t *testing.T, cfg Config) *replica {
 	}
 	t.Cleanup(r.stop)
 	return r
+}
+
+// ringMembersGauge reads etcd_operator_shard_ring_members off the registry
+// of the process; it reads 0 until a Setup registered it.
+func ringMembersGauge(t *testing.T) float64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	var value float64
+	for _, family := range families {
+		if family.GetName() == "etcd_operator_shard_ring_members" {
+			for _, metric := range family.GetMetric() {
+				value += metric.GetGauge().GetValue()
+			}
+		}
+	}
+	return value
 }
 
 // awaitMembers waits up to within for the ring of shard to hold exactly the

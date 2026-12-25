@@ -18,9 +18,6 @@ func TestAZeroConfigTakesTheDefaultsAndThePodIdentityFromTheEnvironment(t *testi
 		LeasePrefix:       "etcd-operator-shard-",
 		HeartbeatInterval: 10 * time.Second,
 		LeaseDuration:     30 * time.Second,
-		PartitionCount:    509,
-		ReplicationFactor: 20,
-		Load:              1.25,
 	}
 	if got != want {
 		t.Errorf("the zero Config resolves to %+v, want %+v", got, want)
@@ -28,8 +25,7 @@ func TestAZeroConfigTakesTheDefaultsAndThePodIdentityFromTheEnvironment(t *testi
 
 	t.Setenv("POD_NAME", "another-pod")
 	given := Config{PodName: "pod", LeaseNamespace: "elsewhere", LeasePrefix: "shard-",
-		HeartbeatInterval: time.Second, LeaseDuration: 5 * time.Second,
-		PartitionCount: 71, ReplicationFactor: 3, Load: 2}
+		HeartbeatInterval: time.Second, LeaseDuration: 5 * time.Second}
 	if got, err = given.resolve(); err != nil || got != given {
 		t.Errorf("a full Config resolves to %+v, %v; want itself", got, err)
 	}
@@ -46,9 +42,6 @@ func TestAConfigNoReplicaCouldRunWithIsRefused(t *testing.T) {
 		"a negative heartbeat":                   func(c *Config) { c.HeartbeatInterval = -time.Second },
 		"a heartbeat the lease does not outlast": func(c *Config) { c.HeartbeatInterval = 30 * time.Second },
 		"a negative lease duration":              func(c *Config) { c.LeaseDuration = -time.Second },
-		"a negative partition count":             func(c *Config) { c.PartitionCount = -1 },
-		"a negative replication factor":          func(c *Config) { c.ReplicationFactor = -1 },
-		"a load bound under one":                 func(c *Config) { c.Load = 0.9 },
 	}
 	for name, breakIt := range breaks {
 		t.Run(name, func(t *testing.T) {

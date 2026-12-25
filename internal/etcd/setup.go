@@ -37,7 +37,7 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		options.Sharding, options.shard = nil, shard
 		handover, err := newTakeover(mgr, shard)
 		if err != nil {
-			return err
+			return fmt.Errorf("setting up the shard takeover: %w", err)
 		}
 		options.takeover = handover
 	}
