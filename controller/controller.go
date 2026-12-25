@@ -12,7 +12,26 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/crochee/etcd-operator/internal/etcd"
+	"github.com/crochee/etcd-operator/internal/sharding"
 )
+
+// Sharding is how the embedded etcd operator takes part in sharding: every
+// replica of the host keeps a Lease of its own, a ring over the Leases of
+// the replicas says which shard each owns, and a replica reconciles the
+// shards it owns alone. A zero field takes the default of the package.
+type Sharding struct {
+	// PodName names this replica: its Lease is called the lease prefix and
+	// it, and the ring knows the replica by it. Empty takes the POD_NAME
+	// environment variable.
+	PodName string
+	// LeaseNamespace is where the replicas keep their Leases: the operator's
+	// own namespace, whatever the namespaces of its clusters. Empty takes
+	// the POD_NAMESPACE environment variable.
+	LeaseNamespace string
+	// LeasePrefix tells the Leases of this Deployment from the other Leases
+	// of the namespace. Empty takes the prefix of the package.
+	LeasePrefix string
+}
 
 // Options are what the embedded etcd operator needs from its host manager.
 type Options struct {
@@ -91,6 +110,15 @@ type Options struct {
 	// useful (ADR 0023). Zero, the default, starts a pass as soon as a worker
 	// is free.
 	MaxReconcilesPerSecond int
+	// Sharding makes the embedded operator one replica of a sharded one:
+	// SetupWithManager registers the Lease heartbeat of this replica and the
+	// ring over the Leases of the Deployment, and the controllers pass over
+	// the objects whose shard this replica owns alone. A host that shards
+	// needs no leader election for the operator: every replica reconciles the
+	// shards the ring gives it. Left nil, the operator is not sharded, every
+	// replica passes over everything, and the leader election of the manager
+	// decides which replica is active.
+	Sharding *Sharding
 }
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
@@ -101,7 +129,8 @@ type Options struct {
 // by them. The operator's own PKI objects are read through Client and PKI:
 // merge CacheOptions into the cache of mgr, which scopes those two kinds to
 // the operator's labels, or pass a client that talks straight to the API
-// server as PKI.
+// server as PKI. With opts.Sharding, the operator is sharded over the
+// replicas of the host instead: see Sharding.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	return etcd.SetupWithManager(mgr, etcd.Options{
 		Client:                  opts.Client,
@@ -119,5 +148,15 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		SettledRequeue:          opts.SettledRequeue,
 		FormingProtocolTimeout:  opts.FormingProtocolTimeout,
 		MaxReconcilesPerSecond:  opts.MaxReconcilesPerSecond,
+		Sharding:                shardConfig(opts.Sharding),
 	})
+}
+
+// shardConfig maps the Sharding of the public Options onto the Config of the
+// sharding package; nil, which is not sharded, stays nil.
+func shardConfig(s *Sharding) *sharding.Config {
+	if s == nil {
+		return nil
+	}
+	return &sharding.Config{PodName: s.PodName, LeaseNamespace: s.LeaseNamespace, LeasePrefix: s.LeasePrefix}
 }

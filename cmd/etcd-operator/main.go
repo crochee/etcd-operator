@@ -61,6 +61,9 @@ type options struct {
 	maxEtcdClients          int
 	snapshotAgentImage      string
 	warmStandby             bool
+	sharding                bool
+	shardLeaseNamespace     string
+	shardLeasePrefix        string
 }
 
 // validate refuses option combinations that would silently fall back to a
@@ -90,6 +93,11 @@ func (o options) validate() error {
 	if o.maxEtcdClients < 1 {
 		return fmt.Errorf("--max-etcd-clients must be at least 1, got %d", o.maxEtcdClients)
 	}
+	// A standby stands by for a leader; under sharding every replica
+	// reconciles the shards the ring gives it, and there is no leader.
+	if o.sharding && o.warmStandby {
+		return fmt.Errorf("--warm-standby needs the leader election that --sharding does without: every replica reconciles; pass --sharding=false for leader election")
+	}
 	return nil
 }
 
@@ -102,7 +110,19 @@ func main() {
 		return
 	}
 	var o options
-	fs := flag.CommandLine
+	zapOpts := zap.Options{Development: false}
+	registerFlags(flag.CommandLine, &o, &zapOpts)
+	flag.Parse()
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
+	if err := run(o); err != nil {
+		ctrl.Log.WithName("setup").Error(err, "etcd-operator stopped")
+		os.Exit(1)
+	}
+}
+
+// registerFlags defines the flags of the operator on fs, into o, and the
+// logging flags into zapOpts.
+func registerFlags(fs *flag.FlagSet, o *options, zapOpts *zap.Options) {
 	fs.StringVar(&o.leaderElectionNamespace, "leader-election-namespace", namespaceFromFile(serviceAccountNamespaceFile),
 		"Namespace holding the Lease for leader election.")
 	fs.StringVar(&o.namespace, "namespace", "",
@@ -127,14 +147,13 @@ func main() {
 		"Image holding the snapshot agent (this image), required by an EtcdCluster with spec.snapshot and by an EtcdSnapshot.")
 	fs.BoolVar(&o.warmStandby, "warm-standby", false,
 		"Lets the standby replica start the controller sources and fill its queues before it is leader, so that a leader switch does not begin with a cold cache (controller-runtime EnableWarmup, beta).")
-	zapOpts := zap.Options{Development: false}
+	fs.BoolVar(&o.sharding, "sharding", true,
+		"Every replica keeps a Lease and reconciles the shards a ring over the Leases of the replicas gives it, with no leader election; false has the elected leader alone reconcile.")
+	fs.StringVar(&o.shardLeaseNamespace, "shard-lease-namespace", "",
+		"Namespace of the Leases of the replicas, the operator's own; empty takes the POD_NAMESPACE environment variable.")
+	fs.StringVar(&o.shardLeasePrefix, "shard-lease-prefix", "",
+		"What the names of the Leases of this Deployment start with, telling them from the other Leases of the namespace; empty takes the operator's own prefix.")
 	zapOpts.BindFlags(fs)
-	flag.Parse()
-	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zapOpts)))
-	if err := run(o); err != nil {
-		ctrl.Log.WithName("setup").Error(err, "etcd-operator stopped")
-		os.Exit(1)
-	}
 }
 
 // runSubcommand dispatches the snapshot agent subcommands.
@@ -170,17 +189,7 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
-		Scheme:                        scheme,
-		Cache:                         cacheOptions,
-		Metrics:                       metricsserver.Options{BindAddress: metricsAddress},
-		HealthProbeBindAddress:        healthProbeAddress,
-		LeaderElection:                true,
-		LeaderElectionID:              leaderElectionID,
-		LeaderElectionNamespace:       o.leaderElectionNamespace,
-		LeaderElectionReleaseOnCancel: true,
-		Controller:                    controllerConfigFor(o.warmStandby),
-	})
+	mgr, err := ctrl.NewManager(cfg, managerOptionsFor(o, scheme, cacheOptions))
 	if err != nil {
 		return fmt.Errorf("starting the manager: %w", err)
 	}
@@ -201,6 +210,7 @@ func run(o options) error {
 		FormingProtocolTimeout:  o.formingProtocolTimeout,
 		MaxReconcilesPerSecond:  o.maxReconcilesPerSecond,
 		MaxEtcdClients:          o.maxEtcdClients,
+		Sharding:                shardingFor(o),
 	}); err != nil {
 		return err
 	}
@@ -241,6 +251,39 @@ func controllerConfigFor(warmStandby bool) config.Controller {
 		return config.Controller{}
 	}
 	return config.Controller{EnableWarmup: ptr.To(true)}
+}
+
+// managerOptionsFor returns the options of the manager. Under sharding every
+// replica reconciles the shards the ring gives it and none waits for a
+// leader, so the manager holds no leader election; with sharding off it holds
+// the one it always did, a Lease in the namespace of the Pod that is released
+// when the operator stops.
+func managerOptionsFor(o options, scheme *runtime.Scheme, cacheOptions cache.Options) ctrl.Options {
+	options := ctrl.Options{
+		Scheme:                 scheme,
+		Cache:                  cacheOptions,
+		Metrics:                metricsserver.Options{BindAddress: metricsAddress},
+		HealthProbeBindAddress: healthProbeAddress,
+		Controller:             controllerConfigFor(o.warmStandby),
+	}
+	if o.sharding {
+		return options
+	}
+	options.LeaderElection = true
+	options.LeaderElectionID = leaderElectionID
+	options.LeaderElectionNamespace = o.leaderElectionNamespace
+	options.LeaderElectionReleaseOnCancel = true
+	return options
+}
+
+// shardingFor returns the sharding the embedded operator is set up with:
+// none with --sharding off; with it on, under the lease namespace and prefix
+// the flags name, empty leaving the defaults of the package.
+func shardingFor(o options) *controller.Sharding {
+	if !o.sharding {
+		return nil
+	}
+	return &controller.Sharding{LeaseNamespace: o.shardLeaseNamespace, LeasePrefix: o.shardLeasePrefix}
 }
 
 // cacheReady returns the readiness check: the manager is ready once its cache

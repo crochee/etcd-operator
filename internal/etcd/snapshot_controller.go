@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+	"github.com/crochee/etcd-operator/internal/sharding"
 	snapshotagent "github.com/crochee/etcd-operator/internal/snapshot"
 )
 
@@ -85,9 +86,11 @@ type EtcdSnapshotReconciler struct {
 // SetupWithManager registers the snapshot reconciler: each EtcdSnapshot and
 // the Job it owns. The claim of a snapshot has no owner reference on purpose
 // so its data outlives the snapshot, so it is not watched; pruning comes
-// back on its own requeue while the claim is still there. Snapshots reconcile
-// in parallel, Options.MaxConcurrentReconciles at a time, one pass per
-// snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
+// back on its own requeue while the claim is still there. Sharded
+// (Options.Sharding), both sources are filtered besides: the event of a
+// snapshot of a shard another replica owns enqueues nothing. Snapshots
+// reconcile in parallel, Options.MaxConcurrentReconciles at a time, one pass
+// per snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
 // It also indexes the EtcdSnapshots of the cache by snapshotClusterField,
 // here and nowhere else: the cache refuses the same index twice, and the
 // backup schedule of the EtcdCluster reconciler lists the snapshots through
@@ -100,11 +103,17 @@ func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}); err != nil {
 		return fmt.Errorf("indexing the EtcdSnapshots by %s: %w", snapshotClusterField, err)
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	controllers := ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdSnapshot{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&batchv1.Job{}).
-		WithOptions(r.controllerOptions()).
-		Complete(r)
+		WithOptions(r.controllerOptions())
+	if r.shard != nil {
+		// An EtcdSnapshot is placed under its own name, whatever cluster it
+		// is of, and so is its Job, named after it: one key serves both
+		// sources, and each keeps its own predicate.
+		controllers = controllers.WithEventFilter(r.shard.Predicate(snapshotShardKey))
+	}
+	return controllers.Complete(r)
 }
 
 // errSnapshotForeignObject marks a Job or claim named after an EtcdSnapshot
@@ -118,6 +127,9 @@ var errSnapshotForeignObject = errors.New("foreign object")
 // snapshot and maps the Job's state to Running, Succeeded or Failed. The
 // status is written at most once per pass, and only when it differs.
 func (r *EtcdSnapshotReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if result, admitted := r.admits(sharding.RequestKey(req)); !admitted {
+		return result, nil
+	}
 	var snap etcdv1alpha1.EtcdSnapshot
 	if err := r.Client.Get(ctx, req.NamespacedName, &snap); err != nil {
 		if apierrors.IsNotFound(err) {

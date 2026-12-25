@@ -2,6 +2,7 @@ package sharding
 
 import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -21,4 +22,11 @@ func Key(obj client.Object) string {
 		}
 	}
 	return obj.GetNamespace() + "/" + obj.GetName()
+}
+
+// RequestKey is the shard key of a request whose object is placed under its
+// own name, as an EtcdCluster and an EtcdSnapshot are: the namespace and the
+// name of the request, what Key gives the object it names.
+func RequestKey(req reconcile.Request) string {
+	return req.Namespace + "/" + req.Name
 }

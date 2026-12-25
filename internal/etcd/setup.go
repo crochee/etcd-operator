@@ -7,6 +7,8 @@ import (
 	"go.uber.org/zap"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
+
+	"github.com/crochee/etcd-operator/internal/sharding"
 )
 
 // SetupWithManager registers the EtcdCluster, EtcdMember and EtcdSnapshot
@@ -17,11 +19,22 @@ import (
 // list. Left out, PKI is the client, the API reader, the scheme and the
 // recorder are the manager's, the pool holds 4096 clients, and the Client CA
 // Secrets of a namespace are listed again at most once per settled requeue.
+// With opts.Sharding, the operator is one replica of a sharded one: its
+// Lease heartbeat and ring are registered on mgr too, and the controllers
+// pass over the shards this replica owns alone.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
 	}
 	options := opts
+	if options.Sharding != nil {
+		shard, err := sharding.Setup(mgr, *options.Sharding)
+		if err != nil {
+			return fmt.Errorf("setting up the sharding: %w", err)
+		}
+		// The controllers go by the handle; the Config was the request for it.
+		options.Sharding, options.shard = nil, shard
+	}
 	if options.PKI == nil {
 		options.PKI = options.Client
 	}

@@ -16,6 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+	"github.com/crochee/etcd-operator/internal/sharding"
 )
 
 // eventMemberTemplateInvalid reports why the member controller cannot build
@@ -37,11 +38,13 @@ type EtcdMemberReconciler struct {
 // and the claims it owns, and the PKI objects of the member (mapped by the
 // member label), so that a pass waiting for cert-manager to issue the
 // certificates of its Pod is woken by them instead of by its requeue.
+// Sharded (Options.Sharding), every source is filtered besides: the event of
+// a member of a shard another replica owns enqueues nothing.
 // Members reconcile in parallel, Options.MaxConcurrentReconciles at a time,
 // one pass per member at a time, each pass bounded by
 // Options.ReconciliationTimeout.
 func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	return ctrl.NewControllerManagedBy(mgr).
+	controllers := ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdMember{}, builder.WithPredicates(memberUpdates())).
 		Owns(&corev1.Pod{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Owns(&corev1.PersistentVolumeClaim{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
@@ -49,8 +52,16 @@ func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(memberPKIUpdates())).
 		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(memberOfLabel),
 			builder.WithPredicates(memberPKIUpdates())).
-		WithOptions(r.controllerOptions()).
-		Complete(r)
+		WithOptions(r.controllerOptions())
+	if r.shard != nil {
+		// A member is placed with the cluster its label names, and so is
+		// everything of it these sources carry, its Pod, claims and PKI
+		// objects, all labelled with the cluster: the shard key of the
+		// object is that of the member it maps to. The filter is one for all
+		// the sources, and each keeps its own.
+		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
+	}
+	return controllers.Complete(r)
 }
 
 // memberOfLabel maps a PKI object to the EtcdMember its label names.
@@ -68,12 +79,20 @@ func memberOfLabel(_ context.Context, object client.Object) []ctrl.Request {
 // controller wrote on the member. A member the EtcdCluster controller took
 // out of etcd has its Pod and claims deleted and its finalizer released.
 func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if result, waiting := r.awaitsRing(); waiting {
+		return result, nil
+	}
 	var member etcdv1alpha1.EtcdMember
 	if err := r.Client.Get(ctx, req.NamespacedName, &member); err != nil {
 		if apierrors.IsNotFound(err) {
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("reading EtcdMember %s: %w", req.NamespacedName, err)
+	}
+	// A member is placed with the cluster its label names: that shard key
+	// decides here, read from the member.
+	if result, admitted := r.admits(sharding.Key(&member)); !admitted {
+		return result, nil
 	}
 	// The label names the cluster a member belongs to, the way every pass
 	// lists it. The controller owner reference of a member the operator
@@ -83,6 +102,11 @@ func (r *EtcdMemberReconciler) Reconcile(ctx context.Context, req ctrl.Request) 
 	if owner := clusterOwnerOf(&member); owner != nil && member.Labels[etcdv1alpha1.EtcdClusterLabel] != owner.Name {
 		if err := r.restoreClusterLabel(ctx, &member, owner.Name); err != nil {
 			return ctrl.Result{}, err
+		}
+		// The member is its cluster's again, and that shard may be another
+		// replica's: the event of the patch takes the member there.
+		if result, admitted := r.admits(sharding.Key(&member)); !admitted {
+			return result, nil
 		}
 	}
 	clusterName := member.Labels[etcdv1alpha1.EtcdClusterLabel]
