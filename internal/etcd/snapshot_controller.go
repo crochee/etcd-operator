@@ -88,9 +88,11 @@ type EtcdSnapshotReconciler struct {
 // so its data outlives the snapshot, so it is not watched; pruning comes
 // back on its own requeue while the claim is still there. Sharded
 // (Options.Sharding), both sources are filtered besides: the event of a
-// snapshot of a shard another replica owns enqueues nothing. Snapshots
-// reconcile in parallel, Options.MaxConcurrentReconciles at a time, one pass
-// per snapshot at a time, each pass bounded by Options.ReconciliationTimeout.
+// snapshot of a shard another replica owns enqueues nothing, and the
+// snapshots that come to be this replica's when the ring changes are
+// enqueued. Snapshots reconcile in parallel,
+// Options.MaxConcurrentReconciles at a time, one pass per snapshot at a
+// time, each pass bounded by Options.ReconciliationTimeout.
 // It also indexes the EtcdSnapshots of the cache by snapshotClusterField,
 // here and nowhere else: the cache refuses the same index twice, and the
 // backup schedule of the EtcdCluster reconciler lists the snapshots through
@@ -112,6 +114,7 @@ func (r *EtcdSnapshotReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// is of, and so is its Job, named after it: one key serves both
 		// sources, and each keeps its own predicate.
 		controllers = controllers.WithEventFilter(r.shard.Predicate(snapshotShardKey))
+		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.snapshots, snapshotShardKey))
 	}
 	return controllers.Complete(r)
 }
