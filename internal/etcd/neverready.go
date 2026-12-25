@@ -127,8 +127,20 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 // neverReadyMemberCheck runs the never-ready guard for one member that is not
 // Ready on the Pod template in its spec: it hands the member another template
 // when the cluster asks for one, and past the ready timeout reports
-// MemberNeverReady instead of recreating or replacing it.
+// MemberNeverReady instead of recreating or replacing it. A member with no
+// Pod to run has an issued Secret the scoped cache does not hold confirmed
+// first: a Secret in the way is the real reason it never came up, and no
+// wait, and no roll, speaks for it.
 func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, stage, error) {
+	if !p.hasPodToRun(member) {
+		s, err := p.r.confirmMemberSecrets(ctx, p.cluster, member)
+		if err != nil {
+			return true, stage{}, err
+		}
+		if s != nil {
+			return true, *s, nil
+		}
+	}
 	if done, s, err := p.rollNeverReady(ctx, member); done || err != nil {
 		return done, s, err
 	}

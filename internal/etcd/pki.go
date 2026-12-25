@@ -93,7 +93,8 @@ func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, 
 // waited for. A Secret the scoped cache does not hold although its Certificate
 // is issued is confirmed straight from the API server: one that exists without
 // the label of the cluster is reported as the object in the way. The peer and
-// server certificates are the members' own.
+// server certificates are the members' own: their Secrets are confirmed by
+// confirmMemberSecrets.
 func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage) {
 	issuerName := cluster.Name + caSuffix
@@ -169,6 +170,54 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		secrets[name] = secret
 	}
 	return secrets, stage{}
+}
+
+// confirmMemberSecrets is the confirmed miss of the scoped cache for a
+// member with no Pod to run: the peer and server Secrets its Certificates
+// say cert-manager issued, which the cache does not hold, are read straight
+// from the API server once. A Secret that exists without the label of the
+// cluster is not the cluster's and is reported as the object in the way; the
+// pass stops with the stage returned. Nil when nothing is: a Secret the cache
+// holds, a Certificate that is not issued (its Secret is rightly not there,
+// and nothing is confirmed), and a Secret cert-manager has not written or
+// wrote with the label, which are waited for as before.
+func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
+	member *etcdv1alpha1.EtcdMember) (*stage, error) {
+	for _, suffix := range []string{peerSuffix, serverSuffix} {
+		name := member.Name + suffix
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: name}
+		certificate := &certmanagerv1.Certificate{}
+		err := r.PKI.Get(ctx, key, certificate)
+		switch {
+		case apierrors.IsNotFound(err):
+			continue
+		case err != nil:
+			return nil, fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, name, err)
+		}
+		if state, _ := certstate.StateOf(certificate); state != certstate.Issued {
+			continue
+		}
+		secret := &corev1.Secret{}
+		switch err := r.PKI.Get(ctx, key, secret); {
+		case err == nil:
+			continue
+		case !apierrors.IsNotFound(err):
+			return nil, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
+		}
+		// cert-manager issued the Certificate, so it wrote the Secret: the
+		// cache scoped to the cluster label not holding it means the Secret
+		// is not the cluster's, not that it is not there.
+		switch confirmErr := r.directReader().Get(ctx, key, secret); {
+		case confirmErr == nil && secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name:
+			s := failed(etcdv1alpha1.ReasonEtcdObjectConflict,
+				"Secret %s of EtcdMember %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it and the member has no Pod to run: put the label back, or delete the Secret for cert-manager to issue it again",
+				name, member.Name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name)
+			return &s, nil
+		case confirmErr != nil && !apierrors.IsNotFound(confirmErr):
+			return nil, fmt.Errorf("confirming the Secret %s/%s: %w", cluster.Namespace, name, confirmErr)
+		}
+	}
+	return nil, nil
 }
 
 // readSecrets reads the admin Secret of the cluster through PKI, without
