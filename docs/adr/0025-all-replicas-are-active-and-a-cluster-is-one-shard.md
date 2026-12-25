@@ -50,6 +50,14 @@ status: accepted
   上每副本的缓存。
 - **换片窗口**：「一个集群只被一个副本调谐」在换片时不成立。三个来源：启动到第一次成员同步之间、
   环变化到两边各自更新之间、旧主 in-flight 的 pass。
+- **并发窗口的实测与修法**（`internal/etcd/handoff_window_test.go`）：两个不分片的 manager 在一个 envtest
+  进程里同时对同一个集群跑 pass（两边的 live refresh 在会合点相遇），覆盖扩缩容 1→3→5→3、滚动与 CA 轮换，
+  并与单 manager 的同一组场景对照收敛结果。查出的危害：两个 pass 都对同一个成员调 `AddLearner`，etcd 在
+  同一 peer URL 上列出两个 entry（一个 voter、一个永远起不来的 learner）；pass 把两者都当成该成员，
+  status 里把成员名写了两次被 API server 拒绝，于是每一轮 pass 都在删到那个幽灵之前就报错结束，集群不
+  收敛。修法：幽灵在 promote 与 add 之前先移除，status 里每个成员只出现一次。脚本化协议接受重复的
+  peer URL，真实 etcd 可能拒绝第二次 add，两条路都覆盖；双 manager 下其余的只是 workqueue 会重试的冲突
+  与 `AlreadyExists`。
 - **副本挂掉后**它的集群要等租约过期（约 35 秒）才有人接手；优雅退出时删掉自己的租约，立刻接手。
 - **环参数滚动更新期间不能改**，改要缩到 0。
 - **leader election、`-warm-standby` 在 standalone 分片下关闭**；RBAC 加 leases 的

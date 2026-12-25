@@ -311,12 +311,16 @@ operator with `--etcd-operator=external`.
    release; a retained data claim is owned by the cluster and goes with it) →
    terminating members (best-effort `MoveLeader`, quorum precheck,
    `MemberRemove`, delete Pod and claim, release finalizer; skipped while
-   the cluster is going) → CORRUPT alarm → NOSPACE alarm → promote a caught-up
+   the cluster is going) → CORRUPT alarm → NOSPACE alarm → remove ghosts (one
+   per pass: an entry no `EtcdMember` stands for, and a second entry at a
+   member's peer URL that two passes adding it as a learner at once left
+   behind, which would otherwise hold the pass on a learner that never
+   catches up while the status names the member twice) → promote a caught-up
    learner → add an unlisted member as a learner (all listed voters answering,
    claim first, one learner) → repair unready members (recreate ladder with
    `recreateCount`, replace on data loss or at 3; a member never Ready on its
    current template is neither recreated nor replaced and reports
-   `MemberNeverReady`) → remove ghosts → readiness
+   `MemberNeverReady`) → readiness
    gate → resume retained data (from zero: recreate the member named by
    `status.retainedDataClaim`, start its Pod on the retained claim without
    `MemberAddAsLearner`, then return the claim to the member once it is a
