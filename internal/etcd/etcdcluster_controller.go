@@ -228,14 +228,18 @@ type Options struct {
 	// over the Leases of the Deployment, and the three controllers pass over
 	// the objects whose shard key this replica owns alone. An event of an
 	// object another replica owns reaches no workqueue, and a request handed
-	// over all the same ends at the entry of the pass. Left nil, every
-	// replica passes over everything, and the leader election of the manager
-	// decides which one is active; a manager that shards needs none, every
-	// replica reconciling.
+	// over all the same ends at the entry of the pass. Each time the ring
+	// changes, the replica takes over the objects that came to be its. Left
+	// nil, every replica passes over everything, and the leader election of
+	// the manager decides which one is active; a manager that shards needs
+	// none, every replica reconciling.
 	Sharding *sharding.Config
 	// shard is the sharding SetupWithManager set up from Sharding: nil until
 	// then, and whenever Sharding is.
 	shard *sharding.Sharding
+	// takeover hands the controllers the objects the replica comes to own
+	// when the ring changes: SetupWithManager sets it up with the sharding.
+	takeover *takeover
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
@@ -722,7 +726,8 @@ func (o *Options) controllerOptions() controller.Options {
 // pass waiting for cert-manager to issue its certificates is woken by them
 // instead of by its requeue. Sharded (Options.Sharding), every source is
 // filtered besides: the event of an object of a shard another replica owns
-// enqueues nothing. Different clusters reconcile in parallel,
+// enqueues nothing, and the objects that come to be this replica's when the
+// ring changes are enqueued. Different clusters reconcile in parallel,
 // Options.MaxConcurrentReconciles at a time; one cluster reconciles one pass
 // at a time, each pass bounded by Options.ReconciliationTimeout. It also
 // indexes the EtcdMembers and the Pods of the cache by
@@ -758,6 +763,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// carries the cluster label. The filter is one for all the sources,
 		// and each keeps its own.
 		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
+		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.clusters, sharding.Key))
 	}
 	return controllers.Complete(r)
 }

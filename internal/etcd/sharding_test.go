@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"sync"
@@ -16,15 +17,20 @@ import (
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/transport"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
@@ -445,6 +451,439 @@ func TestOneReplicaReconcilesACluster(t *testing.T) {
 	})
 }
 
+// takeoverClusters is how many settled clusters the takeover tests build
+// before any replica starts: enough that every ring of two or three replicas
+// hands each of them some.
+const takeoverClusters = 16
+
+// A replica that comes to own a cluster starts passing over it with no event
+// to wake it, and what its pass finds is what etcd says. Replica a owns
+// settled clusters; a NOSPACE alarm goes up in the etcd of one of them that a
+// does not see — its dial hides the alarms, as if they went up while a was
+// on its way out — and a's Lease is deleted, no heartbeat to bring it back.
+// Both rings lose a; b lists the clusters from its cache and enqueues them,
+// and its pass over the alarmed one finds the alarm and remediates it.
+// Nothing of the cluster changed in Kubernetes from the alarm going up to
+// its remediation, and a, whose ring no longer holds itself, passes over
+// the cluster no more.
+func TestAReplicaTakesOverTheClustersOfTheReplicaWhoseLeaseWasDeleted(t *testing.T) {
+	const a, b = "etcd-operator-a", "etcd-operator-b"
+	f := newFleet(t, takeoverClusters, 1)
+	c := f.client
+	leaseNamespace := newNamespace(t, c)
+	// The Lease of a is deleted by the test and nothing brings it back: its
+	// heartbeat is an hour away, and its Lease would run out no sooner.
+	first := startReplicaWith(t, f.namespace, sharding.Config{PodName: a, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-",
+		HeartbeatInterval: time.Hour, LeaseDuration: 2 * time.Hour}, deafToAlarms(f.dial), settledEverySecond)
+	second := startReplicaWith(t, f.namespace, sharding.Config{PodName: b, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"},
+		f.dial, settledEverySecond, a, b)
+	awaitRing(t, first.shard, a, b)
+	mine, yours := f.clustersOf(first), f.clustersOf(second)
+	awaitDials(t, first, mine...)
+	awaitDials(t, second, yours...)
+	for _, name := range mine {
+		if second.dialled(name) != 0 {
+			t.Errorf("%s does not own EtcdCluster %s and dialed it %d times", second.pod, name, second.dialled(name))
+		}
+	}
+
+	// The alarm goes up in etcd alone. a, which owns the cluster, passes over
+	// it again and again and leaves the alarm be: it does not see it, and
+	// Kubernetes is told nothing of the alarm.
+	held := f.byName[mine[0]]
+	before := &etcdv1alpha1.EtcdCluster{}
+	fetch(t, c, before, f.namespace, held.cluster.Name)
+	armAlarm(t, held.protocol, "NOSPACE")
+	awaitDialsBeyond(t, first, map[string]int{held.cluster.Name: first.dialled(held.cluster.Name)}, 1, held.cluster.Name)
+	after := &etcdv1alpha1.EtcdCluster{}
+	fetch(t, c, after, f.namespace, held.cluster.Name)
+	if after.ResourceVersion != before.ResourceVersion {
+		t.Errorf("the alarm of %s should change nothing in Kubernetes, and EtcdCluster went from %s to %s",
+			held.cluster.Name, before.ResourceVersion, after.ResourceVersion)
+	}
+	if armed := alarmsOf(held.protocol); len(armed) != 1 {
+		t.Fatalf("the alarm of %s should be armed while %s owns the cluster, got %v", held.cluster.Name, a, armed)
+	}
+
+	// a's Lease is deleted; both rings lose a, and b's takes its clusters.
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "shard-" + a, Namespace: leaseNamespace}}
+	if err := c.Delete(t.Context(), lease); err != nil {
+		t.Fatalf("deleting the Lease of %s: %v", a, err)
+	}
+	awaitRing(t, first.shard, b)
+	awaitRing(t, second.shard, b)
+	// b's pass over the cluster found the alarm and remediated it, with no
+	// event of the cluster to wake it: the alarm is etcd's alone.
+	awaitDisarmed(t, held.protocol)
+	if second.dialled(held.cluster.Name) == 0 {
+		t.Errorf("%s took EtcdCluster %s over and never dialed it", second.pod, held.cluster.Name)
+	}
+	// Every cluster of a's is b's now, and b passed over each.
+	awaitDials(t, second, mine...)
+	for _, name := range yours {
+		if !second.owns(f.namespace, name) {
+			t.Errorf("EtcdCluster %s was %s's and its ring no longer holds it", name, second.pod)
+		}
+	}
+	// a's ring holds b alone: a requeue it still holds for a cluster comes
+	// back to a replica that does not own it, and ends there.
+	stale := first.dialled(held.cluster.Name)
+	if err := wait.PollUntilContextTimeout(t.Context(), 20*time.Millisecond, 3*time.Second, true,
+		func(context.Context) (bool, error) {
+			return first.dialled(held.cluster.Name) != stale, nil
+		}); err == nil {
+		t.Errorf("%s lost its Lease and still dialed EtcdCluster %s: %d dials, were %d",
+			first.pod, held.cluster.Name, first.dialled(held.cluster.Name), stale)
+	}
+	// The pass after the disarm reports the cluster Ready with no
+	// maintenance, as its owner does after a remediation.
+	stored := &etcdv1alpha1.EtcdCluster{}
+	if err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, 2*barrierTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			err := c.Get(ctx, client.ObjectKeyFromObject(held.cluster), stored)
+			return err == nil && isReady(stored) && stored.Status.Maintenance == nil, client.IgnoreNotFound(err)
+		}); err != nil {
+		t.Fatalf("EtcdCluster %s should be Ready with no maintenance once the alarm was remediated, got %+v",
+			held.cluster.Name, stored.Status)
+	}
+}
+
+// From two replicas to three with the managers running, and back to two: the
+// ring changes under them. Every cluster ends with exactly one owner, the
+// replica whose shard the ring puts it on, and none is left unmanaged: the
+// owner after each change passed over each cluster, the ones that moved with
+// no event of them to wake it. Once the ring is stable, each cluster is
+// passed over by its owner alone. The third replica stops gracefully: it
+// releases its Lease at once, long before it would run out, and the clusters
+// that were its go back to the other two.
+func TestAThirdReplicaTakesItsShareAndNoClusterIsLeftUnmanaged(t *testing.T) {
+	const a, b, c = "etcd-operator-a", "etcd-operator-b", "etcd-operator-c"
+	f := newFleet(t, takeoverClusters, 1)
+	leaseNamespace := newNamespace(t, f.client)
+	shard := func(pod string) sharding.Config {
+		return sharding.Config{PodName: pod, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"}
+	}
+	first := startReplicaWith(t, f.namespace, shard(a), f.dial, settledEverySecond)
+	second := startReplicaWith(t, f.namespace, shard(b), f.dial, settledEverySecond, a, b)
+	awaitRing(t, first.shard, a, b)
+	replicas := []*replica{first, second}
+	all := f.clusterNames()
+	before := ownersOf(t, replicas, f.namespace, all)
+	for _, r := range replicas {
+		awaitDials(t, r, ownedBy(before, r)...)
+	}
+	past := dialsOf(replicas, all)
+
+	third := startReplicaWith(t, f.namespace, shard(c), f.dial, settledEverySecond, a, b, c)
+	awaitRing(t, first.shard, a, b, c)
+	awaitRing(t, second.shard, a, b, c)
+	replicas = append(replicas, third)
+	// Exactly one of the three rings holds each cluster, and its replica
+	// passed over the cluster since the ring changed: one that moved was
+	// enqueued by the replica it came to, which had no requeue of it and no
+	// event of it.
+	after := ownersOf(t, replicas, f.namespace, all)
+	moved := 0
+	for _, name := range all {
+		awaitDialsBeyond(t, after[name], past[after[name]], 1, name)
+		if before[name] != after[name] {
+			moved++
+		}
+	}
+	if moved == 0 {
+		t.Fatalf("no cluster moved when %s joined the ring", c)
+	}
+	// Two settled passes of every cluster later, a requeue the change made
+	// stale has come back to a replica the cluster is no longer's, and was
+	// refused at the entry of its pass. From then on, over two passes more,
+	// each cluster is passed over by its owner alone.
+	settled := dialsOf(replicas, all)
+	for _, r := range replicas {
+		awaitDialsBeyond(t, r, settled[r], 2, ownedBy(after, r)...)
+	}
+	start := dialsOf(replicas, all)
+	for _, r := range replicas {
+		awaitDialsBeyond(t, r, start[r], 2, ownedBy(after, r)...)
+	}
+	end := dialsOf(replicas, all)
+	for _, name := range all {
+		for _, r := range replicas {
+			passes := end[r][name] - start[r][name]
+			switch {
+			case r == after[name] && passes == 0:
+				t.Errorf("%s owns EtcdCluster %s and did not pass over it once the ring was stable", r.pod, name)
+			case r != after[name] && passes != 0:
+				t.Errorf("%s does not own EtcdCluster %s, %s does, and passed over it %d times once the ring was stable",
+					r.pod, name, after[name].pod, passes)
+			}
+		}
+	}
+
+	// The third replica stops: its Lease is gone with it, and both rings lose
+	// it — within the barrier, not the 30 seconds its Lease had left. Each
+	// cluster that was its is passed over by the replica it came to, which
+	// held no requeue of it.
+	past = dialsOf(replicas[:2], all)
+	wasThirds := ownedBy(after, third)
+	if err := third.stop(); err != nil {
+		t.Fatalf("stopping %s: %v", c, err)
+	}
+	err := f.client.Get(t.Context(), client.ObjectKey{Namespace: leaseNamespace, Name: "shard-" + c}, &coordinationv1.Lease{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("the Lease of %s should be released once it stopped, got %v", c, err)
+	}
+	awaitRing(t, first.shard, a, b)
+	awaitRing(t, second.shard, a, b)
+	left := ownersOf(t, replicas[:2], f.namespace, all)
+	for _, name := range wasThirds {
+		awaitDialsBeyond(t, left[name], past[left[name]], 1, name)
+	}
+}
+
+// A member a user created by hand is passed over by the replica of its
+// cluster alone, and a snapshot by the replica of its own name alone, with
+// the Job it runs: before a move and after it. The replica that owns them
+// loses its Lease, no heartbeat bringing it back; the other takes the
+// cluster, the member and the snapshots over, and goes on where the first
+// stood — the Job of the running snapshot finishes and the one that waited
+// behind it starts — and the first writes about none of them again.
+func TestAManualMemberAndASnapshotFollowTheirShardThroughAMove(t *testing.T) {
+	const a, b = "etcd-operator-a", "etcd-operator-b"
+	c := newClient(t, nil)
+	namespace := newNamespace(t, c)
+	leaseNamespace := newNamespace(t, c)
+	s := newStorm(t, c, namespace, takeoverClusters, 0)
+	runWorld(t, s)
+	// The Lease of a is deleted by the test and nothing brings it back: its
+	// heartbeat is an hour away, and its Lease would run out no sooner.
+	first := startReplicaWith(t, namespace, sharding.Config{PodName: a, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-",
+		HeartbeatInterval: time.Hour, LeaseDuration: 2 * time.Hour}, s.dial, settledEverySecond)
+	second := startReplicaWith(t, namespace, sharding.Config{PodName: b, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"},
+		s.dial, settledEverySecond, a, b)
+	awaitRing(t, first.shard, a, b)
+	mine, yours := splitNames(t, "c", first.ownsIn(namespace), 2)
+	ctx := t.Context()
+	for _, name := range []string{mine[0], mine[1], yours[0]} {
+		if err := c.Create(ctx, newClusterUnstructured(t, namespace, name,
+			fmt.Sprintf(`{"version": %q, "replicas": 1}`, stormEtcdVersion))); err != nil {
+			t.Fatalf("creating EtcdCluster %s: %v", name, err)
+		}
+	}
+	awaitReady(t, c, namespace, []string{mine[0], mine[1], yours[0]})
+
+	// The member a user created by hand joins its cluster, and a alone writes
+	// about it and records its joining: b is not asked for it.
+	manual := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{
+		Name: mine[0] + "-join", Namespace: namespace, Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: mine[0]}}}
+	if err := c.Create(ctx, manual); err != nil {
+		t.Fatalf("creating EtcdMember %s: %v", manual.Name, err)
+	}
+	awaitReadyWith(t, c, namespace, mine[0], 2)
+	// Two snapshots of one cluster: the first runs its Job, the second waits
+	// behind it. a alone writes about both and their Jobs.
+	snaps, _ := splitNames(t, "snap", first.ownsIn(namespace), 2)
+	running, waiting := snaps[0], snaps[1]
+	for _, name := range snaps {
+		if err := c.Create(ctx, &etcdv1alpha1.EtcdSnapshot{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace, Labels: map[string]string{
+				etcdv1alpha1.EtcdClusterLabel: mine[1], etcdv1alpha1.EtcdMemberLabel: mine[1] + "-0"}},
+			Spec: etcdv1alpha1.EtcdSnapshotSpec{
+				Cluster: mine[1], Member: mine[1] + "-0", Destination: s3Destination("backups", "etcd/"+name+".db")},
+		}); err != nil {
+			t.Fatalf("creating EtcdSnapshot %s: %v", name, err)
+		}
+	}
+	awaitSnapshotPhase(t, c, namespace, running, etcdv1alpha1.EtcdSnapshotPhaseRunning)
+	awaitObject(t, c, &batchv1.Job{}, namespace, running)
+	awaitSnapshotPhase(t, c, namespace, waiting, etcdv1alpha1.EtcdSnapshotPhasePending)
+	behind := &etcdv1alpha1.EtcdSnapshot{}
+	fetch(t, c, behind, namespace, waiting)
+	if behind.Status.Reason != etcdv1alpha1.ReasonSnapshotAnotherRunning {
+		t.Fatalf("EtcdSnapshot %s should wait behind %s, got %+v", waiting, running, behind.Status)
+	}
+	for _, name := range []string{manual.Name, running, waiting} {
+		if second.wroteAbout(name) != 0 || second.eventsAbout(name) != 0 {
+			t.Errorf("%s does not own %s and left %d writes and %d events on it, want none",
+				second.pod, name, second.wroteAbout(name), second.eventsAbout(name))
+		}
+	}
+	// A snapshot records an event with its outcome alone.
+	if first.wroteAbout(manual.Name) == 0 || first.eventsAbout(manual.Name) == 0 {
+		t.Errorf("%s owns EtcdMember %s and left %d writes and %d events on it, want some", first.pod, manual.Name,
+			first.wroteAbout(manual.Name), first.eventsAbout(manual.Name))
+	}
+	for _, name := range snaps {
+		if first.wroteAbout(name) == 0 {
+			t.Errorf("%s owns EtcdSnapshot %s and left %d writes on it and its Job, want some", first.pod, name, first.wroteAbout(name))
+		}
+	}
+
+	// a's Lease is deleted; both rings lose a, and b's takes everything over.
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: "shard-" + a, Namespace: leaseNamespace}}
+	if err := c.Delete(ctx, lease); err != nil {
+		t.Fatalf("deleting the Lease of %s: %v", a, err)
+	}
+	awaitRing(t, first.shard, b)
+	awaitRing(t, second.shard, b)
+	replicas := []*replica{first, second}
+	// The cluster, with the member a user created by hand, and the two
+	// snapshots are b's now.
+	for _, name := range []string{mine[0], mine[1], running, waiting} {
+		if owner := ownerOf(t, replicas, namespace, name); owner != second {
+			t.Fatalf("%s owns %s after the move, want %s", owner.pod, name, second.pod)
+		}
+	}
+	// Two settled passes of the clusters later, a pass of a in flight when
+	// its ring changed is over, and from here on a writes about none of them.
+	awaitDialsBeyond(t, second, nil, 2, mine[0], mine[1])
+	wrote := map[string]int{}
+	for _, name := range []string{mine[0], running, waiting} {
+		wrote[name] = first.wroteAbout(name)
+	}
+
+	// The Job of the running snapshot finishes: its event is b's alone, and b
+	// reports it. The snapshot that waited behind it is started by b, which
+	// holds its requeue since the takeover.
+	finishJob(t, c, namespace, running)
+	awaitSnapshotPhase(t, c, namespace, running, etcdv1alpha1.EtcdSnapshotPhaseSucceeded)
+	awaitObject(t, c, &batchv1.Job{}, namespace, waiting)
+	awaitSnapshotPhase(t, c, namespace, waiting, etcdv1alpha1.EtcdSnapshotPhaseRunning)
+	// The Pod of the member a user created by hand goes, and b starts it
+	// again: the cluster is Ready with its two members as before.
+	pod := &corev1.Pod{}
+	fetch(t, c, pod, namespace, manual.Name)
+	if err := c.Delete(ctx, pod, client.GracePeriodSeconds(0)); err != nil {
+		t.Fatalf("deleting the Pod of EtcdMember %s: %v", manual.Name, err)
+	}
+	awaitObject(t, c, &corev1.Pod{}, namespace, manual.Name)
+	awaitReadyWith(t, c, namespace, mine[0], 2)
+	for _, name := range []string{mine[0], running, waiting} {
+		if first.wroteAbout(name) != wrote[name] {
+			t.Errorf("%s lost its Lease and wrote %d times about %s, were %d", first.pod, first.wroteAbout(name), name, wrote[name])
+		}
+		if second.wroteAbout(name) == 0 {
+			t.Errorf("%s took %s over and never wrote about it", second.pod, name)
+		}
+	}
+	if second.dialled(mine[0]) == 0 || second.dialled(mine[1]) == 0 {
+		t.Errorf("%s took the clusters of %s over and dialed them %d and %d times", second.pod, a,
+			second.dialled(mine[0]), second.dialled(mine[1]))
+	}
+}
+
+// A replica that starts over objects that are there already is handed them
+// by its first ring. The events of the initial lists of its controllers come
+// before the ring was computed, and are dropped as every event is until
+// then; the Lease of the replica is written late here, so that the ring is
+// computed after them. A cluster with an alarm in its etcd, a member a user
+// created by hand that has no Pod yet and a snapshot that has no Job yet
+// are each passed over by their controller once the ring exists.
+func TestAReplicaStartsOverTheObjectsThatWereThereBeforeItsRing(t *testing.T) {
+	f := newFleet(t, 3, 1)
+	c := f.client
+	leaseNamespace := newNamespace(t, c)
+	armAlarm(t, f.byName["c0"].protocol, "NOSPACE")
+	manual := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{
+		Name: "c1-join", Namespace: f.namespace, Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: "c1"}}}
+	f.create(manual)
+	snapshot := &etcdv1alpha1.EtcdSnapshot{
+		ObjectMeta: metav1.ObjectMeta{Name: "snap0", Namespace: f.namespace},
+		Spec: etcdv1alpha1.EtcdSnapshotSpec{
+			Cluster: "c2", Member: "c2-0", Destination: s3Destination("backups", "etcd/snap0.db")},
+	}
+	f.create(snapshot)
+	// cert-manager, for the certificates of the member a user created: the
+	// storm's stand-in issues them and nothing else is asked of it.
+	runWorld(t, newStorm(t, c, f.namespace, 0, 0))
+
+	lone := startReplicaOn(t, delayingLeaseWrites(testCfg, 5*time.Second), f.namespace,
+		sharding.Config{PodName: "etcd-operator-lone", LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"},
+		f.dial, nil, "etcd-operator-lone")
+	awaitDisarmed(t, f.byName["c0"].protocol)
+	awaitObject(t, c, &corev1.Pod{}, f.namespace, manual.Name)
+	awaitObject(t, c, &batchv1.Job{}, f.namespace, snapshot.Name)
+	if lone.dialled("c0") == 0 {
+		t.Errorf("%s owns EtcdCluster c0 and never dialed it", lone.pod)
+	}
+}
+
+// delayingLeaseWrites returns cfg with every write of a Lease held back by
+// delay: a replica computes its ring once its Lease is written, and so after
+// the initial lists of its controllers, whose events are dropped until then.
+func delayingLeaseWrites(cfg *rest.Config, delay time.Duration) *rest.Config {
+	cfg = rest.CopyConfig(cfg)
+	inner := cfg.WrapTransport
+	cfg.WrapTransport = transport.WrapperFunc(func(rt http.RoundTripper) http.RoundTripper {
+		if inner != nil {
+			rt = inner(rt)
+		}
+		return roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.Method != http.MethodGet && strings.Contains(r.URL.Path, "/leases") {
+				select {
+				case <-time.After(delay):
+				case <-r.Context().Done():
+				}
+			}
+			return rt.RoundTrip(r)
+		})
+	})
+	return cfg
+}
+
+// deafToAlarms is the dial of a replica that sees no alarm of a cluster,
+// everything else of the protocol being the cluster's: it stands for alarms
+// that go up while the replica that owns the cluster is on its way out.
+func deafToAlarms(dial DialFunc) DialFunc {
+	return func(ctx context.Context, endpoints []string, identity Identity) (Protocol, error) {
+		protocol, err := dial(ctx, endpoints, identity)
+		if err != nil {
+			return nil, err
+		}
+		return deafToAlarmsProtocol{Protocol: protocol}, nil
+	}
+}
+
+// deafToAlarmsProtocol is a protocol that reports no alarm.
+type deafToAlarmsProtocol struct {
+	Protocol
+}
+
+// Alarms answers that the cluster has none.
+func (p deafToAlarmsProtocol) Alarms(context.Context) ([]Alarm, error) {
+	return nil, nil
+}
+
+// armAlarm raises an alarm of the type on the first member the protocol
+// lists, a cluster with a revision to compact to: what etcd does, with no
+// event in Kubernetes.
+func armAlarm(t *testing.T, protocol *fakeProtocol, alarm string) {
+	t.Helper()
+	protocol.mu.Lock()
+	defer protocol.mu.Unlock()
+	if len(protocol.members) == 0 {
+		t.Fatalf("the protocol lists no member to raise a %s alarm on", alarm)
+	}
+	protocol.alarms = append(protocol.alarms, Alarm{Type: alarm, MemberID: protocol.members[0].ID})
+	protocol.revision = 42
+}
+
+// alarmsOf returns the alarms the protocol holds.
+func alarmsOf(protocol *fakeProtocol) []Alarm {
+	protocol.mu.Lock()
+	defer protocol.mu.Unlock()
+	return slices.Clone(protocol.alarms)
+}
+
+// awaitDisarmed waits until the protocol holds no alarm, and fails with the
+// alarms it still holds.
+func awaitDisarmed(t *testing.T, protocol *fakeProtocol) {
+	t.Helper()
+	if err := wait.PollUntilContextTimeout(t.Context(), 50*time.Millisecond, 2*time.Minute, true,
+		func(context.Context) (bool, error) { return len(alarmsOf(protocol)) == 0, nil }); err != nil {
+		t.Fatalf("the alarms %v were never remediated", alarmsOf(protocol))
+	}
+}
+
 // runnablesOf is the manager the controllers of a replica are registered on,
 // remembering every Runnable registered on it: SetupWithManager sets the
 // sharding up and keeps its handle to itself.
@@ -480,6 +919,9 @@ type replica struct {
 	dials   *clusterDials
 	events  *replicaRecorder
 	writes  *objectWrites
+	// stop ends the replica gracefully and returns what its manager ended
+	// with; the test ends the replica so when it did not.
+	stop func() error
 }
 
 // startReplica runs one replica of a sharded operator until the test ends: a
@@ -489,12 +931,32 @@ type replica struct {
 // named, when any is.
 func startReplica(t *testing.T, namespace string, cfg sharding.Config, dial DialFunc, members ...string) *replica {
 	t.Helper()
-	r := &replica{pod: cfg.PodName, dials: &clusterDials{inner: dial}, events: newReplicaRecorder(t.Context()), writes: &objectWrites{}}
-	startManagerWithCache(t, testCfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+	return startReplicaOn(t, testCfg, namespace, cfg, dial, nil, members...)
+}
+
+// startReplicaWith runs one replica as startReplica does, with tune changing
+// the Options of its controllers before they are registered, when given.
+func startReplicaWith(t *testing.T, namespace string, cfg sharding.Config, dial DialFunc, tune func(*Options),
+	members ...string) *replica {
+	t.Helper()
+	return startReplicaOn(t, testCfg, namespace, cfg, dial, tune, members...)
+}
+
+// startReplicaOn runs one replica as startReplicaWith does, its manager
+// talking to the API server through cfg.
+func startReplicaOn(t *testing.T, cfg *rest.Config, namespace string, shard sharding.Config, dial DialFunc,
+	tune func(*Options), members ...string) *replica {
+	t.Helper()
+	r := &replica{pod: shard.PodName, dials: &clusterDials{inner: dial}, events: newReplicaRecorder(t.Context()), writes: &objectWrites{}}
+	ctx, cancel := context.WithCancel(t.Context())
+	done := startManagerUntil(t, ctx, cfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
 		registered := &runnablesOf{Manager: mgr}
 		r.options = Options{
 			Client: r.writes.client(mgr.GetClient()), Scheme: etcdScheme, Recorder: r.events, Dial: r.dials.dial,
-			SnapshotAgentImage: testSnapshotAgentImage, Sharding: &cfg,
+			SnapshotAgentImage: testSnapshotAgentImage, Sharding: &shard,
+		}
+		if tune != nil {
+			tune(&r.options)
 		}
 		if err := SetupWithManager(registered, r.options); err != nil {
 			return err
@@ -507,8 +969,65 @@ func startReplica(t *testing.T, namespace string, cfg sharding.Config, dial Dial
 		r.options.PKI, r.options.APIReader = r.options.Client, mgr.GetAPIReader()
 		return nil
 	})
+	var once sync.Once
+	var stopped error
+	r.stop = func() error {
+		once.Do(func() {
+			cancel()
+			stopped = <-done
+		})
+		return stopped
+	}
+	t.Cleanup(func() {
+		if err := r.stop(); err != nil {
+			t.Errorf("stopping the manager of %s: %v", r.pod, err)
+		}
+	})
 	awaitRing(t, r.shard, members...)
 	return r
+}
+
+// startManagerUntil is startManagerWithCache with the manager running until
+// ctx is done rather than until the test ends: a test that stops a replica
+// while it goes on needs the two apart. It returns what the manager ended
+// with, once it did.
+func startManagerUntil(t *testing.T, ctx context.Context, cfg *rest.Config, cacheOptions cache.Options,
+	register func(ctrl.Manager) error) <-chan error {
+	t.Helper()
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:  etcdScheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		Cache:   cacheOptions,
+		// The managers of this package register controllers of the same names;
+		// a unique controller name only keeps the metrics of one apart.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	if err != nil {
+		t.Fatalf("creating the manager: %v", err)
+	}
+	if err := register(mgr); err != nil {
+		t.Fatalf("registering the controllers: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- mgr.Start(ctx) }()
+	if !mgr.GetCache().WaitForCacheSync(ctx) {
+		t.Fatal("the cache of the manager did not sync")
+	}
+	// The sources of the controllers create their informers after this;
+	// getting each kind's informer creates it and returns once it is synced.
+	for _, kind := range fleetKinds {
+		if _, err := mgr.GetCache().GetInformer(ctx, kind); err != nil {
+			t.Fatalf("syncing the informer of %T: %v", kind, err)
+		}
+	}
+	return done
+}
+
+// settledEverySecond is the tune of a replica whose settled clusters come
+// back every second: a requeue the ring makes stale is refused within one,
+// and a window of a few seconds holds passes of every cluster.
+func settledEverySecond(o *Options) {
+	o.SettledRequeue = time.Second
 }
 
 // startLonelyReplica runs one replica of a sharded operator over namespace,
@@ -540,6 +1059,109 @@ func (r *replica) owns(namespace, name string) bool {
 // namespace, an object placed under its own name.
 func (r *replica) ownsIn(namespace string) func(string) bool {
 	return func(name string) bool { return r.owns(namespace, name) }
+}
+
+// clusterNames returns the EtcdClusters of the fleet, by name.
+func (f *fleet) clusterNames() []string {
+	return slices.Sorted(maps.Keys(f.byName))
+}
+
+// clustersOf returns the EtcdClusters of the fleet whose shard the replica
+// owns, by name; it fails when there is none.
+func (f *fleet) clustersOf(r *replica) []string {
+	f.t.Helper()
+	var names []string
+	for name := range f.byName {
+		if r.owns(f.namespace, name) {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		f.t.Fatalf("no EtcdCluster of the fleet is %s's", r.pod)
+	}
+	slices.Sort(names)
+	return names
+}
+
+// ownersOf returns, by name, the owner among replicas of each object called
+// name in namespace, placed under its own name.
+func ownersOf(t *testing.T, replicas []*replica, namespace string, names []string) map[string]*replica {
+	t.Helper()
+	owners := map[string]*replica{}
+	for _, name := range names {
+		owners[name] = ownerOf(t, replicas, namespace, name)
+	}
+	return owners
+}
+
+// ownedBy returns, by name, the objects of owners whose owner is r.
+func ownedBy(owners map[string]*replica, r *replica) []string {
+	var names []string
+	for name, owner := range owners {
+		if owner == r {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// ownerOf returns the one replica among replicas whose shard holds the
+// object called name in namespace, placed under its own name, and fails
+// unless there is exactly one.
+func ownerOf(t *testing.T, replicas []*replica, namespace, name string) *replica {
+	t.Helper()
+	var owner *replica
+	for _, r := range replicas {
+		if !r.owns(namespace, name) {
+			continue
+		}
+		if owner != nil {
+			t.Fatalf("%s is owned by %s and %s both", name, owner.pod, r.pod)
+		}
+		owner = r
+	}
+	if owner == nil {
+		t.Fatalf("no replica owns %s", name)
+	}
+	return owner
+}
+
+// dialsOf returns how many times each replica dialed the protocol of each
+// cluster.
+func dialsOf(replicas []*replica, clusters []string) map[*replica]map[string]int {
+	counts := map[*replica]map[string]int{}
+	for _, r := range replicas {
+		counts[r] = map[string]int{}
+		for _, cluster := range clusters {
+			counts[r][cluster] = r.dialled(cluster)
+		}
+	}
+	return counts
+}
+
+// awaitDials waits until the replica dialed the protocol of each cluster.
+func awaitDials(t *testing.T, r *replica, clusters ...string) {
+	t.Helper()
+	awaitDialsBeyond(t, r, nil, 1, clusters...)
+}
+
+// awaitDialsBeyond waits until the replica dialed the protocol of each
+// cluster by times more than past says of it: a settled pass of a replica
+// that comes back every second is one a second.
+func awaitDialsBeyond(t *testing.T, r *replica, past map[string]int, by int, clusters ...string) {
+	t.Helper()
+	if err := wait.PollUntilContextTimeout(t.Context(), 20*time.Millisecond, time.Duration(by+2)*barrierTimeout, true,
+		func(context.Context) (bool, error) {
+			for _, cluster := range clusters {
+				if r.dialled(cluster) < past[cluster]+by {
+					return false, nil
+				}
+			}
+			return true, nil
+		}); err != nil {
+		t.Fatalf("%s did not come to dial %v %d times past %v", r.pod, clusters, by, past)
+	}
 }
 
 // dialled returns how many times the replica dialed the protocol of the
