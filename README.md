@@ -3,10 +3,12 @@
 Kubernetes operator for etcd clusters driven by the `etcd.crochee.io/v1alpha1` API:
 one member per `EtcdMember`, learner-first scaling, quorum-safe scale-down,
 ordinal-preserving replacement, alarm remediation, PodDisruptionBudgets,
-`Paused`, CA rotation and S3 snapshot bootstrap restore.
+`Paused`, CA rotation and S3 snapshot bootstrap restore. Deployed standalone,
+every replica is active: the replica count of its Deployment is the capacity.
 
 It runs standalone (`cmd/etcd-operator`) or is embedded in `kcm-operator` as a
-library (`api/v1alpha1` + `controller`) in the same process.
+library (`api/v1alpha1` + `controller`) in the same process; embedded, it is
+sharded only when the host asks for it.
 
 New to the operator? See [`docs/quickstart.md`](docs/quickstart.md).
 
@@ -67,7 +69,57 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   `docs/adr/0024-a-miss-of-the-label-scoped-cache-is-confirmed-not-fallen-back-on.md`).
   The
   readiness probe waits for the cache to sync, and the Deployment runs two
-  replicas behind a PodDisruptionBudget with graceful shutdown.
+  active replicas behind a PodDisruptionBudget with graceful shutdown.
+- **Every replica is active** (ADR 0025). The standalone operator runs
+  without leader election. Each replica keeps a Lease of its own in the
+  operator's namespace — `etcd-operator-shard-<pod name>`, labelled
+  `etcd.crochee.io/shard-member`, renewed every 10s to last 30s — and a
+  consistent-hash ring over the replicas whose Leases are alive says which
+  replica owns each shard key: `namespace/<cluster>` for a cluster and for
+  everything of it that carries its cluster label, `namespace/<owner>` for
+  what a controller owns, `namespace/<name>` for anything else; an
+  `EtcdSnapshot` and the Job named after it share one key. Every event
+  source of the three controllers is filtered by ownership, ownership is
+  checked again at the entry of every pass (a `RequeueAfter` skips the
+  event filters), and whenever the ring changes each replica lists what it
+  now owns from the cache and enqueues it — the shard takeover — so a
+  cluster that moved is picked up without any Kubernetes event. Nothing is
+  reconciled before a replica has computed its first ring. A replica that
+  crashes stays in the ring until its Lease runs out, about 35s after its
+  last renewal (30s and 5s of grace); a replica that stops gracefully
+  deletes its Lease and its clusters move at once. The RBAC for it is in
+  `config/rbac/cluster_role.yaml`: `list`, `watch`, `patch` and `delete`
+  on Leases, next to the `get`, `create`, `update` that the leader election
+  of `--sharding=false` takes — the heartbeat applies its Lease, the
+  ring's informer lists and watches them, a stopping replica deletes its
+  own.
+- **The handoff window has no fence.** While a shard moves — from the
+  start of a replica to its first ring, from a ring change to each replica
+  recomputing the ring, and for as long as a pass the previous owner
+  already started keeps running — two replicas may pass over the same
+  cluster at once. Nothing fences them off. A pass is level-triggered and
+  writes idempotently (create-then-`AlreadyExists`, patch by diff), and
+  every irreversible step takes a live-state precheck against etcd's own
+  member list or a quorum precheck; beyond that, two passes at once cost
+  conflicts the workqueue retries and `AlreadyExists`.
+  `internal/etcd/sharding_test.go` runs two and three sharded managers with
+  their own Leases and rings over one control plane: one owner per cluster;
+  a deleted Lease hands the clusters over and the new owner remediates an
+  alarm no Kubernetes event announced; a third replica takes its share and
+  no cluster is left unmanaged; a replica that stops gracefully releases
+  its Lease at once.
+  `internal/etcd/handoff_window_test.go` makes the window itself permanent:
+  two managers pass over one cluster at once for the whole test, their live
+  refreshes meeting before either acts, through a scale up and down, a
+  roll and a CA rotation, and what is left once both settle is asserted
+  against the same scenarios under one manager — the members the spec asks
+  for, by name, and no other, none a learner or a ghost, every claim in
+  place, authentication on, the status agreeing with etcd. It found one
+  harm, since fixed and covered by `ghost_test.go`: two passes could add
+  one member as a learner twice, and the second entry etcd then lists at
+  the member's peer URL kept the cluster from converging. A pass now
+  removes such a ghost before it promotes or adds, and names each member
+  once in its status.
 - Reconcile event filters drop status-only updates of the operator's own
   objects and kubelet Pod status churn the controller cannot act on; a
   settled pass performs zero writes and makes no request to the API server
@@ -317,11 +369,27 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     returns an error and is retried by the workqueue from what it kept;
     remediation progress is in `status.maintenance`.
   - `--namespace`: limits the whole watch, cache included, to one namespace.
-  - `-warm-standby`: off by default. On, the standby replica starts the
-    controller sources and fills its queues before it is leader
-    (controller-runtime's `EnableWarmup`, beta), so a leader switch does not
-    begin with a cold cache. The standby holds no etcd client: the pool runs
-    on the leader only. The Deployment turns it on.
+  - `--sharding`: on by default. Every replica keeps a Lease and reconciles
+    the shards a ring over the Leases of the replicas gives it, and the
+    operator holds no leader election. A replica is known to the ring by
+    `POD_NAME`, its Pod name, which the Deployment injects from the downward
+    API. `--sharding=false` is the single-leader operator it used to be:
+    the manager elects one replica by a Lease in `--leader-election-namespace`,
+    released when the operator stops, and that replica alone reconciles.
+  - `--shard-lease-namespace`: where the replicas keep their Leases, the
+    operator's own namespace whatever the namespaces of its clusters are.
+    Empty takes the `POD_NAMESPACE` environment variable, which the
+    Deployment injects the same way.
+  - `--shard-lease-prefix`: what the names of the Leases of this Deployment
+    start with, telling them from the other Leases of the namespace; the
+    Lease of a replica is the prefix and its Pod name,
+    `etcd-operator-shard-<pod name>` by default.
+  - `-warm-standby`: for `--sharding=false` alone, off by default. On, the
+    standby replica starts the controller sources and fills its queues
+    before it is leader (controller-runtime's `EnableWarmup`, beta), so a
+    leader switch does not begin with a cold cache. The standby holds no
+    etcd client: the pool runs on the leader only. With `--sharding` the
+    binary refuses it: there is no standby.
 - **Fixed bounds.** The protocol client pool keeps one etcd client per
   endpoints + identity (a renewed certificate or a rotated CA is another
   client), closes a client idle for `max(90s, 2 × settled requeue)` (90s at
@@ -355,10 +423,16 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   index (ADR 0020; mean 2.53ms at 300 clusters, 2.56ms at 1000). What grows
   is per cluster, about 330KiB of resident memory (the difference between
   the two runs over 700 clusters) and four pool entries (a main client and
-  one per member), so one process is bounded by its memory and by the pool
-  cap. One process targets 1000 clusters in one namespace; a fleet beyond
-  that is split with `--namespace` (one operator per namespace or group of
-  namespaces); there is no label sharding.
+  one per member), so one replica is bounded by its memory and by the pool
+  cap. With every replica active the two parts no longer grow the same
+  way: the pool entries are those of its shard alone, while the cache, the
+  queues and the wake-ups are those of the whole fleet, since every replica
+  watches and caches every object. The Deployment is sized for one replica
+  holding all 1000 clusters of the run; a larger fleet gets more replicas
+  (`kubectl scale deployment/etcd-operator -n etcd-operator-system
+  --replicas=<n>`), and the ring moves clusters to them with nothing done
+  by hand. `--namespace` still splits a fleet over several Deployments when
+  that is wanted.
 - **Capacity.** `config/manager/deployment.yaml` is sized from the
   1000-cluster run and the client costs above, with the arithmetic in its
   comments: 396MiB of operator plus 567MiB of etcd clients comes to 963MiB,
@@ -366,16 +440,32 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   third above 963MiB, 256MiB under the limit); the 0.16 core of the run
   plus the etcd RPCs it faked (about 0.25ms each over the warm connections,
   eight in a pass of three members) comes to about 0.23 core and gives a
-  limit of 2. The requests reserve what about 400 clusters need (512Mi,
+  limit of 2. That was measured on one process holding every cluster. With
+  every replica active the 396MiB stays whole on each replica, since the
+  cache is not shared, and the 567MiB is the etcd connections of its shard
+  alone; nothing was measured again for a sharded fleet, so a replica keeps
+  the size of one holding all 1000 clusters and a larger fleet is carried
+  by more of them. The requests reserve what about 400 clusters need (512Mi,
   250m CPU) so a small cluster can schedule both replicas; a fleet near the
-  target raises them to its expected usage (1Gi, 1 CPU). It passes
-  `-max-concurrent-reconciles=16` and `-warm-standby`, and leaves the pool at
-  its default cap (`--max-etcd-clients`). A smaller fleet can lower the
-  requests and the limits.
+  target raises them to its expected usage (1Gi, 1 CPU). It runs two
+  replicas with no leader election, injects `POD_NAME` and `POD_NAMESPACE`
+  from the downward API, passes `-max-concurrent-reconciles=16`, and leaves
+  the pool at its default cap (`--max-etcd-clients`). The ring's parameters
+  (509 partitions, 20 virtual nodes per replica, a load bound of 1.25) are
+  compiled in, not flags, and have to be the same on every replica: a
+  release that changes them is deployed with the Deployment scaled to 0
+  first, because in a rolling update the old and the new replica would
+  compute different rings. A smaller fleet can lower the requests and the
+  limits.
 - **What to watch.** `etcd_operator_client_pool_entries` near
   `--max-etcd-clients` (4096) or a rising
-  `etcd_operator_client_pool_evictions_total`: the cap is reached, split by
-  `--namespace` or raise the cap together with the memory limit.
+  `etcd_operator_client_pool_evictions_total`: the cap is reached; scale
+  the Deployment, or raise the cap together with the memory limit. The
+  ring: `kubectl get leases -l etcd.crochee.io/shard-member -n
+  etcd-operator-system -o custom-columns=NAME:.metadata.name,RENEWED:.spec.renewTime`
+  lists one Lease per replica and when it was last renewed; one not renewed
+  for 35s is a replica the others have dropped from the ring and taken over
+  from.
   `etcd_operator_client_pool_misses_total`: flat once the fleet is settled
   (a miss follows a certificate renewal, a CA rotation, or a lease dropped
   at release because its call hit a deadline).
@@ -449,13 +539,22 @@ unless `Options.Dial` is set, and `Options.ClientCAs`, always: it is a
 `NewClientCAStore` whose TTL is the settled requeue, which
 `etcd.SetupWithManager` sets (`controller.Options` has no field of its own).
 The cluster label index is served by that cache alone: `Options.Client` is
-the manager's client, never one talking straight to the API server. The
-warm standby is the host's to choose: controller-runtime's manager option
-`EnableWarmup`, which the standalone binary passes for `-warm-standby`. The
-knobs of the [Scale and cost](#scale-and-cost) section are
-`controller.Options` fields with the same defaults as the flags:
-`MaxConcurrentReconciles`, `ReconciliationTimeout`, `SettledRequeue`,
-`FormingProtocolTimeout`, `MaxEtcdClients`.
+the manager's client, never one talking straight to the API server.
+Sharding is the host's to choose, through `controller.Options.Sharding`.
+Nil, the default, is not sharded: every replica of the host would pass over
+every cluster, so the host's own leader election decides which one is
+active. A `controller.Sharding` (`PodName`, `LeaseNamespace`, `LeasePrefix`;
+a zero field takes `POD_NAME`, `POD_NAMESPACE` and the operator's own
+prefix) registers the Lease heartbeat of the replica and the ring, and a
+host that shards needs no leader election for the operator. Its
+ServiceAccount needs `list`, `watch`, `patch` and `delete` on Leases besides
+the `get`, `create`, `update` of leader election, the rules
+`config/rbac/cluster_role.yaml` holds. The standalone binary passes it for
+`--sharding` and nil for `--sharding=false`. The knobs of the [Scale and
+cost](#scale-and-cost) section are `controller.Options` fields with the
+same defaults as the flags: `MaxConcurrentReconciles`,
+`ReconciliationTimeout`, `SettledRequeue`, `FormingProtocolTimeout`,
+`MaxEtcdClients`.
 
 `kcm` imports `github.com/crochee/etcd-operator/api/v1alpha1` and
 `github.com/crochee/etcd-operator/controller`, registers the scheme and calls

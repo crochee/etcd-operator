@@ -6,7 +6,8 @@ metadata:
     app.kubernetes.io/name: etcd-operator
     app.kubernetes.io/part-of: etcd-operator
 spec:
-  # Two replicas with leader election: one may be disrupted at a time.
+  # Two active replicas: one may be evicted at a time, so a node drain always
+  # leaves a replica to take over the clusters of the one that goes.
   maxUnavailable: 1
   selector:
     matchLabels:
