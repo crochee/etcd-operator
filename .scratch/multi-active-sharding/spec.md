@@ -101,9 +101,11 @@ Status: ready-for-agent
   断言收敛后的不变量——etcd 成员等于 spec、claim 都在、认证开着、状态一致。过程中允许出现
   「同时加了两个 learner」这类短暂偏离。这个用例是「无栅栏无害」的证据；查出危害就重新讨论栅栏。
 - **kind e2e** 加一例：两个活跃副本，`kubectl scale` 2→3→2，再滚动重启，集群一直 Ready，告警和
-  备份不丢。
-- **纯单测**：`internal/sharding`——同一个键在同样的成员集合下归同一个副本、加减成员只搬走必要
-  的键、键函数对四类对象（带 cluster label、有 owner、snapshot、Job）给出预期的键、租约过期判定。
+  备份不丢。告警这一半由 envtest 的接手测试作证（原主的租约被删后，新主在没有 K8s 事件时处置告警，
+  `TestAReplicaTakesOverTheClustersOfTheReplicaWhoseLeaseWasDeleted`）；kind 用例不断言告警，它证明的是备份。
+- **纯单测**：`internal/sharding`——同一个键在同样的成员集合下归同一个副本、删一个成员只搬走它的键、
+  加一个成员搬走的比按成员数取模少（但远多于新副本那一份，见 Further Notes）、键函数对四类对象（带
+  cluster label、有 owner、snapshot、Job）给出预期的键、租约过期判定。
 - 现有套件在不分片下原样通过；`make scale` / `make create` 在单成员下数字不变。
 - 每个票据先写会失败的测试再改实现；`make fmt vet lint manifests`、`go mod tidy -diff`、
   `crapper .`、`dryer .` 全绿才算完成。
@@ -128,3 +130,6 @@ Status: ready-for-agent
 - 今天的实测背景：1000 个三成员集群稳态 33 passes/s、进程 396 MiB + 连接池约 567 MiB、约 0.16 核；
   创建风暴 1000 个集群 86–97 秒；连接池上限 4096 ≈ 1024 个三成员集群。
 - 「一个集群只被一个副本调谐」是稳态下的性质，换片窗口内不成立（见并发窗口）。
+- 加一个副本搬动的键远多于新副本那一份：环的负载上界在成员变化时把分区重新摊开，留下的副本之间也互搬。
+  实测 1000 个分片键、300 组随机 Pod 名，1→2 搬 35%–65%，2→3 搬 16%–64%，3→4 搬 11%–60%；份额不均匀
+  但有界，2 个副本 35%–65%，4 个副本 5%–35%。数字与测法记在 ADR 0025。只搬必要的键需要归属粘性的环，没有做。

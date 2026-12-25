@@ -471,7 +471,8 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 // stands for: one no EtcdMember claims, and one a second entry was added for
 // while the first stands — two passes adding one member as a learner at
 // once. Such a member never starts, so the pass takes it out before it waits
-// on it as a learner that has to catch up.
+// on it as a learner that has to catch up. The event says which kind left,
+// and names the member a second entry duplicated.
 func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
 	ghosts := p.membership.ghosts()
 	if len(ghosts) == 0 {
@@ -490,10 +491,14 @@ func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
 	if name == "" {
 		name = id
 	}
+	why := "no EtcdMember stands for it"
+	if member := p.membership.memberFor(entry); member != nil {
+		why = "a second entry for EtcdMember " + member.Name
+	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
-		"removed %s from the etcd configuration: no EtcdMember stands for it", name)
+		"removed %s from the etcd configuration: %s", name, why)
 	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
-		"removed %s from the etcd configuration: no EtcdMember stands for it", name), nil
+		"removed %s from the etcd configuration: %s", name, why), nil
 }
 
 // readinessGate stops every strategic change while any existing member is not

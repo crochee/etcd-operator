@@ -93,6 +93,23 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   of `--sharding=false` takes — the heartbeat applies its Lease, the
   ring's informer lists and watches them, a stopping replica deletes its
   own.
+- **Scaling the Deployment moves more clusters than the new replica's
+  share.** The ring has a load bound, so when a replica joins it spreads
+  the partitions again, and the replicas that stayed swap clusters between
+  them. Measured on 1000 shard keys over 300 sets of pod names: adding one
+  replica to two moved 16–64% of the keys (39% on average), to three
+  11–60%, to four 6–55%; the shares are uneven too, 35–65% with two
+  replicas and 5–35% with four. Every cluster that moves crosses the
+  handoff window, so scale up at a quiet moment; a rollout of two replicas
+  moves every cluster at least once (ADR 0025). Where to see a takeover: the
+  replica that computed a new ring logs `the shard ring changed`, and
+  `the shard takeover` with the `members` of the ring and how many
+  `etcdclusters`, `etcdmembers` and `etcdsnapshots` it handed to its
+  controllers; its metrics carry `etcd_operator_shard_ring_members` (the
+  replicas of the ring), `etcd_operator_shard_takeover_objects_total` (what
+  its takeovers handed over, by `kind`) and
+  `etcd_operator_shard_owned_objects` (what it owns, by `kind`, as its last
+  takeover found it).
 - **The handoff window has no fence.** While a shard moves — from the
   start of a replica to its first ring, from a ring change to each replica
   recomputing the ring, and for as long as a pass the previous owner
