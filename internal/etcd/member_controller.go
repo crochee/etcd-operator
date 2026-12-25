@@ -39,7 +39,8 @@ type EtcdMemberReconciler struct {
 // member label), so that a pass waiting for cert-manager to issue the
 // certificates of its Pod is woken by them instead of by its requeue.
 // Sharded (Options.Sharding), every source is filtered besides: the event of
-// a member of a shard another replica owns enqueues nothing.
+// a member of a shard another replica owns enqueues nothing, and the members
+// that come to be this replica's when the ring changes are enqueued.
 // Members reconcile in parallel, Options.MaxConcurrentReconciles at a time,
 // one pass per member at a time, each pass bounded by
 // Options.ReconciliationTimeout.
@@ -60,6 +61,7 @@ func (r *EtcdMemberReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		// object is that of the member it maps to. The filter is one for all
 		// the sources, and each keeps its own.
 		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
+		controllers = controllers.WatchesRawSource(r.takeover.source(r.takeover.members, sharding.Key))
 	}
 	return controllers.Complete(r)
 }

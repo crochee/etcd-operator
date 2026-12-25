@@ -20,8 +20,9 @@ import (
 // recorder are the manager's, the pool holds 4096 clients, and the Client CA
 // Secrets of a namespace are listed again at most once per settled requeue.
 // With opts.Sharding, the operator is one replica of a sharded one: its
-// Lease heartbeat and ring are registered on mgr too, and the controllers
-// pass over the shards this replica owns alone.
+// Lease heartbeat and ring are registered on mgr too, the controllers pass
+// over the shards this replica owns alone, and each time the ring changes
+// the replica takes over the objects that came to be its.
 func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
@@ -34,6 +35,11 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 		}
 		// The controllers go by the handle; the Config was the request for it.
 		options.Sharding, options.shard = nil, shard
+		handover, err := newTakeover(mgr, shard)
+		if err != nil {
+			return err
+		}
+		options.takeover = handover
 	}
 	if options.PKI == nil {
 		options.PKI = options.Client
