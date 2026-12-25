@@ -191,3 +191,19 @@ _Avoid_: CA renewal, root rotation
 **Confirmed miss**:
 label 作用域缓存未命中时向 API server 的一次直读确认，只在「Certificate 已签发而它签出的 Secret 不在缓存里」时发生：区分「Secret 还没写出来」（仍 `CertificatesPending`）与「Secret 在但不带本集群 label、不是本集群的」（报 `ObjectConflict`）。缓存未命中本身从不 fallback——缓存里没有，只说明它不是 operator 的对象。
 _Avoid_: cache fallback, read-through
+
+**Shard**:
+多活分片里一个副本负责的那部分对象：分片键经一致性哈希环（带负载上界）落到某个副本，环的成员是各副本的 Lease 心跳。standalone 默认多活（leader election 关掉）；宿主内嵌时可选，不分片时由宿主的 leader election 决定谁活跃。
+_Avoid_: partition（环的分区，不是分片）
+
+**Shard key**:
+决定对象落哪个分片的字符串：带 `etcd.crochee.io/cluster` label 的对象用 `namespace/<label 的值>`（集群的一切同片），否则有 controller owner 的用 `namespace/<owner 名>`，否则 `namespace/<名>`（`EtcdSnapshot` 和它的 Job 同键）。归属在每个 pass 入口再查一次，因为 `RequeueAfter` 不过事件过滤。
+_Avoid_: hash key, partition key
+
+**Shard takeover**:
+环成员变化后，副本从缓存列出自己名下的 `EtcdCluster` / `EtcdMember` / `EtcdSnapshot` 并入队；启动时也做一次。没有它，移走的集群在新主上没有任何 pass——etcd 侧的变化不产生 K8s 事件。
+_Avoid_: rebalance, resync
+
+**Handoff window**:
+换片时两个副本可能同时调谐一个集群的短暂窗口：启动到第一次成员同步之间、环变化到两边各自更新之间、旧主 in-flight 的 pass。不做栅栏，靠 pass 的 level-triggered、live-state 预检和 quorum 预检收敛，测试断言收敛后的不变量。
+_Avoid_: split brain（分片不是脑裂）
