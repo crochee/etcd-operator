@@ -90,7 +90,10 @@ func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, 
 // into, once cert-manager has written them all; until then it returns nil and
 // the stage the pass reports. The Issuer the spec names has to exist, and a
 // Certificate cert-manager failed to issue is reported as such rather than
-// waited for. The peer and server certificates are the members' own.
+// waited for. A Secret the scoped cache does not hold although its Certificate
+// is issued is confirmed straight from the API server: one that exists without
+// the label of the cluster is reported as the object in the way. The peer and
+// server certificates are the members' own.
 func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage) {
 	issuerName := cluster.Name + caSuffix
@@ -117,6 +120,7 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		return nil, stage{err: &permanentError{err: err}}
 	}
 	names := make([]string, 0, len(certificates))
+	issued := make(map[string]bool, len(certificates))
 	for _, certificate := range certificates {
 		stored := &certmanagerv1.Certificate{}
 		err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: certificate.Name}, stored)
@@ -126,9 +130,11 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		case err != nil:
 			return nil, stage{err: fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)}
 		}
-		if state, message := certstate.StateOf(stored); state == certstate.Failed {
+		state, message := certstate.StateOf(stored)
+		if state == certstate.Failed {
 			return nil, failed(etcdv1alpha1.ReasonEtcdCertificatesFailed, "cert-manager failed to issue Certificate %s: %s", certificate.Name, message)
 		}
+		issued[certificate.Name] = state == certstate.Issued
 		if certificate.Name != cluster.Name+caSuffix {
 			names = append(names, certificate.Name)
 		}
@@ -136,8 +142,22 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	secrets := make(map[string]*corev1.Secret, len(names))
 	for _, name := range names {
 		secret := &corev1.Secret{}
-		err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, secret)
+		key := client.ObjectKey{Namespace: cluster.Namespace, Name: name}
+		err := r.PKI.Get(ctx, key, secret)
 		if apierrors.IsNotFound(err) {
+			if issued[name] {
+				// cert-manager issued the Certificate, so it wrote the Secret:
+				// the cache scoped to the cluster label not holding it means
+				// the Secret is not the cluster's, not that it is not there.
+				switch confirmErr := r.directReader().Get(ctx, key, secret); {
+				case confirmErr == nil && secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name:
+					return nil, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
+						"Secret %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it: put the label back, or delete the Secret for cert-manager to issue it again",
+						name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name)
+				case confirmErr != nil && !apierrors.IsNotFound(confirmErr):
+					return nil, stage{err: fmt.Errorf("confirming the Secret %s/%s: %w", cluster.Namespace, name, confirmErr)}
+				}
+			}
 			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is missing", name)
 		}
 		if err != nil {

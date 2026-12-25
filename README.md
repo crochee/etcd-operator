@@ -59,7 +59,13 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   Secrets, listed at most once per namespace per settled period) is read
   straight from the API server, and so is every read before an irreversible
   decision (see
-  `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`). The
+  `docs/adr/0018-pki-reads-come-from-the-label-scoped-cache.md`). A miss of
+  the label-scoped cache is not a fallback to the API server: the one a pass
+  confirms is an issued Secret its Certificate says is issued, and a Secret
+  that exists without the cluster label is reported as `ObjectConflict`
+  instead of waited for (see
+  `docs/adr/0024-a-miss-of-the-label-scoped-cache-is-confirmed-not-fallen-back-on.md`).
+  The
   readiness probe waits for the cache to sync, and the Deployment runs two
   replicas behind a PodDisruptionBudget with graceful shutdown.
 - Reconcile event filters drop status-only updates of the operator's own

@@ -187,3 +187,7 @@ _Avoid_: CA configmap（泛称时）
 **CA rotation**:
 自建 CA 的 `EtcdCluster` 换根的三阶段：`Overlap`（新 CA 由旧 CA 签发、信任点持旧+新、叶子重签）、`Waiting`（等每个成员运行新证书与旧+新信任包）、`Complete`（只留新 CA、退役旧根）。由 `spec.ca.rotateBefore` 到期或注解 `etcd.crochee.io/rotate-ca` 触发，状态在 `status.ca.rotation`，条件 `CARotated`。
 _Avoid_: CA renewal, root rotation
+
+**Confirmed miss**:
+label 作用域缓存未命中时向 API server 的一次直读确认，只在「Certificate 已签发而它签出的 Secret 不在缓存里」时发生：区分「Secret 还没写出来」（仍 `CertificatesPending`）与「Secret 在但不带本集群 label、不是本集群的」（报 `ObjectConflict`）。缓存未命中本身从不 fallback——缓存里没有，只说明它不是 operator 的对象。
+_Avoid_: cache fallback, read-through

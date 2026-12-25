@@ -280,7 +280,15 @@ operator with `--etcd-operator=external`.
    Client CA Secrets, the credentials and CA Secret of a snapshot. So is every
    read before an irreversible decision (deleting a cluster's or a member's
    Secrets and Certificates, the ownership check after a create collision,
-   asking cert-manager to reissue). The Client CA Secrets are listed through
+   asking cert-manager to reissue). A miss of that cache is not a fallback to
+   the API server: an object it does not hold is not the cluster's for that
+   reason, and a pass that confirmed every miss would ask the API server for
+   each Secret that is not issued yet. The one miss a pass confirms straight
+   from the API server is an issued Secret its Certificate says is issued
+   (`issued` in `internal/etcd/pki.go`): a Secret that exists without the
+   cluster label is reported as `ObjectConflict`, not waited for (see
+   `docs/adr/0024-a-miss-of-the-label-scoped-cache-is-confirmed-not-fallen-back-on.md`).
+   The Client CA Secrets are listed through
    one list per namespace (`Options.ClientCAs`, always a
    `NewClientCAStore(ttl, now)` with the settled period as its TTL), each
    refreshed at most once per settled period; a `--namespace` operator lists

@@ -157,27 +157,31 @@ func convergeStored[T interface {
 }
 
 // ensureFinalizer adds finalizer to obj when it is not there yet, and reports
-// whether it wrote. obj is the object as the API server last returned it, so
-// the patch carries its resourceVersion.
+// whether it wrote. The patch carries the resourceVersion of obj, which is
+// the object as the API server last returned it: a finalizer list is
+// replaced whole, so a patch on an object that has changed since would drop
+// the finalizers of others, and the API server refuses it with a conflict
+// instead.
 func ensureFinalizer(ctx context.Context, c client.Client, obj client.Object, finalizer string) (bool, error) {
 	if slices.Contains(obj.GetFinalizers(), finalizer) {
 		return false, nil
 	}
 	base := obj.DeepCopyObject().(client.Object)
 	obj.SetFinalizers(append(slices.Clone(obj.GetFinalizers()), finalizer))
-	return true, c.Patch(ctx, obj, client.MergeFrom(base))
+	return true, c.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 // releaseFinalizer takes finalizer off obj when it is there, and reports
 // whether it wrote. What the finalizer held is the garbage collector's once
-// the reference is gone.
+// the reference is gone. The patch carries the resourceVersion of obj, as
+// the one of ensureFinalizer does.
 func releaseFinalizer(ctx context.Context, c client.Client, obj client.Object, finalizer string) (bool, error) {
 	if !slices.Contains(obj.GetFinalizers(), finalizer) {
 		return false, nil
 	}
 	base := obj.DeepCopyObject().(client.Object)
 	obj.SetFinalizers(slices.DeleteFunc(slices.Clone(obj.GetFinalizers()), func(f string) bool { return f == finalizer }))
-	return true, c.Patch(ctx, obj, client.MergeFrom(base))
+	return true, c.Patch(ctx, obj, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
 }
 
 // deleteForeground deletes obj with foreground propagation: its dependents
