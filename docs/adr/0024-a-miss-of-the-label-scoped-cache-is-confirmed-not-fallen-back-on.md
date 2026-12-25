@@ -16,12 +16,19 @@ status: accepted
 ## Decision
 
 - **不引入 `ShardedClient`，不做未命中 fallback。**
-- **吸收「显式确认」，用在唯一需要区分的调用点**：`issued`（`internal/etcd/pki.go`）。Certificate
+- **吸收「显式确认」，先用在集群级的调用点**：`issued`（`internal/etcd/pki.go`）。Certificate
   已签发（Ready=True）而它签出的 Secret 不在缓存里时，直读一次 API Server：
   - 存在但不带本集群的 cluster label → `ObjectConflict`（`Failed`），消息说出怎么修；
   - 不存在 → 仍 `CertificatesPending`（cert-manager 的 Secret 被删了，它会再签）；
   - 存在且带本集群 label → 缓存还没追上，照旧等待。
   - Certificate 未签发时不确认：那时 Secret 本来就该不在。
+- **成员级的 Secret 同样确认**（peer / server，原先留给单独的决定）：
+  `confirmMemberSecrets`（同文件）。只查没有 Pod 可跑（不存在或正在删除）的成员。
+  - 何时查，看它是否在当前模板下应答过：从未应答过 → 立即查，在报 `MemberNeverReady` 或滚动
+    它之前；此前应答过 → 只在就绪超时之后查，Pod 的正常重建不花请求。
+  - 存在但不带本集群的 cluster label → `ObjectConflict`（`Failed`），消息点名 Secret、成员和
+    label，并说出怎么修（把 label 放回去，或删掉 Secret 让 cert-manager 再签）；
+  - 不存在，或存在且带本集群 label → 照旧等待；Certificate 未签发时不查。
 - **finalizer 的写带 resourceVersion**：`ensureFinalizer` 与 `releaseFinalizer`
   （`internal/etcd/converge.go`）的 patch 用 `MergeFromWithOptimisticLock`。finalizer 列表在 merge
   patch 里被整体替换，不带乐观锁的 patch 会把别人在读与写之间加的 finalizer 无声丢掉。
@@ -55,8 +62,13 @@ status: accepted
 ## Consequences
 
 - **稳态与成形期不变**：稳态命中缓存；成形期 Certificate 未签发不确认。单测钉住两条路径的直读
-  次数都是 0（`internal/etcd/pki_confirm_test.go`）。
+  次数都是 0（`internal/etcd/pki_confirm_test.go`）。成员级同理：稳态的成员有 Pod 可跑，不查；
+  成形期签出的 Secret 带 cluster label、在缓存里，查也不直读。单测同样钉住缓存在和 Certificate
+  未签发两条路径的直读次数是 0（`internal/etcd/member_secret_confirm_test.go`）。
 - **多出的直读**：只在「已签发却看不到」时，一次 GET。
+- **成员级确认多出的直读**（按代码路径推得，未量）：报一次 `ObjectConflict` 直读一次，至多两次
+  （peer 的 Secret 不在、server 的才挡路），`failed` 一分钟后重来；Secret 确实不在时，成员停在这种
+  状态的每一轮 pass 为每个不在缓存里的已签发 Secret 各直读一次，直到 cert-manager 把它再签出来。
 - **finalizer 的 patch 现在会冲突**：object 在读与写之间被改过时，pass 报错重试，多一趟 pass；
   丢别人 finalizer 的窗口没有了。量过（`make create`，1000 个三成员集群、16 个 worker、Pod 10 秒后
   应答）：带乐观锁的 finalizer patch 没有冲突（出错的 pass 为 0），全部 Ready 1m25.7s，与改动前
@@ -65,11 +77,9 @@ status: accepted
   修法，而不是悄悄继续。
 - **没有量过的**：真 cert-manager 下「Ready 事件与 Secret 事件到达的先后」决定成形期有多少 pass
   会撞上「已签发、缓存里还没有」；那时的确认读到带 label 的 Secret，按等待处理，不报错。压测的
-  替身不置 Ready，所以 `make create` 量不到这条路径。
+  替身不置 Ready，所以 `make create` 量不到这条路径。成员级的确认撞的也是这个窗口，读到的
+  一样是带 label 的 Secret，照旧等待。
 - **仍不处理，留给单独的决定**：
-  - 成员级 Secret（peer/server）未命中不确认：成员起不来，集群报 `MemberNotReady` /
-    `MemberNeverReady`；recreate ladder 需要 Running Pod，所以成员不会被替换。诊断要说真话需要
-    EtcdMember 上新的状态。
   - 缓存命中时不校验 cluster label 的值：名字对、带任意 cluster label 的 Secret 会被当成该集群的
     签出 Secret。
 - **复审触发**：给 EtcdMember 加状态来说明签出 Secret 的问题；或缓存的作用域不再是 label。

@@ -6,8 +6,8 @@
 
 **Status:** ready-for-agent
 
-- [ ] 单测覆盖四条路径：缓存在、存在但不带本集群 label、不存在、Certificate 未签发；各自的阶段、原因和直读次数都对
-- [ ] 缓存在和 Certificate 未签发两条路径的直读次数是 0
-- [ ] 报 `ObjectConflict` 的消息点名 Secret、成员和 label
-- [ ] 稳态和成形期的 API 请求数不变（稳态预算测试照旧通过）
+- [x] 单测覆盖四条路径：缓存在、存在但不带本集群 label、不存在、Certificate 未签发；各自的阶段、原因和直读次数都对
+- [x] 缓存在和 Certificate 未签发两条路径的直读次数是 0
+- [x] 报 `ObjectConflict` 的消息点名 Secret、成员和 label
+- [x] 稳态和成形期的 API 请求数不变（稳态预算测试照旧通过）
 - [ ] 先写会失败的测试再改实现；`make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 全绿
