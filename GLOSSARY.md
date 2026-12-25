@@ -197,7 +197,7 @@ _Avoid_: cache fallback, read-through
 _Avoid_: partition（环的分区，不是分片）
 
 **Shard key**:
-决定对象落哪个分片的字符串：带 `etcd.crochee.io/cluster` label 的对象用 `namespace/<label 的值>`（集群的一切同片），否则有 controller owner 的用 `namespace/<owner 名>`，否则 `namespace/<名>`（`EtcdSnapshot` 和它的 Job 同键）。归属在每个 pass 入口再查一次，因为 `RequeueAfter` 不过事件过滤。
+决定对象落哪个分片的字符串（`sharding.Key`）：`EtcdCluster` 和 `EtcdSnapshot` 永远用 `namespace/<自己的名>`，Job 用 `namespace/<它的 controller owner 名>`（即它的 snapshot），其余对象带 `etcd.crochee.io/cluster` label 的用 `namespace/<label 的值>`（集群的一切同片），否则有 controller owner 的用 `namespace/<owner 名>`，否则 `namespace/<名>`。归属在每个 pass 入口再查一次，因为 `RequeueAfter` 不过事件过滤。
 _Avoid_: hash key, partition key
 
 **Shard takeover**:

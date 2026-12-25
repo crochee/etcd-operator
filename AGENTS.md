@@ -185,9 +185,12 @@ which replica owns each shard key. The ring is
 same on every replica — a release that changes them ships with the
 Deployment scaled to 0 first. The shard key of an object (`sharding.Key`)
 is `namespace/<cluster label>`, else `namespace/<controller owner>`, else
-`namespace/<name>`: a cluster and everything of it that carries its label
-fall on one replica, and so do an `EtcdSnapshot` and the Job named after
-it. Every event source of the three controllers stands behind
+`namespace/<name>` — except that an `EtcdCluster` and an `EtcdSnapshot`
+are placed under their own name whatever they carry (an `EtcdCluster` is
+never labelled for itself), and a Job under the name of its controller
+owner: a cluster and everything of it that carries its label fall on one
+replica, and so do an `EtcdSnapshot` and its Job, whatever the Job is
+named. Every event source of the three controllers stands behind
 `Sharding.Predicate`, nothing passes before the first ring (it would hold
 this replica alone), and a pass over a request that is not this replica's
 ends at its entry (`admits`, `internal/etcd/sharding.go`): nothing written,
@@ -539,6 +542,7 @@ decisions are pure, and so are the ring, the shard key and the Lease expiry.
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
 | `internal/etcd/ca_rotation.go` | self-signed CA rotation |
 | `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
+| `internal/testguard/` | the guard of a test binary's envtest control plane, shared by the packages that start one |
 | `internal/sharding/sharding.go`, `config.go`, `key.go`, `ring.go`, `lease.go` | the shard ring over the Leases of the replicas: the runnable that heartbeats the Lease of a replica and recomputes the ring, the fixed ring parameters, the shard key of an object, the event predicate |
 | `internal/etcd/sharding.go`, `internal/etcd/sharding_test.go` | what a sharded replica does with a request (nothing, before its first ring or on another replica's shard) and when the ring changes (the takeover); the two- and three-manager tests over one control plane |
 | `internal/etcd/handoff_window_test.go`, `ghost_test.go` | the handoff window made permanent — two managers passing over one cluster at once, their live refreshes meeting, through a scale up and down, a roll and a CA rotation, compared with one manager — and the regression tests of the ghost it found |
@@ -577,8 +581,9 @@ decisions are pure, and so are the ring, the shard key and the Lease expiry.
 | creation storm | capacity while forming, not correctness: `CREATE_CLUSTERS` (default 100) clusters created at once on envtest, a real manager and a per-cluster fake protocol, with stand-ins for cert-manager and kubelet; the log carries time to every cluster Ready, per-controller passes and durations, API requests by verb, the pool, RSS and workqueue depth; every cluster must come Ready and no pass may error | `make create` (`-tags scale`; not in `make test`) |
 | kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion; the operator as shipped, two active replicas, through `kubectl scale` 2 → 3 → 2 and a rolling restart — the cluster stays Ready with the same members and Pods, and its scheduled backups keep their cadence | `make e2e` (needs docker and network) |
 
-- The envtest control plane of a test binary has a guard (`TestMain`,
-  `internal/etcd/suite_test.go`): a copy of the binary that kills the API
+- The envtest control plane of a test binary has a guard
+  (`internal/testguard`, armed from the `TestMain` of every package that
+  starts one): a copy of the binary that kills the API
   server and etcd when the test process dies without stopping them — a panic,
   a timeout of `go test`, a kill — after checking each still runs the command
   line it was told of. A test binary that starts processes of its own is not
