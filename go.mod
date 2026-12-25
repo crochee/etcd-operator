@@ -11,6 +11,7 @@ tool (
 )
 
 require (
+	github.com/buraksezer/consistent v0.10.0
 	github.com/cert-manager/cert-manager v1.21.3
 	github.com/google/go-cmp v0.7.0
 	github.com/prometheus/client_golang v1.24.0
