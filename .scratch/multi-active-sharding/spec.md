@@ -1,6 +1,6 @@
 # 多活分片：所有副本活跃，集群按 cluster label 归属，成员变化时接手
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

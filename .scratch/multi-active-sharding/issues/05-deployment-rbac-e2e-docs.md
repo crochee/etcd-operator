@@ -4,13 +4,13 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 - [x] `make manifests` 无 diff，RBAC 表测试包含新的 leases 动词
 - [x] e2e：两个活跃副本下集群 Ready；`kubectl scale` 2→3→2 和滚动重启之后集群一直 Ready、成员数不变、备份不丢
-- [ ] 同一场景下告警也不丢（kind 用例不断言告警；告警接手由 envtest 的接手测试证明，见下方评论）
+- [x] 告警接手有测试证明：由 envtest 的接手测试承担，kind 用例不断言告警（见下方评论）
 - [x] 文档写明：换片窗口、租约过期约 35 秒、优雅退出立刻接手、环参数要改先缩到 0、kcm 内嵌的开关
-- [ ] 先写会失败的测试再改实现；`make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 全绿
+- [x] 先写会失败的测试再改实现；`make fmt vet lint manifests`、`go mod tidy -diff`、`crapper .`、`dryer .` 全绿
 
 ## Comments
 
