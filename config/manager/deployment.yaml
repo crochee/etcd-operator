@@ -6,8 +6,11 @@ metadata:
     app.kubernetes.io/name: etcd-operator
     app.kubernetes.io/part-of: etcd-operator
 spec:
-  # Leader election (always on): two replicas keep one serving through a
-  # node drain or a rollout; the PDB allows one disruption at a time.
+  # Two active replicas and no leader election: every replica reconciles the
+  # shards a ring over the Leases of the replicas gives it, so the replica
+  # count is the capacity, and a node drain or a rollout moves the clusters of
+  # the replica that goes to the others. The PDB allows one disruption at a
+  # time.
   replicas: 2
   selector:
     matchLabels:
@@ -19,8 +22,9 @@ spec:
         app.kubernetes.io/part-of: etcd-operator
     spec:
       serviceAccountName: etcd-operator
-      # Cancel the snapshot/restore work in flight and release the lease
-      # within the grace period before SIGKILL.
+      # Cancel the work in flight and release the Lease of this replica within
+      # the grace period before SIGKILL: the other replicas take over its
+      # clusters at once, instead of once the Lease ran out (35s).
       terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
@@ -32,7 +36,6 @@ spec:
         - name: etcd-operator
           image: ghcr.io/crochee/etcd-operator:dev
           args:
-            - -leader-election-namespace=etcd-operator-system
             - -snapshot-agent-image=ghcr.io/crochee/etcd-operator:dev
             # 16 objects reconcile at once in each of the three controllers
             # (the default, stated so the size below is read with it): the
@@ -42,12 +45,34 @@ spec:
             # server saturates first; pacing the starts of passes was
             # measured and does not make more workers useful (ADR 0023).
             - -max-concurrent-reconciles=16
-            # The standby replica starts the controller sources and fills its
-            # queues before it is leader: a leader switch does not begin with
-            # a cold cache. It holds no etcd client: the pool runs on the
-            # leader only.
-            - -warm-standby
+            # Sharding is on by default and leader election is off with it,
+            # so neither is passed. -sharding=false is the single-leader
+            # operator, which then takes -leader-election-namespace (the
+            # namespace of the Pod) and may take -warm-standby; under
+            # sharding the binary refuses -warm-standby.
+            #
+            # The ring (509 partitions, 20 virtual nodes per replica, a load
+            # bound of 1.25) takes no flag: its parameters are compiled in
+            # and have to be the same on every replica. A release that
+            # changes them is deployed with the Deployment scaled to 0
+            # first: in a rolling update the old and the new replica would
+            # compute different rings, and a cluster would have two owners
+            # at once, or none.
           env:
+            # A replica is known to the others by the Lease it keeps: named
+            # after this Pod, in the namespace of this Pod, and found by the
+            # label etcd.crochee.io/shard-member. The name and the namespace
+            # come from the downward API; the Lease namespace and prefix
+            # flags are left at their defaults (this namespace, and the
+            # operator's own prefix etcd-operator-shard-).
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             # GOMEMLIMIT is the soft ceiling of the Go runtime's memory (heap
             # and goroutine stacks): the collector runs more as the process
             # nears it, instead of growing into the container limit below.
@@ -107,6 +132,16 @@ spec:
           #           start-up burst, about 30 core-seconds for the 4000 dials
           #           (2-17ms of CPU each), the cache fill and the first pass
           #           over 1000 clusters, use two cores.
+          # That run measured one process holding every cluster. With every
+          # replica active the two parts no longer fall on one process the
+          # same way. The 396MiB is what each replica holds, whatever its
+          # shard: every replica still watches, caches and is woken by every
+          # object, and only the passes are shared. The 567MiB is divided
+          # over the replicas: a replica dials the clusters the ring gives it
+          # alone, m + 1 clients for each, under the same cap of 4096. What
+          # a sharded fleet costs was not measured again, so the limit stays
+          # what one replica holding all 1000 clusters needs, and a fleet
+          # past that is carried by more replicas at this size each.
           # The requests reserve what a fleet of about 400 clusters needs, so
           # a small cluster can schedule both replicas. A fleet near the
           # target raises them to its expected usage (1 CPU, 1Gi), or its

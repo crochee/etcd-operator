@@ -93,6 +93,13 @@ func TestClusterRoleGrantsWhatTheOperatorNeeds(t *testing.T) {
 		{"coordination.k8s.io", "leases", "get"},
 		{"coordination.k8s.io", "leases", "create"},
 		{"coordination.k8s.io", "leases", "update"},
+		// The sharding of the replicas: every replica applies the Lease it
+		// heartbeats with, the informer of the ring lists and watches the
+		// Leases, and a replica that stops deletes its own.
+		{"coordination.k8s.io", "leases", "patch"},
+		{"coordination.k8s.io", "leases", "list"},
+		{"coordination.k8s.io", "leases", "watch"},
+		{"coordination.k8s.io", "leases", "delete"},
 		{"policy", "poddisruptionbudgets", "patch"},
 		{"cert-manager.io", "issuers", "patch"},
 		{"cert-manager.io", "certificates", "patch"},

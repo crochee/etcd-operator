@@ -158,10 +158,63 @@ are `--max-concurrent-reconciles`, `--reconciliation-timeout`,
 protocol client pool holds, 4096 by default), `--forming-protocol-timeout`
 (the forming wait, 2s by default), `--max-reconciles-per-second` (how many
 passes a second each controller may start, 0 = no limit by default, see
-ADR 0023) and `-warm-standby` (the
-standby replica starts the controller sources and fills its queues before it
-is leader, controller-runtime's `EnableWarmup`: off by default, on in the
-Deployment); `kcm` passes the first five through `controller.Options`.
+ADR 0023), and the three of sharding: `--sharding` (on by default: every
+replica keeps a Lease and reconciles the shards a ring over the Leases of
+the replicas gives it, and the manager holds no leader election; `false` is
+the single-leader operator, which elects a replica by a Lease in
+`--leader-election-namespace` and may take `-warm-standby`, refused under
+sharding), `--shard-lease-namespace` (where the replicas keep their Leases,
+the operator's own namespace; empty takes `POD_NAMESPACE`) and
+`--shard-lease-prefix` (`etcd-operator-shard-`; the Lease of a replica is
+the prefix and its Pod name; empty takes the operator's own). `kcm` passes
+the first five through `controller.Options`, and sharding through
+`controller.Options.Sharding`.
+
+**Sharding** (ADR 0025, `internal/sharding`). The standalone operator is
+multi-active: no leader election, every replica active. A replica is known
+to the others by the Lease it keeps, applied every 10s to last 30s and
+deleted when it stops. Each replica watches, in a cache of its own apart
+from the one of the manager, the Leases of the lease namespace that carry
+`etcd.crochee.io/shard-member`; a ring over the replicas whose Leases have
+not run out (5s of grace included: a replica that died leaves the ring
+about 35s after its last heartbeat, one that stops gracefully at once) says
+which replica owns each shard key. The ring is
+`buraksezer/consistent` with the standard library's FNV-1a, 509 partitions,
+20 virtual nodes per replica and a load bound of 1.25: compiled in
+(`internal/sharding/config.go`), not flags, because they have to be the
+same on every replica — a release that changes them ships with the
+Deployment scaled to 0 first. The shard key of an object (`sharding.Key`)
+is `namespace/<cluster label>`, else `namespace/<controller owner>`, else
+`namespace/<name>`: a cluster and everything of it that carries its label
+fall on one replica, and so do an `EtcdSnapshot` and the Job named after
+it. Every event source of the three controllers stands behind
+`Sharding.Predicate`, nothing passes before the first ring (it would hold
+this replica alone), and a pass over a request that is not this replica's
+ends at its entry (`admits`, `internal/etcd/sharding.go`): nothing written,
+no requeue. The check is repeated there because a `RequeueAfter` skips the
+event filters. When the ring changes — the first ring included — the
+takeover runnable (`internal/etcd/sharding.go`) lists from the cache the
+`EtcdCluster`s, `EtcdMember`s and `EtcdSnapshot`s the replica owns and hands
+each to its controller: a change in etcd is no Kubernetes event, and the
+events of an object that moved still reach the replica that lost it. There
+is no handoff fence. In the handoff window — a replica between its start
+and its first ring, a ring change until each replica computed it, a pass
+the previous owner still has in flight — two replicas may pass over one
+cluster. A pass is level-triggered with idempotent writes and every
+irreversible step takes a live-state precheck or a quorum precheck, so two
+passes at once cost conflicts the workqueue retries and `AlreadyExists` —
+with one exception, found by the test of the window and fixed: two passes
+adding one member as a learner at once left a second entry at the member's
+peer URL, a ghost, that kept the cluster from converging, so the pass now
+removes a ghost before it promotes or adds and names each member once in
+status. Two seams show it. `internal/etcd/sharding_test.go` runs two and
+three sharded managers over one control plane, each with its own Pod name,
+Lease and ring. `internal/etcd/handoff_window_test.go` makes the window
+permanent: two unsharded managers over one cluster for the whole test,
+their live refreshes meeting at a rendezvous before either acts, through a
+scale up and down, a roll and a CA rotation, asserting what is left once
+both settle against the same scenarios under one manager. `ghost_test.go`
+holds the regression tests of the harm.
 
 **Steady-state cost and capacity.** A settled pass of a cluster that builds
 its own CA makes no request to the API server (ADR 0018) and writes nothing:
@@ -198,14 +251,20 @@ entries stands for 1024 three-member clusters (four
 each: the main client and one client per member, which carries its `Status`
 and alarms) or 682 five-member clusters (six each); `--max-etcd-clients`
 raises it, together with the memory limit, since every client costs memory.
-Past the cap the evictions bring the handshakes back, and the fleet is split
-with `--namespace`. A pass lists the EtcdMembers and Pods of its cluster
-through the cluster label index (ADR 0020), so it costs the same whatever
-shares its namespace; what grows is per cluster, its memory and its pool
-entries. The Deployment ships requests of 250m CPU / 512Mi for about 400
-clusters, so a small cluster can schedule both replicas, and limits of 2 CPU
-/ 1536Mi with `GOMEMLIMIT=1280MiB` for 1000. `config/manager/deployment.yaml`
-carries the arithmetic of its resources in its comments.
+Past the cap the evictions bring the handshakes back, and the fleet is
+scaled over the replicas of its Deployment or split with `--namespace`. A
+pass lists the EtcdMembers and Pods of its cluster through the cluster label
+index (ADR 0020), so it costs the same whatever shares its namespace; what
+grows is per cluster, its memory and its pool entries. The Deployment ships
+requests of 250m CPU / 512Mi for about 400 clusters, so a small cluster can
+schedule both replicas, and limits of 2 CPU / 1536Mi with `GOMEMLIMIT=1280MiB`
+for 1000. `config/manager/deployment.yaml` carries the arithmetic of its
+resources in its comments. That arithmetic is the one process of the run
+holding every cluster: with every replica active each replica still caches
+every object of the fleet (the 396MiB is per replica) and dials only the
+clusters of its shard (the 567MiB is divided over the replicas, each under
+the same pool cap); nothing was measured again for a sharded fleet, so the
+Deployment keeps the size of one replica holding all 1000 clusters.
 
 **Creating a fleet.** `make create` (`internal/etcd/create_test.go`, built
 with `-tags scale`) creates `CREATE_CLUSTERS` (default 100) EtcdClusters of
@@ -241,7 +300,10 @@ and etcd answers in process: a real storm adds cert-manager's own issuance
 The module is both a standalone operator (`cmd/etcd-operator`) and a library
 (`api/v1alpha1` + `controller`) that `kcm-operator` embeds in its own process
 by default (one process for Clusters and etcd), or leaves to the standalone
-operator with `--etcd-operator=external`.
+operator with `--etcd-operator=external`. Embedded, the operator is sharded
+only when the host passes `controller.Options.Sharding`: left nil, every
+replica of the host would pass over every cluster, and the host's own
+leader election decides which one is active.
 
 ## Architecture & Data Flow
 
@@ -423,15 +485,17 @@ cmd/etcd-operator          flags, manager wiring, subcommands snapshot-restore, 
   ├─ controller            the public embedding entry: Options, CacheOptions, SetupWithManager (what kcm imports), a thin mapping onto internal/etcd.SetupWithManager
   │    └─ internal/etcd    the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule, live protocol client and its pool, renderers, CA rotation
   │         ├─ api/v1alpha1    EtcdCluster, EtcdMember, EtcdSnapshot types and constants
-  │         └─ certificate     cert-manager Certificate state and rotation helpers (public, shared with kcm)
+  │         ├─ certificate     cert-manager Certificate state and rotation helpers (public, shared with kcm)
+  │         └─ internal/sharding   the shard ring over the Leases of the replicas, the shard key, the event predicate
   └─ internal/snapshot     S3 SigV4 GET/PUT/DELETE client, snapshot-save agent and etcdutl snapshot restore agent
 deploy/build/Dockerfile    the operator + agent image
 config/                    CRDs, RBAC, manager, default kustomization, samples
 test/e2e/                  kind e2e (built with -tags e2e)
 ```
 
-Everything that touches an API server is `cmd/`, `controller/`, `internal/etcd`
-and `internal/snapshot`; the renderers and lifecycle decisions are pure.
+Everything that touches an API server is `cmd/`, `controller/`, `internal/etcd`,
+`internal/sharding` and `internal/snapshot`; the renderers and lifecycle
+decisions are pure, and so are the ring, the shard key and the Lease expiry.
 
 ## Key Directories
 
@@ -440,12 +504,13 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `api/v1alpha1/` | the `EtcdCluster`, `EtcdMember`, `EtcdSnapshot` APIs: spec, status, phases, CEL rules and printer columns as markers |
 | `controller/` | the public `Options`, `CacheOptions` and `SetupWithManager` `kcm` embeds |
 | `internal/etcd/` | the EtcdCluster, EtcdMember and EtcdSnapshot reconcilers, backup schedule and retention, protocol client and its pool, renderers, lifecycle decisions, CA rotation, their tests, the fleet and scale tests |
+| `internal/sharding/` | the shard ring over the Leases of the replicas: the Lease heartbeat of a replica, the ring and its fixed parameters, the shard key of an object, the event predicate; the ring, the key and the Lease expiry are pure and unit-tested |
 | `internal/snapshot/` | S3 SigV4 GET/PUT/DELETE, `snapshot-save`, `copy-self`, `snapshot-restore` |
 | `certificate/` | cert-manager `Certificate` state (`StateOf`) and rotation helpers shared with `kcm` |
 | `cmd/etcd-operator/` | the `main` package and subcommand dispatch |
 | `config/` | `crd/bases` and `rbac` are generated; `manager`, `default` and `samples` are kustomize sources |
 | `deploy/build/` | the Dockerfile |
-| `test/e2e/` | the kind e2e (built with `-tags e2e`) |
+| `test/e2e/` | the kind e2e (built with `-tags e2e`); `sharding_test.go` is its case of the operator with two active replicas |
 | `test/ci/` | the workflows' self-check |
 | `docs/adr/`, `docs/agents/` | decision records; how the agent skills use this repo |
 | `.scratch/` | the spec and tickets, tracked locally |
@@ -474,7 +539,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 | `internal/etcd/objects.go`, `pod.go`, `names.go`, `pdb.go` | pure manifest renderers |
 | `internal/etcd/ca_rotation.go` | self-signed CA rotation |
 | `internal/etcd/suite_test.go` | the envtest harness the tests share: one control plane per package |
-| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two replicas behind the PDB, `-max-concurrent-reconciles=16`, `-warm-standby`, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters and requests for about 400 clusters, with the arithmetic in comments |
+| `internal/sharding/sharding.go`, `config.go`, `key.go`, `ring.go`, `lease.go` | the shard ring over the Leases of the replicas: the runnable that heartbeats the Lease of a replica and recomputes the ring, the fixed ring parameters, the shard key of an object, the event predicate |
+| `internal/etcd/sharding.go`, `internal/etcd/sharding_test.go` | what a sharded replica does with a request (nothing, before its first ring or on another replica's shard) and when the ring changes (the takeover); the two- and three-manager tests over one control plane |
+| `internal/etcd/handoff_window_test.go`, `ghost_test.go` | the handoff window made permanent — two managers passing over one cluster at once, their live refreshes meeting, through a scale up and down, a roll and a CA rotation, compared with one manager — and the regression tests of the ghost it found |
+| `config/manager/deployment.yaml` | the manager Deployment (hand-written kustomize source): two active replicas behind the PDB with no leader election, `POD_NAME` and `POD_NAMESPACE` from the downward API, `-max-concurrent-reconciles=16`, limits and `GOMEMLIMIT` sized from `make scale` at 1000 clusters on one process and requests for about 400 clusters, with the arithmetic in comments and the rule that the ring parameters change only with the Deployment scaled to 0 |
 | `GLOSSARY.md`, `docs/adr/` | the vocabulary and the decisions |
 
 ## Runtime/Tooling Preferences
@@ -502,11 +570,12 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
 |---|---|---|
 | envtest | CRDs, defaults, CEL, status subresource, printer columns; the three reconcilers against a real API server and a scripted etcd protocol: scale up learner-first, promote, quorum-refused scale-down, scale to zero and retained data, resume on WAL, refusal and accept-empty, leader move, roll, data-loss replacement, alarms (each member probed in parallel over its own pooled connection for its status and its alarms; a probe that never answers is skipped at its timeout), unreachable backoff sequence, PDB, Paused, recreate ladder, snapshot gating, deletion and finalizers, EtcdSnapshot S3/PVC success, prune ordering, cluster serialization by `spec.cluster` (another cluster's snapshots are not listed), backup schedule and retention, Client CA freshness, zero-write settled pass; a real manager with the three controllers: their shared concurrency, the deadline on a pass | `make test` (or `make test-envtest`) |
 | steady-state budget | envtest, a real manager with the three controllers and a per-cluster fake etcd protocol: 5 settled clusters in one namespace, settled requeue 1s; once settled, the pass of a cluster that builds its own CA makes no request to the API server — GET and write deltas 0, LIST delta at most one per period (the Client CA list), the member and snapshot controllers reconcile nothing, the pool misses nothing | `make test` |
+| sharding | envtest, two and three real managers with their own Pod name, Lease and ring over one control plane (`internal/etcd/sharding_test.go`): nothing passes before the first ring; a replica is asked for nothing it does not own, on any source, and writes nothing; one owner per cluster; a deleted Lease hands the clusters over and the new owner remediates an alarm no Kubernetes event announced; a third replica takes its share, no cluster is left unmanaged, and one that stops gracefully releases its Lease at once; a manual member and a snapshot with its Job follow their shard through a move; a replica that starts passes over what was there before its ring. The window itself (`internal/etcd/handoff_window_test.go`): two unsharded managers over one cluster, their live refreshes meeting at a rendezvous, through a scale up and down, a roll and a CA rotation — what is left once both settle is what one manager leaves; the one harm it found, a member added as a learner twice, is fixed and covered (`ghost_test.go`). The ring itself, tested in `internal/sharding`: the same key belongs to the same replica on every replica, only the removed replica's keys move, a replica whose Lease ran out leaves the ring | `make test` |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS that counts its connections: `MemberList` opens none after the first pass, a member's `Status` rides the connection dialed to it (two connections per member over two passes: the cluster's client and the member's probe, where clientv3's own `Status` opened one per call), cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
 | scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors) | `make scale` (`-tags scale`; not in `make test`) |
 | creation storm | capacity while forming, not correctness: `CREATE_CLUSTERS` (default 100) clusters created at once on envtest, a real manager and a per-cluster fake protocol, with stand-ins for cert-manager and kubelet; the log carries time to every cluster Ready, per-controller passes and durations, API requests by verb, the pool, RSS and workqueue depth; every cluster must come Ready and no pass may error | `make create` (`-tags scale`; not in `make test`) |
-| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion | `make e2e` (needs docker and network) |
+| kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion; the operator as shipped, two active replicas, through `kubectl scale` 2 → 3 → 2 and a rolling restart — the cluster stays Ready with the same members and Pods, and its scheduled backups keep their cadence | `make e2e` (needs docker and network) |
 
 - The envtest control plane of a test binary has a guard (`TestMain`,
   `internal/etcd/suite_test.go`): a copy of the binary that kills the API
@@ -540,7 +609,10 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   field the operator lists by goes into the CRD as a selectable field and
   gets its index in `SetupWithManager`. The cluster label of the EtcdMembers
   and Pods is the exception: its index is registered on the cache alone, and
-  the cache client is the only one that answers it (ADR 0020).
+  the cache client is the only one that answers it (ADR 0020). The sharding
+  adds `list;watch;patch;delete` on Leases next to the `get;create;update` of
+  leader election: the heartbeat applies its Lease, the informer of the ring
+  lists and watches them, and a replica that stops deletes its own.
 - Spec, tickets, code and docs use the words of `GLOSSARY.md`; a term that
   settles is added there in the same change. A decision is an ADR in
   `docs/adr/`, one file per decision: `status`, the decision, the options
@@ -578,6 +650,15 @@ and `internal/snapshot`; the renderers and lifecycle decisions are pure.
   Controller names are process-global, so such a manager is created with
   `SkipNameValidation`. A number about what a pass costs comes from a counter
   (the steady-state budget test, `make scale`), never from reading the code.
+- A test of a sharded operator starts its replicas through `startReplica`
+  (`internal/etcd/sharding_test.go`): a real manager per replica with its own
+  Pod name and Lease. What a replica did — the protocols it dialed, the
+  objects it wrote, the events it recorded — is read back per replica, since
+  the reconcile counters of controller-runtime are one for the whole process.
+  Assert which replica reconciled what, never in what order.
+- The ring parameters are compiled in (`internal/sharding/config.go`) and
+  have to be the same on every replica: a change to them is a release the
+  Deployment is scaled to 0 for, not a rolling update.
 
 ## Agent skills
 
