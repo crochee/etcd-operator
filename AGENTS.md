@@ -283,10 +283,14 @@ operator with `--etcd-operator=external`.
    asking cert-manager to reissue). A miss of that cache is not a fallback to
    the API server: an object it does not hold is not the cluster's for that
    reason, and a pass that confirmed every miss would ask the API server for
-   each Secret that is not issued yet. The one miss a pass confirms straight
-   from the API server is an issued Secret its Certificate says is issued
-   (`issued` in `internal/etcd/pki.go`): a Secret that exists without the
-   cluster label is reported as `ObjectConflict`, not waited for (see
+   each Secret that is not issued yet. The two misses a pass confirms
+   straight from the API server are both an issued Secret its Certificate
+   says is issued and the cache does not hold: a cluster's own (`issued` in
+   `internal/etcd/pki.go`), and a member's peer or server Secret while the
+   member has no Pod to run (`confirmMemberSecrets`, same file; at once
+   when the member never answered on its template, past the ready timeout
+   otherwise). A Secret that exists without the cluster label is reported
+   as `ObjectConflict`, not waited for (see
    `docs/adr/0024-a-miss-of-the-label-scoped-cache-is-confirmed-not-fallen-back-on.md`).
    The Client CA Secrets are listed through
    one list per namespace (`Options.ClientCAs`, always a

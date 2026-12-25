@@ -396,8 +396,22 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if p.now.Sub(unreadySince(member, p.now)) < p.r.memberReadyTimeout() {
 			continue
 		}
+		if !p.hasPodToRun(member) {
+			// Nothing runs for the member, so the ladder has nothing to
+			// recreate: past the ready timeout an issued Secret the scoped
+			// cache does not hold is confirmed, and one in the way is why the
+			// member does not answer.
+			s, err := p.r.confirmMemberSecrets(ctx, p.cluster, member)
+			if err != nil {
+				return true, stage{}, err
+			}
+			if s != nil {
+				return true, *s, nil
+			}
+			continue
+		}
 		pod := p.pods[member.Name]
-		if pod == nil || !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		if pod.Status.Phase != corev1.PodRunning {
 			continue
 		}
 		if member.Status.RecreateCount >= p.r.maxRecreates() {
