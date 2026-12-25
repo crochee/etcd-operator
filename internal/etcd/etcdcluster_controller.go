@@ -48,6 +48,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
+	"github.com/crochee/etcd-operator/internal/sharding"
 )
 
 const (
@@ -222,6 +223,19 @@ type Options struct {
 	// Zero takes the default, defaultPoolMaxSize (4096): 1024 three-member
 	// clusters.
 	MaxEtcdClients int
+	// Sharding makes this operator one replica of a sharded one:
+	// SetupWithManager registers the heartbeat of its Lease and the ring
+	// over the Leases of the Deployment, and the three controllers pass over
+	// the objects whose shard key this replica owns alone. An event of an
+	// object another replica owns reaches no workqueue, and a request handed
+	// over all the same ends at the entry of the pass. Left nil, every
+	// replica passes over everything, and the leader election of the manager
+	// decides which one is active; a manager that shards needs none, every
+	// replica reconciling.
+	Sharding *sharding.Config
+	// shard is the sharding SetupWithManager set up from Sharding: nil until
+	// then, and whenever Sharding is.
+	shard *sharding.Sharding
 }
 
 // EtcdClusterReconciler reconciles an EtcdCluster and its EtcdMembers in one
@@ -241,6 +255,9 @@ type EtcdClusterReconciler struct {
 // members are orphaned by a cluster that no longer exists has their
 // finalizers released.
 func (r *EtcdClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if result, admitted := r.admits(sharding.RequestKey(req)); !admitted {
+		return result, nil
+	}
 	var cluster etcdv1alpha1.EtcdCluster
 	if err := r.Client.Get(ctx, req.NamespacedName, &cluster); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -703,11 +720,13 @@ func (o *Options) controllerOptions() controller.Options {
 // and claims of the members (mapped by the cluster label), and the PKI
 // objects of the cluster itself (mapped by the cluster label), so that a
 // pass waiting for cert-manager to issue its certificates is woken by them
-// instead of by its requeue. Different clusters
-// reconcile in parallel, Options.MaxConcurrentReconciles at a time; one
-// cluster reconciles one pass at a time, each pass bounded by
-// Options.ReconciliationTimeout. It also indexes the EtcdMembers and the
-// Pods of the cache by etcdv1alpha1.EtcdClusterLabel, here and nowhere else:
+// instead of by its requeue. Sharded (Options.Sharding), every source is
+// filtered besides: the event of an object of a shard another replica owns
+// enqueues nothing. Different clusters reconcile in parallel,
+// Options.MaxConcurrentReconciles at a time; one cluster reconciles one pass
+// at a time, each pass bounded by Options.ReconciliationTimeout. It also
+// indexes the EtcdMembers and the Pods of the cache by
+// etcdv1alpha1.EtcdClusterLabel, here and nowhere else:
 // this reconciler is the only one that lists them by it, and the cache
 // refuses the same index twice. Recording an index never waits on the cache,
 // so context.Background() is all the call needs.
@@ -719,7 +738,7 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 	}
 	labelled := predicate.NewPredicateFuncs(belongsToAnEtcdCluster)
-	return ctrl.NewControllerManagedBy(mgr).
+	controllers := ctrl.NewControllerManagedBy(mgr).
 		For(&etcdv1alpha1.EtcdCluster{}, builder.WithPredicates(statusOnlyUpdatesIgnored())).
 		Watches(&etcdv1alpha1.EtcdMember{}, handler.EnqueueRequestsFromMapFunc(clusterOfMember),
 			builder.WithPredicates(statusOnlyUpdatesIgnored())).
@@ -732,8 +751,15 @@ func (r *EtcdClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			builder.WithPredicates(clusterPKIUpdates())).
 		Watches(&certmanagerv1.Certificate{}, handler.EnqueueRequestsFromMapFunc(clusterOfLabel),
 			builder.WithPredicates(clusterPKIUpdates())).
-		WithOptions(r.controllerOptions()).
-		Complete(r)
+		WithOptions(r.controllerOptions())
+	if r.shard != nil {
+		// Every source maps its object to the EtcdCluster, and the shard key
+		// of each is that cluster's: everything it watches of a cluster
+		// carries the cluster label. The filter is one for all the sources,
+		// and each keeps its own.
+		controllers = controllers.WithEventFilter(r.shard.Predicate(sharding.Key))
+	}
+	return controllers.Complete(r)
 }
 
 // clusterLabelIndexValue is the bucket of an object in the indexes the

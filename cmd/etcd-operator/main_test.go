@@ -2,12 +2,19 @@ package main
 
 import (
 	"context"
+	"flag"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"k8s.io/apimachinery/pkg/runtime"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/crochee/etcd-operator/controller"
 )
 
 func TestOptionsValidate(t *testing.T) {
@@ -22,6 +29,17 @@ func TestOptionsValidate(t *testing.T) {
 	}
 	if err := valid.validate(); err != nil {
 		t.Fatalf("valid options were refused: %v", err)
+	}
+	// Sharding alone, with the lease namespace and prefix left to the
+	// package defaults or named, takes nothing away from the other options.
+	sharded := valid
+	sharded.sharding = true
+	if err := sharded.validate(); err != nil {
+		t.Fatalf("sharded options were refused: %v", err)
+	}
+	sharded.shardLeaseNamespace, sharded.shardLeasePrefix = "operators", "etcd-"
+	if err := sharded.validate(); err != nil {
+		t.Fatalf("sharded options naming their Lease were refused: %v", err)
 	}
 	for name, mutate := range map[string]func(*options){
 		"zero ready timeout":              func(o *options) { o.memberReadyTimeout = 0 },
@@ -46,6 +64,9 @@ func TestOptionsValidate(t *testing.T) {
 		// A pool without a client holds nothing: every dial would be a handshake.
 		"zero etcd clients":     func(o *options) { o.maxEtcdClients = 0 },
 		"negative etcd clients": func(o *options) { o.maxEtcdClients = -1 },
+		// A standby stands by for a leader; under sharding every replica
+		// reconciles and there is no leader to wait for.
+		"warm standby under sharding": func(o *options) { o.sharding, o.warmStandby = true, true },
 	} {
 		t.Run(name, func(t *testing.T) {
 			o := valid
@@ -69,6 +90,78 @@ func TestOptionsValidateAcceptsTheSmallestValues(t *testing.T) {
 	}
 	if err := smallest.validate(); err != nil {
 		t.Errorf("the smallest values are valid: %v", err)
+	}
+}
+
+// Sharding is on by default, and the lease namespace and prefix are left to
+// the package defaults — the POD_NAMESPACE environment variable and the
+// operator's own prefix — until the flags name them. A value the flag cannot
+// take is refused by the parser, as for every flag.
+func TestShardingIsOnByDefault(t *testing.T) {
+	parse := func(t *testing.T, args ...string) options {
+		t.Helper()
+		var o options
+		fs := flag.NewFlagSet("etcd-operator", flag.ContinueOnError)
+		registerFlags(fs, &o, &zap.Options{})
+		if err := fs.Parse(args); err != nil {
+			t.Fatalf("parsing %v: %v", args, err)
+		}
+		return o
+	}
+	def := parse(t)
+	if !def.sharding || def.shardLeaseNamespace != "" || def.shardLeasePrefix != "" {
+		t.Errorf("the flags should leave sharding on and name no lease namespace nor prefix, got %+v", def)
+	}
+	off := parse(t, "--sharding=false")
+	if off.sharding {
+		t.Error("--sharding=false should turn sharding off")
+	}
+	named := parse(t, "--shard-lease-namespace=operators", "--shard-lease-prefix=etcd-")
+	if !named.sharding || named.shardLeaseNamespace != "operators" || named.shardLeasePrefix != "etcd-" {
+		t.Errorf("the flags should name the lease namespace and prefix, got %+v", named)
+	}
+	var refused options
+	fs := flag.NewFlagSet("etcd-operator", flag.ContinueOnError)
+	registerFlags(fs, &refused, &zap.Options{})
+	if err := fs.Parse([]string{"--sharding=maybe"}); err == nil {
+		t.Error("a value --sharding cannot take should be refused")
+	}
+}
+
+// Under sharding the manager holds no leader election: every replica
+// reconciles the shards the ring gives it, and none waits for a Lease. With
+// sharding off the manager is the one it was, leader election in the
+// namespace of the Pod included, and the release of the Lease on cancel.
+func TestManagerOptionsDropLeaderElectionOnlyUnderSharding(t *testing.T) {
+	o := options{leaderElectionNamespace: "operators"}
+	elected := managerOptionsFor(o, runtime.NewScheme(), ctrl.Options{}.Cache)
+	if !elected.LeaderElection || elected.LeaderElectionID != leaderElectionID ||
+		elected.LeaderElectionNamespace != "operators" || !elected.LeaderElectionReleaseOnCancel {
+		t.Errorf("without sharding the manager should hold the leader election as before, got %+v", elected)
+	}
+	o.sharding = true
+	sharded := managerOptionsFor(o, runtime.NewScheme(), ctrl.Options{}.Cache)
+	if sharded.LeaderElection || sharded.LeaderElectionID != "" || sharded.LeaderElectionNamespace != "" || sharded.LeaderElectionReleaseOnCancel {
+		t.Errorf("under sharding the manager should hold no leader election, got %+v", sharded)
+	}
+	if sharded.Scheme == nil || sharded.Cache.DefaultNamespaces != nil || sharded.Metrics.BindAddress != elected.Metrics.BindAddress ||
+		sharded.HealthProbeBindAddress != elected.HealthProbeBindAddress || sharded.Controller.EnableWarmup != nil {
+		t.Errorf("under sharding the manager should be the same manager otherwise, got %+v", sharded)
+	}
+}
+
+// The embedded operator is told to shard with the lease namespace and prefix
+// the flags name, and not at all with sharding off.
+func TestShardingForFollowsTheFlags(t *testing.T) {
+	if got := shardingFor(options{shardLeaseNamespace: "operators"}); got != nil {
+		t.Errorf("with sharding off the operator should not be sharded, got %+v", got)
+	}
+	want := &controller.Sharding{LeaseNamespace: "operators", LeasePrefix: "etcd-"}
+	if got := shardingFor(options{sharding: true, shardLeaseNamespace: "operators", shardLeasePrefix: "etcd-"}); got == nil || *got != *want {
+		t.Errorf("with sharding on the operator should shard as the flags say, got %+v, want %+v", got, want)
+	}
+	if got := shardingFor(options{sharding: true}); got == nil || *got != (controller.Sharding{}) {
+		t.Errorf("with sharding on and nothing named the package defaults should stand, got %+v", got)
 	}
 }
 
