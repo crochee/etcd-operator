@@ -162,6 +162,58 @@ func (m *membership) lookup(member *etcdv1alpha1.EtcdMember) (*Member, listingSt
 	return &copied, listingListed
 }
 
+// standsFor returns, by EtcdMember name, the place in the listed view of the
+// entry that stands for the member. Two passes over the cluster at once —
+// the handoff window of a sharded operator — may each add the same member as
+// a learner before either sees the other's, and etcd then lists two entries
+// at one peer URL: the member starts on one of them and nothing ever starts
+// on the other. Of the entries claiming one EtcdMember, the one that answers
+// is its member's; else the first listed.
+func (m *membership) standsFor() map[string]int {
+	stands := make(map[string]int, len(m.members))
+	for i, entry := range m.listed {
+		member := m.memberFor(entry)
+		if member == nil {
+			continue
+		}
+		if kept, ok := stands[member.Name]; !ok || entry.Ready && !m.listed[kept].Ready {
+			stands[member.Name] = i
+		}
+	}
+	return stands
+}
+
+// ghosts returns the members etcd lists that no EtcdMember stands for: one
+// at a peer URL no EtcdMember has and under a name none carries, and one
+// that another entry stands for the EtcdMember of already. The latter never
+// starts, and a pass that waited on it as a learner would wait for good.
+func (m *membership) ghosts() []Member {
+	stands := m.standsFor()
+	var ghosts []Member
+	for i, entry := range m.listed {
+		member := m.memberFor(entry)
+		if member == nil || stands[member.Name] != i {
+			ghosts = append(ghosts, entry)
+		}
+	}
+	return ghosts
+}
+
+// reported returns the members etcd lists as the status names them: the
+// entry that stands for each EtcdMember, and a member nobody stands for
+// under the name etcd knows it by. A second entry for a member is left out,
+// since the status names a member once and the API server refuses it twice.
+func (m *membership) reported() []Member {
+	stands := m.standsFor()
+	reported := make([]Member, 0, len(m.listed))
+	for i, entry := range m.listed {
+		if member := m.memberFor(entry); member == nil || stands[member.Name] == i {
+			reported = append(reported, entry)
+		}
+	}
+	return reported
+}
+
 // memberFor returns the EtcdMember etcd lists as entry: the one whose peer
 // URL matches, else the one whose name matches.
 func (m *membership) memberFor(entry Member) *etcdv1alpha1.EtcdMember {
@@ -305,7 +357,7 @@ func (m *membership) observe(ctx context.Context, protocol Protocol, dial DialFu
 	m.live = true
 	m.liveClusterID = clusterID
 	m.listed, alarms = probeMembers(ctx, dial, identity, listed)
-	m.status = statusFromListed(m.cluster, m.members, m.listed)
+	m.status = statusFromListed(m.cluster, m.members, m.reported())
 	return alarms
 }
 

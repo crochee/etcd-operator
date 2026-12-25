@@ -179,9 +179,9 @@ func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 }
 
 // protocolActions runs the etcd protocol steps of a pass in priority order:
-// authentication, alarms, learner promotion, adding a learner, repairs, the
-// readiness gate, scale-down, scale-up and rolls. Each step that acts returns
-// done with its stage.
+// authentication, alarms, ghosts, learner promotion, adding a learner,
+// repairs, the readiness gate, scale-down, scale-up and rolls. Each step
+// that acts returns done with its stage.
 func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
 	if len(p.membership.listedMembers()) == 0 {
 		return true, p.formingStage(), nil
@@ -206,6 +206,9 @@ func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
 	if done, s, err := p.remediateAlarms(ctx); done || err != nil {
 		return done, s, err
 	}
+	if done, s, err := p.removeGhosts(ctx); done || err != nil {
+		return done, s, err
+	}
 	if done, s, err := p.promoteLearner(ctx); done || err != nil {
 		return done, s, err
 	}
@@ -213,9 +216,6 @@ func (p *pass) protocolActions(ctx context.Context) (bool, stage, error) {
 		return done, s, err
 	}
 	if done, s, err := p.repairMembers(ctx); done || err != nil {
-		return done, s, err
-	}
-	if done, s, err := p.removeGhosts(ctx); done || err != nil {
 		return done, s, err
 	}
 	if done, s := p.readinessGate(); done {
@@ -467,30 +467,33 @@ func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 	return true, progressing(reason, "%s", message), nil
 }
 
-// removeGhosts removes a member etcd lists that no EtcdMember stands for.
+// removeGhosts removes one member per pass that etcd lists and no EtcdMember
+// stands for: one no EtcdMember claims, and one a second entry was added for
+// while the first stands — two passes adding one member as a learner at
+// once. Such a member never starts, so the pass takes it out before it waits
+// on it as a learner that has to catch up.
 func (p *pass) removeGhosts(ctx context.Context) (bool, stage, error) {
-	for _, entry := range p.membership.listedMembers() {
-		if p.membership.memberFor(entry) != nil {
-			continue
-		}
-		result, err := p.removal().Remove(ctx, removalTargetOfGhost(entry))
-		if err != nil {
-			return true, stage{}, err
-		}
-		if result.outcome == removalRefused {
-			return true, refused("%s", result.refusal("the ghost member "+entry.Name)), nil
-		}
-		id := strconv.FormatUint(entry.ID, 10)
-		name := entry.Name
-		if name == "" {
-			name = id
-		}
-		p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
-			"removed %s from the etcd configuration: no EtcdMember stands for it", name)
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
-			"removed %s from the etcd configuration: no EtcdMember stands for it", name), nil
+	ghosts := p.membership.ghosts()
+	if len(ghosts) == 0 {
+		return false, stage{}, nil
 	}
-	return false, stage{}, nil
+	entry := ghosts[0]
+	result, err := p.removal().Remove(ctx, removalTargetOfGhost(entry))
+	if err != nil {
+		return true, stage{}, err
+	}
+	if result.outcome == removalRefused {
+		return true, refused("%s", result.refusal("the ghost member "+entry.Name)), nil
+	}
+	id := strconv.FormatUint(entry.ID, 10)
+	name := entry.Name
+	if name == "" {
+		name = id
+	}
+	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
+		"removed %s from the etcd configuration: no EtcdMember stands for it", name)
+	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+		"removed %s from the etcd configuration: no EtcdMember stands for it", name), nil
 }
 
 // readinessGate stops every strategic change while any existing member is not
