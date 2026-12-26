@@ -73,10 +73,11 @@ func (m *membership) terminating() []*etcdv1alpha1.EtcdMember {
 	})
 }
 
-// nonTerminating returns the EtcdMembers not being deleted.
+// nonTerminating returns the EtcdMembers not being deleted and not marked
+// removed from etcd.
 func (m *membership) nonTerminating() []*etcdv1alpha1.EtcdMember {
 	return m.filter(func(member *etcdv1alpha1.EtcdMember) bool {
-		return member.DeletionTimestamp.IsZero()
+		return member.DeletionTimestamp.IsZero() && !memberRemoved(member)
 	})
 }
 
@@ -90,10 +91,11 @@ func (m *membership) active() []*etcdv1alpha1.EtcdMember {
 }
 
 // managed returns the active members the operator manages: not owned by
-// another controller and not created by hand.
+// another controller, not created by hand and not marked removed from etcd.
 func (m *membership) managed() []*etcdv1alpha1.EtcdMember {
 	return m.filter(func(member *etcdv1alpha1.EtcdMember) bool {
-		return member.DeletionTimestamp.IsZero() && foreignOwner(member, m.cluster) == nil && !isManualMember(member)
+		return member.DeletionTimestamp.IsZero() && !memberRemoved(member) &&
+			foreignOwner(member, m.cluster) == nil && !isManualMember(member)
 	})
 }
 

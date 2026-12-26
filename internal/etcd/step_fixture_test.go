@@ -102,6 +102,11 @@ func newStepFixture(t *testing.T, replicas int) *stepFixture {
 				State:    etcdv1alpha1.EtcdMemberVoter,
 				Ready:    true,
 				PeerURL:  PeerURL(cluster, name),
+				Conditions: []metav1.Condition{{
+					Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionTrue,
+					Reason: etcdv1alpha1.ReasonMemberReady, Message: name + " answers the etcd protocol as a voter",
+					LastTransitionTime: metav1.NewTime(f.now),
+				}},
 			},
 		}
 		if err := own(cluster, member, etcdScheme); err != nil {

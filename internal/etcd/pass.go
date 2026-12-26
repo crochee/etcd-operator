@@ -37,6 +37,8 @@ type pass struct {
 	protocol Protocol
 	alarms   []Alarm
 	pods     map[string]*corev1.Pod
+	// memberStatuses is the one writer of EtcdMember status of the pass.
+	memberStatuses *memberStatusWriter
 }
 
 // stepOutcome is the one checkpoint on the Step contract: an error ends the
@@ -260,7 +262,7 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 	}
 	defer p.closeProtocol()
 	p.refresh(ctx)
-	if err := p.syncMembers(ctx, true); err != nil {
+	if err := p.memberStatusWriter().syncAll(ctx, true); err != nil {
 		return ctrl.Result{}, err
 	}
 	entries := p.membership.statusEntries()
@@ -442,7 +444,7 @@ func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, err
 	if err != nil {
 		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
-	if syncErr := p.syncMembers(ctx, false); syncErr != nil {
+	if syncErr := p.memberStatusWriter().syncAll(ctx, false); syncErr != nil {
 		var foreign *foreignError
 		var fatal *permanentError
 		switch {
