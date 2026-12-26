@@ -383,7 +383,7 @@ func (o *Options) directReader() client.Reader {
 func activeMemberNames(members []*etcdv1alpha1.EtcdMember) []string {
 	names := make([]string, 0, len(members))
 	for _, member := range members {
-		if member.DeletionTimestamp.IsZero() {
+		if member.DeletionTimestamp.IsZero() && !memberRemoved(member) {
 			names = append(names, member.Name)
 		}
 	}

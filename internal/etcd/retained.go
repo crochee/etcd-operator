@@ -162,8 +162,7 @@ func (p *pass) acceptEmptyCluster(ctx context.Context) (ctrl.Result, error) {
 	p.status.RetainedDataClaim = ""
 	p.status.ClusterID = ""
 	p.membership.clearStatus()
-	p.status.Members = p.membership.statusEntries()
-	p.status.Endpoints = nil
+	p.syncStatusViews()
 	return p.r.report(ctx, p.cluster, *p.status, p.block, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 		"accepted an empty cluster: the retained data %s is discarded; a new seed forms the cluster", claimName))
 }

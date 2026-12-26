@@ -306,9 +306,9 @@ func (p *pass) refresh(ctx context.Context) {
 	if p.membership.isLive() {
 		p.r.unreachable.forget(client.ObjectKeyFromObject(p.cluster))
 	}
-	// A pass that reports before it finishes still carries the members of
-	// this observation.
-	p.status.Members = p.membership.statusEntries()
+	// A pass that reports before it finishes still carries the members and
+	// endpoints of this observation.
+	p.syncStatusViews()
 	if !p.membership.isLive() {
 		return
 	}
@@ -427,10 +427,18 @@ func (p *pass) snapshotStage(name string) stage {
 		"%s is restoring the snapshot from s3://%s/%s", name, p.cluster.Spec.Snapshot.S3.Bucket, p.cluster.Spec.Snapshot.S3.Key)
 }
 
+// syncStatusViews writes the two membership projections into the status the
+// pass is building: the members from the listed view and the client URLs from
+// the EtcdMember view, both as they stand now.
+func (p *pass) syncStatusViews() {
+	p.status.Members = p.membership.statusEntries()
+	p.status.Endpoints = p.membership.statusEndpoints()
+}
+
 // finish syncs the member statuses, ensures the PDB and writes the cluster
 // status once. An error ends the pass alone: the Stage is not used with it.
 func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, error) {
-	p.status.Members = p.membership.statusEntries()
+	p.syncStatusViews()
 	if err != nil {
 		return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 	}
