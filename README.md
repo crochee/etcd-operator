@@ -109,7 +109,12 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   replicas of the ring), `etcd_operator_shard_takeover_objects_total` (what
   its takeovers handed over, by `kind`) and
   `etcd_operator_shard_owned_objects` (what it owns, by `kind`, as its last
-  takeover found it).
+  takeover found it), `etcd_operator_shard_takeover_duration_seconds`
+  (how long a takeover took). A beat the API server refused, a ring
+  recomputation whose list failed and a Lease a stopping replica could not
+  delete are counted as well (`etcd_operator_shard_heartbeat_failures_total`,
+  `etcd_operator_shard_ring_recompute_failures_total`,
+  `etcd_operator_shard_lease_release_failures_total`).
 - **The handoff window has no fence.** While a shard moves — from the
   start of a replica to its first ring, from a ring change to each replica
   recomputing the ring, and for as long as a pass the previous owner
@@ -490,6 +495,16 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   timeout: passes are being cut off. `workqueue_depth{controller}` that
   stays above zero: workers are held by slow passes and healthy objects
   queue behind them.
+  `etcd_operator_shard_heartbeat_failures_total` rising: the API server is
+  refusing the Lease renewals of a replica, whose Lease runs out 35s after
+  its last successful beat and hands its shards to the others.
+  `etcd_operator_shard_ring_recompute_failures_total` rising: the shard
+  cache cannot list the Leases and the ring stays as it was.
+  `etcd_operator_shard_lease_release_failures_total` on a stopping replica:
+  its Lease is left to run out. `etcd_operator_confirmed_misses_total`:
+  Secrets read straight from the API server because the label-scoped cache
+  did not hold them although their Certificate is issued — each one is a
+  direct read; a steady handful after handoffs is cache lag.
 - **Snapshots by cluster.** `kubectl get etcdsnapshots --field-selector
   spec.cluster=<name>` lists a cluster's snapshots; the operator lists them
   the same way (see

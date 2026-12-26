@@ -3,12 +3,15 @@ package etcd
 import (
 	"context"
 	"fmt"
+	"sync"
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 	certstate "github.com/crochee/etcd-operator/certificate"
@@ -170,6 +173,26 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	return secrets, stage{}
 }
 
+// The confirmed misses of the process: a Secret read straight from the API
+// server because the label-scoped cache does not hold it although its
+// Certificate says cert-manager issued it. Registered on the
+// controller-runtime registry once per process by SetupWithManager; what
+// that one registration returned is what every setup answers, so a metric of
+// the same name registered by the host is an error the setup ends with.
+var (
+	confirmedMisses = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "etcd_operator_confirmed_misses_total",
+		Help: "Secrets read straight from the API server to confirm a miss of the label-scoped cache: their Certificate says cert-manager issued them and the cache does not hold them.",
+	})
+	registerOperatorMetrics = sync.OnceValue(func() error { return registerOperatorMetricsOn(metrics.Registry) })
+)
+
+// registerOperatorMetricsOn registers the metrics of the operator itself on
+// reg, and answers the first registration it refuses.
+func registerOperatorMetricsOn(reg prometheus.Registerer) error {
+	return reg.Register(confirmedMisses)
+}
+
 // confirmMiss is the confirmed miss of the cache scoped to the cluster label
 // for the Secret at key, which the cache does not hold although cert-manager
 // issued the Certificate it belongs to: since cert-manager wrote the Secret,
@@ -180,6 +203,7 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 // caught up, and nothing is returned: the Secret is waited for as before.
 func (r *EtcdClusterReconciler) confirmMiss(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	key client.ObjectKey, conflict stage) (*stage, error) {
+	confirmedMisses.Inc()
 	secret := &corev1.Secret{}
 	switch err := r.directReader().Get(ctx, key, secret); {
 	case apierrors.IsNotFound(err):

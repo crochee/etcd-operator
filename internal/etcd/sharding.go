@@ -150,6 +150,8 @@ func (t *takeover) NeedLeaderElection() bool {
 // dropped. It counts what it handed over of each kind, says so in one log
 // line with the members of the ring, and reports the counts to the metrics.
 func (t *takeover) handOver(ctx context.Context) error {
+	started := time.Now()
+	defer func() { t.shard.RecordTakeoverDuration(time.Since(started)) }()
 	line := []any{"members", t.shard.Members()}
 	for i := range t.rows {
 		row := &t.rows[i]

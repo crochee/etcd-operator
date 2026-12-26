@@ -134,6 +134,12 @@ func (s *Sharding) TookOver(kind string, count int) {
 	ownedObjects.WithLabelValues(kind).Set(float64(count))
 }
 
+// RecordTakeoverDuration records how long one shard takeover took: the
+// histogram of the seconds the takeovers of this replica took.
+func (s *Sharding) RecordTakeoverDuration(d time.Duration) {
+	takeoverDuration.Observe(d.Seconds())
+}
+
 // Start is the sharding on the manager: it watches the Leases of the ring,
 // renews the Lease of this replica, and deletes it when the context ends.
 func (s *Sharding) Start(ctx context.Context) error {
@@ -204,6 +210,7 @@ func (s *Sharding) beat(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.HeartbeatInterval)
 	defer cancel()
 	if err := s.client.Apply(ctx, lease, client.FieldOwner(fieldManager)); err != nil {
+		heartbeatFailures.Inc()
 		logf.FromContext(ctx).Error(err, "renewing the shard Lease of this replica")
 	}
 }
@@ -214,6 +221,7 @@ func (s *Sharding) beat(ctx context.Context) {
 func (s *Sharding) recompute(ctx context.Context) {
 	var list coordinationv1.LeaseList
 	if err := s.leases.List(ctx, &list); err != nil {
+		ringRecomputeFailures.Inc()
 		logf.FromContext(ctx).Error(err, "listing the shard Leases; the ring stays as it was")
 		return
 	}
@@ -236,6 +244,7 @@ func (s *Sharding) release(ctx context.Context) {
 	defer cancel()
 	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: s.cfg.leaseName(), Namespace: s.cfg.LeaseNamespace}}
 	if err := s.client.Delete(ctx, lease); err != nil && !apierrors.IsNotFound(err) {
+		leaseReleaseFailures.Inc()
 		logf.FromContext(ctx).Error(err, "deleting the shard Lease of this replica")
 	}
 }

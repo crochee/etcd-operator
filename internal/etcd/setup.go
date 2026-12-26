@@ -27,6 +27,9 @@ func SetupWithManager(mgr ctrl.Manager, opts Options) error {
 	if opts.Client == nil {
 		return fmt.Errorf("the etcd operator needs a client")
 	}
+	if err := registerOperatorMetrics(); err != nil {
+		return fmt.Errorf("registering the operator metrics: %w", err)
+	}
 	options := opts
 	if options.Sharding != nil {
 		shard, err := sharding.Setup(mgr, *options.Sharding)
