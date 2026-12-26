@@ -6,7 +6,7 @@
 
 **Status:** ready-for-agent
 
-- [x] `CHANGELOG.md`（英文，和 README 一致）：顶部是「怎么发版」（加一节、打 `vX.Y.Z` tag、流水线做什么、先用 `vX.Y.Z-rc.1` 彩排、发后把 ghcr 的包设为公开）；`## Unreleased`；`## v0.1.0` 分「Added」「Operating」「Known limitations」三部分，每一条都能在 README、AGENTS.md 或 GLOSSARY.md 里找到出处，用其中的术语
+- [x] `CHANGELOG.md`（英文，和 README 一致）：顶部是「怎么发版」（加一节、打 `vX.Y.Z` tag、流水线做什么、先用 `vX.Y.Z-rc.1` 彩排、发后把 ghcr 的包设为公开）；`## Unreleased`；`## v0.1.0` 分「Added」「Operating」「Known limitations」三部分，每一条都能在 README、AGENTS.md、GLOSSARY.md 或 docs/quickstart.md（或 Deployment 的注释）里找到出处，用其中的术语
 - [x] `deploy/release/notes.sh <tag> [file]`：输出该 tag 那一节的正文（不含标题行，到下一个二级标题为止）；缺这一节时在 stderr 说明并以非零退出；`file` 缺省为仓库根的 `CHANGELOG.md`
 - [x] `test/ci` 新增一条测试，对一个含 `Unreleased`、`v0.1.0`、`v0.0.9` 三节的临时文件：抽 `v0.1.0` 只得到它的正文；抽 `v9.9.9` 非零退出；改动前失败，失败的输出记在票的 `## Comments` 里
 - [x] `go tool shellcheck deploy/release/notes.sh` 无输出；脚本以 `#!/usr/bin/env bash` 和 `set -euo pipefail` 开头
@@ -106,3 +106,19 @@ exit 1
 - `go vet ./...`: exit 0. `go vet -tags e2e ./test/...`: exit 0.
 - `go tool golangci-lint run`: `0 issues.` `go tool golangci-lint run --build-tags e2e ./test/...`: `0 issues.`
 - `go mod tidy -diff`: no output.
+
+### 评审补充：验收措辞与出处审计
+
+验收措辞在评审时补上 docs/quickstart.md：第一条验收项原来只写「README、AGENTS.md 或 GLOSSARY.md」，而 `docs/quickstart.md`（以及 Deployment 的注释）也是仓库里的合法出处，Operating 的端点和容量等条目有只出自这里的，所以改成「README、AGENTS.md、GLOSSARY.md 或 docs/quickstart.md（或 Deployment 的注释）」。
+
+出处审计（按 bullet 组列支撑文件）：
+
+- **Added**：README.md「CRDs」与「Design rules」（每条能力的正文；「Every replica is active」一段支撑多活分片条目）和 GLOSSARY.md（每条的域词条：EtcdMember、Learner、Scale to zero、Retained data claim、Replacement、Roll、Version gate、Alarm remediation、Paused、Pod template、Protected etcd args、PDB、CA rotation、Backup schedule、EtcdSnapshot、Snapshot restore、Client CA Secret、Manual member、Admin credential、Shard、Shard takeover）；保留 data claim、data loss 替换、快照保留/prune 与 bootstrap-only restore 的规则另见 AGENTS.md「Working in this repo」。
+- **Operating**：安装条目来自 docs/quickstart.md 第 2 步（镜像与 `cosign verify`）和第 3 步；两副本/PDB 与端点来自 docs/quickstart.md「The Deployment as shipped」和 config/manager/deployment.yaml（端口、探针与容量注释；容量数字同时来自 README「Scale and cost」）；flags 条目来自 cmd/etcd-operator/main.go 的十六个注册（README「Scale and cost」的 Knobs 与「Design rules」描述其中大部分）；升级条目来自 docs/quickstart.md 第 10 步；kubectl 视图来自 README「CRDs」（`kubectl get etcd`、`etcdmembers`）与「Design rules」（`etcdsnapshots --field-selector`）。
+- **Known limitations**：`v1alpha1` / 公开包条目来自 docs/adr/0001-standalone-module-and-embedded-library.md（第 27 行：公开包的兼容性成为契约）与 go.mod 的 `v0` 模块；无 handoff 栅栏来自 README「Design rules」（"The handoff window has no fence"）；Deployment 资源规格未在分片 fleet 上复测来自 README「Scale and cost」的「Capacity」与 deployment.yaml 的注释；健康与指标端点无鉴权来自 docs/quickstart.md「The Deployment as shipped」；snapshot restore 只在 bootstrap 来自 README「Design rules」、docs/adr/0003-snapshot-restore-is-bootstrap-only.md 与 AGENTS.md；Kubernetes 1.37 与 etcd 3.7 来自 docs/quickstart.md 第 35 行。
+
+评审时 F2 更正的三处（从什么改成什么）：
+
+- Operating 的 flags 条目：原文说这十一项是 README「Scale and cost」里独立 operator 的全部旋钮、`--sharding=false` 才加上 `--leader-election-namespace` 和 `-warm-standby`；实际 cmd/etcd-operator/main.go 注册十六个（漏了 `--member-ready-timeout`、`--max-recreates`、`--snapshot-agent-image`），且 `--leader-election-namespace` 与 `-warm-standby` 总是注册、后者在分片下被拒绝。改为列全十六个，`--sharding=false` 选单 leader 模式，`-warm-standby` 需要 `--sharding=false`，只引 README 真正描述 flag 的章节。
+- Operating 的 endpoints 条目：原文说「README 的 'What to watch' 列出要看的指标」；README 没有名为 "What to watch" 的一节（指标在「Design rules」里描述，`etcd_operator_shard_*`；同名的是「Scale and cost」下的一个条目）。改为按 docs/quickstart.md「The Deployment as shipped」与 config/manager/deployment.yaml 写端点，按 README「Design rules」写指标。
+- Known limitations 的 `v1alpha1` 条目：原文说「no compatibility is promised across releases yet」，与 ADR 0001 第 27 行（公开包兼容性是契约）相反；改为模块 `v0`、API `etcd.crochee.io/v1alpha1`、公开包 `api/v1alpha1` 与 `controller`，改动按 ADR 0001 处理。

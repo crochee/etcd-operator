@@ -40,6 +40,14 @@ jobs:
             echo "IMAGE=ghcr.io/crochee/etcd-operator:$TAG"
             echo "PRERELEASE=$PRERELEASE"
           } >> "$GITHUB_ENV"
+      - name: the tag has no release yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists: a published tag is never rebuilt" >&2
+            exit 1
+          fi
       - name: the changelog has a section for the tag
         run: deploy/release/notes.sh "$TAG" > notes.md
       - name: render the install manifest at the tag

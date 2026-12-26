@@ -105,6 +105,10 @@ Status: ready-for-agent
 - `AGENTS.md` 加一行导航指针，指向 `CHANGELOG.md` 顶部的发版说明。
 - `.scratch/` 保持入库，不动。
 
+## 术语表改动
+
+无：这次改的是仓库的发版流水线、构建与文档，没有新增或改写 etcd operator 的领域词条。文档里的 "release tag" 与 "install manifest" 是普通英语说法，不是要统一的术语；若之后成为要统一叫法的概念再收入 `GLOSSARY.md`。
+
 ## Testing Decisions
 
 好的测试只断言外部行为：工作流的触发条件和依赖关系、脚本对给定输入的输出；不断言 YAML 的排版或

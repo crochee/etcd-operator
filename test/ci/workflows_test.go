@@ -4,20 +4,22 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
 	"sigs.k8s.io/yaml"
 )
 
-// repoRoot returns the absolute path of the repository the tests run in.
+// repoRoot returns the path of the repository the tests run in, found from
+// this file so that nothing depends on the working directory.
 func repoRoot(t *testing.T) string {
 	t.Helper()
-	root, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatalf("finding the repository root: %v", err)
+	_, file, _, ok := runtime.Caller(0)
+	if !ok {
+		t.Fatal("finding this file")
 	}
-	return root
+	return filepath.Join(filepath.Dir(file), "..", "..")
 }
 
 // loadWorkflows reads every .github/workflows/*.yml and returns each parsed,

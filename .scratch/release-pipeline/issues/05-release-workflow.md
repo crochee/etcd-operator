@@ -41,3 +41,20 @@ FAIL
 - 构建步骤把 `name@digest` 写成输出 `image`（`echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"`，由 `make image-release` 在 stdout 上的唯一一行 digest 拼成）。sbom-action 的 `image:` 在 `with:` 里读不到 `GITHUB_ENV`（`env` 上下文只有 YAML 的 `env:`），所以一个输出同时供 `with:` 和三个 shell 步骤使用，镜像名不在工作流里出现第二处。
 - `gh release create` 用 `${PRERELEASE:+"$PRERELEASE"}` 而不是裸写 `$PRERELEASE`：裸展开被 actionlint 的 shellcheck 报 SC2086（info 级也报）。这个写法在 `PRERELEASE` 为空时展开成零个词、为 `--prerelease` 时展开成一个词；两种 argv 都在 bash 里实际展开核对过。
 - cosign 的参数逐一对照 `github.com/sigstore/cosign/v2@v2.6.6` 的源码：`--yes` 在 `cmd/cosign/cli/options/sign.go:111` 和 `options/attest.go:85`（`BoolVarP(&o.SkipConfirmation, "yes", "y", ...)`）；`attest --type`/`--predicate` 在 `options/predicate.go:65`/`:94`，`spdxjson` 是 `options/predicate.go:35` 的 `PredicateSPDXJSON`；`verify --certificate-identity`/`--certificate-oidc-issuer` 在 `options/certificate.go:51`/`:57`，由 `options/verify.go:96` 的 `o.CertVerify.AddFlags(cmd)` 挂到 `verify` 上。
+
+### 评审补充：已发布的 tag 不重建
+
+`release` job 在 tag 校验之后、changelog 抽取之前加了 `the tag has no release yet` 一步：`gh release view "$TAG"` 成功就以非零退出。这一步来自评审，为满足用户故事 7「镜像 tag 永远不被覆盖」：没有它时，同一个 tag 的第二次推送或已完成 run 的重新运行会先构建并推送同一镜像 tag，直到 `gh release create` 才失败。`gh release view` 失败时不拦，所以中途失败、还没留下 Release 的 run 仍可重试。
+
+`test/ci/release_test.go` 的 `TestAReleasePublishesOnlyAfterTheEndToEnd` 断言 `release` job 有一个 `run` 提到 `gh release view` 的步骤，且排在 `run` 提到 `make image-release` 的步骤之前。先改测试，看到失败：
+
+```
+$ go test -race -shuffle=on -count=1 -run '^TestAReleasePublishesOnlyAfterTheEndToEnd$' ./test/ci/
+-test.shuffle 1798296439559777288
+--- FAIL: TestAReleasePublishesOnlyAfterTheEndToEnd (0.01s)
+    release_test.go:77: release.yml job release has no step that runs gh release view: a published tag could be rebuilt and overwritten
+FAIL
+FAIL	github.com/crochee/etcd-operator/test/ci	0.017s
+```
+
+加步骤后转绿。

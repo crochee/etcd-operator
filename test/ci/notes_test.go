@@ -6,7 +6,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 )
@@ -119,8 +118,7 @@ func TestNotesReadTheChangelogOfTheRepository(t *testing.T) {
 	if stdout == "" {
 		t.Fatal("nothing printed for v0.1.0")
 	}
-	root := filepath.Join(filepath.Dir(notesScript(t)), "..", "..")
-	explicit, stderr, code := runNotes(t, elsewhere, "v0.1.0", filepath.Join(root, "CHANGELOG.md"))
+	explicit, stderr, code := runNotes(t, elsewhere, "v0.1.0", filepath.Join(repoRoot(t), "CHANGELOG.md"))
 	if code != 0 {
 		t.Fatalf("exit code %d with the file named, stderr:\n%s", code, stderr)
 	}
@@ -147,14 +145,11 @@ func TestNotesRefuseAWrongNumberOfArguments(t *testing.T) {
 }
 
 // notesScript is the script the release workflow reads a tag's notes with,
-// found from this file so that nothing depends on the working directory.
+// found from the repository root so that nothing depends on the working
+// directory.
 func notesScript(t *testing.T) string {
 	t.Helper()
-	_, file, _, ok := runtime.Caller(0)
-	if !ok {
-		t.Fatal("finding this file")
-	}
-	return filepath.Join(filepath.Dir(file), "..", "..", "deploy", "release", "notes.sh")
+	return filepath.Join(repoRoot(t), "deploy", "release", "notes.sh")
 }
 
 // writeChangelog writes content to a changelog in a directory of its own and

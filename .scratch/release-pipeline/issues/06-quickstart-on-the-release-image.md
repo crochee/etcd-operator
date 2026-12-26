@@ -9,9 +9,10 @@
 - [x] `docs/quickstart.md`「Before you begin」：镜像那一条改为 ghcr 上有发布镜像（写明在哪看版本），删掉「Nothing is published」
 - [x] 第 2 步：用发布镜像（`ghcr.io/crochee/etcd-operator:<release tag>`，以 `v0.1.0` 为例），附 `cosign verify` 命令（身份、签发者按 spec）；「Building from source」小节保留原来的构建命令，说明它用于未发布的提交
 - [x] 第 10 步：升级改为换成目标版本的镜像，其余不变；kind 一段不变
-- [x] `cosign verify` 的每个参数都与 cosign v2.6.6 的 `verify --help` 一致（用 `go run github.com/sigstore/cosign/v2/cmd/cosign@v2.6.6 verify --help` 核对），命令里的身份和签发者与 spec 一致
+- [x] `cosign verify` 的参数与 cosign v2.6.6 的源码一致（`cmd/cosign/cli/options/certificate.go`；`verify --help` 在本机编译不出，见 Comments），命令里的身份和签发者与 spec 一致
 - [x] `AGENTS.md`「Working in this repo」加一行导航指针：发版看 `CHANGELOG.md` 顶部的说明，`v*` tag 先跑端到端再发布
 - [x] 用 GLOSSARY.md 的词
+- [x] `GLOSSARY.md` 已按 spec 的「术语表改动」一节处理：无新增或改写的词条
 
 ## Comments
 
@@ -117,3 +118,9 @@ ok  	github.com/crochee/etcd-operator/test/ci	1.017s
 - 第 3 步「with your image in place of the committed `dev` tag」改成「with `$IMAGE` in place ...」，与 `sed` 的替换一一对应。
 - `go` 只在「Building from source」里出现一次（`go env GOPROXY`，在模块代理后面时才用），所以清单写的是 `docker` 和 `go` 只在那条路径下需要。
 - 「Trying it on kind」里「the `docker build` of step 2」这个指向没动：它现在落在第 2 步的「Building from source」小节。
+
+### 评审补充
+
+- 「`GLOSSARY.md` 已按 spec 的「术语表改动」一节处理：无新增或改写的词条」这一条验收项是评审时加的；spec 的「术语表改动」一节写的是无：这次改的是发版流水线、构建与文档，没有新增或改写 etcd operator 的领域词条，`release tag` 与 `install manifest` 是普通英语说法，不收入 `GLOSSARY.md`。
+- 第 4 条验收项在评审时改写为与证据一致：本机两次都没拿到 `verify --help` 的输出，核对的是固定版本 cosign v2.6.6 的源码 `cmd/cosign/cli/options/certificate.go`。
+- 机上清单的两处改动评审确认保留：补 `etcdctl`（第 7 步用它，原清单漏了）；以及 `docker`、`go` 只在「Building from source」下需要（`make` 不需要）的措辞。

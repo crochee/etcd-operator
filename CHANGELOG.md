@@ -112,16 +112,28 @@ embedded, it is sharded only when the host asks for it.
   cluster needs cert-manager and a default StorageClass.
 - The Deployment ships two active replicas behind a PodDisruptionBudget; the
   replica count is the capacity.
-- The flags of the standalone operator are the knobs of the README under
-  "Scale and cost": `--max-concurrent-reconciles`,
+- The standalone operator (`cmd/etcd-operator`) registers sixteen flags:
+  `--leader-election-namespace`, `--namespace`, `--member-ready-timeout`,
+  `--max-recreates`, `--max-concurrent-reconciles`,
+  `--reconciliation-timeout`, `--settled-requeue`,
   `--forming-protocol-timeout`, `--max-reconciles-per-second`,
-  `--settled-requeue`, `--max-etcd-clients`, `--reconciliation-timeout`,
-  `--namespace`, `--sharding`, `--shard-lease-namespace`,
-  `--shard-lease-prefix` and `--pprof-address`; `--sharding=false` adds
-  `--leader-election-namespace` and `-warm-standby`.
+  `--max-etcd-clients`, `--snapshot-agent-image`, `-warm-standby`,
+  `--sharding`, `--shard-lease-namespace`, `--shard-lease-prefix` and
+  `--pprof-address`. The README's "Scale and cost" describes the knobs,
+  and "Design rules" names `--max-concurrent-reconciles` and
+  `--namespace`. `--sharding` is on by default: every replica is active
+  and reconciles the shards a ring over the replicas' Leases gives it,
+  with no leader election. `--sharding=false` is the single-leader
+  operator, whose manager elects one replica by a Lease in
+  `--leader-election-namespace`. `-warm-standby` is for
+  `--sharding=false` alone; the binary refuses it under `--sharding`.
 - `/healthz` and `/readyz` on 8081 (`/readyz` answers once the caches are
-  synced); Prometheus metrics on 8080 at `/metrics`. The README's "What to
-  watch" names the metrics to watch.
+  synced); Prometheus metrics on 8080 at `/metrics` (`docs/quickstart.md`,
+  "The Deployment as shipped", and the ports and probes of
+  `config/manager/deployment.yaml`). The README's "Design rules" name the
+  metrics of a sharded replica: `etcd_operator_shard_ring_members`,
+  `etcd_operator_shard_owned_objects` and the takeover and failure
+  counters.
 - The capacity numbers live in the README under "Scale and cost" (the
   `make scale` table, and what still grows with a fleet) and in the comments
   of `config/manager/deployment.yaml` (the arithmetic of the resources).
@@ -135,7 +147,10 @@ embedded, it is sharded only when the host asks for it.
 
 ### Known limitations
 
-- The API is `v1alpha1`: no compatibility is promised across releases yet.
+- The module is `v0` and the API is `etcd.crochee.io/v1alpha1`: the public
+  packages are `api/v1alpha1` and `controller`, and changes to them follow
+  ADR 0001 (public package compatibility is a contract; changes to
+  `api/v1alpha1` and `controller.Options` are handled as API evolution).
 - There is no handoff fence: while a shard moves between two replicas, both
   may pass over one cluster at once (ADR 0025). Every pass is level-triggered,
   writes idempotently and takes a precheck before each irreversible step, so

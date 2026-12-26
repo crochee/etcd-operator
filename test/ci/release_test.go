@@ -63,4 +63,23 @@ func TestAReleasePublishesOnlyAfterTheEndToEnd(t *testing.T) {
 	if timeout, _ := jobs["release"]["timeout-minutes"].(float64); timeout <= 0 {
 		t.Errorf("release.yml job release has timeout-minutes %v, want a positive timeout", jobs["release"]["timeout-minutes"])
 	}
+	guard, build := -1, -1
+	for i, step := range stepsOf(jobs["release"]) {
+		run, _ := step["run"].(string)
+		if guard < 0 && strings.Contains(run, "gh release view") {
+			guard = i
+		}
+		if build < 0 && strings.Contains(run, "make image-release") {
+			build = i
+		}
+	}
+	if guard < 0 {
+		t.Error("release.yml job release has no step that runs gh release view: a published tag could be rebuilt and overwritten")
+	}
+	if build < 0 {
+		t.Error("release.yml job release has no step that runs make image-release")
+	}
+	if guard >= 0 && build >= 0 && guard > build {
+		t.Errorf("release.yml job release checks gh release view at step %d, after make image-release at step %d: a published tag must never be rebuilt", guard+1, build+1)
+	}
 }

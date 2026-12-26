@@ -34,7 +34,10 @@ func stringsOf(value any) []string {
 // runs the end-to-end and another workflow can call it, so master is always
 // releasable and a tag reaches it once, through the release workflow.
 func TestTheEndToEndRunsOnMasterPushesAndIsCallable(t *testing.T) {
-	e2e := loadWorkflows(t)["e2e.yml"]
+	e2e, ok := loadWorkflows(t)["e2e.yml"]
+	if !ok {
+		t.Fatal("e2e.yml is missing")
+	}
 	triggers := triggersOf(e2e)
 	if got := slices.Sorted(maps.Keys(triggers)); !slices.Equal(got, []string{"pull_request", "push", "workflow_call"}) {
 		t.Errorf("e2e.yml is triggered by %v, want exactly [pull_request push workflow_call]: a tag must reach the end-to-end once, through the release workflow", got)
