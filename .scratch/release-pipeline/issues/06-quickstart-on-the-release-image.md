@@ -108,6 +108,8 @@ ok  	github.com/crochee/etcd-operator/test/ci	1.017s
 
 没有改 Go 文件，也没有改 `test/`：`go.mod`、`go.sum` 与改动前逐字节一致（`cmp`），所以没有跑 `go vet -tags e2e ./test/...` 和 `go mod tidy -diff`。
 
+做完时 `release-pipeline` 已经前进到 `7cbb6e1`（带进了 01–03 号票和 `CHANGELOG.md`），把它合并进本分支后重跑这五条，结果相同；上面的绿输出和行号是在合并后的树上重新核对过的。`git diff --stat release-pipeline` 只涉及本票的三个文件。
+
 ### 票里没有写明、自己定的几处
 
 - 第 2 步标题用「Pull the release image」；拉取镜像的是集群（第 3 步 apply 之后），读者在这一步做的是设 `IMAGE` 和校验签名，正文第一句说明了。
