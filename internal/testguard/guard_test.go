@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,7 +111,7 @@ func TestTheGuardIsToldOfTheAPIServerAndEtcdAmongTheChildren(t *testing.T) {
 	if len(found) != 1 {
 		t.Fatalf("the guard is told of the process running %s %d times, want once: %v", etcd, len(found), targets)
 	}
-	if want := commandLineOf(t, standingIn.Cmd); found[0].Command != want {
+	if want := etcd + " 300"; found[0].Command != want {
 		t.Errorf("the guard is told of the command %q, want %q", found[0].Command, want)
 	}
 }
@@ -167,18 +168,20 @@ func startProcess(t *testing.T, name string, args ...string) *sleeper {
 		_ = cmd.Process.Kill()
 		<-s.exited
 	})
-	// A process that has just been started does not always show its command
-	// line at once; one that never does is not running.
+	// A process that has just been forked shows the command line of this
+	// process until it has exec'd: a reader that asks for any command line is
+	// answered before the process runs its own, so wait for that one.
+	want := strings.Join(cmd.Args, " ")
 	if err := wait.PollUntilContextTimeout(t.Context(), 10*time.Millisecond, 2*time.Second, true,
 		func(context.Context) (bool, error) {
-			_, running := commandLine(cmd.Process.Pid)
-			return running, nil
+			line, running := commandLine(cmd.Process.Pid)
+			return running && line == want, nil
 		}); err != nil {
 		select {
 		case <-s.exited:
 			t.Fatalf("the process %d ended at once: %v", cmd.Process.Pid, cmd.ProcessState)
 		default:
-			t.Fatalf("the process %d shows no command line", cmd.Process.Pid)
+			t.Fatalf("the process %d does not run %q", cmd.Process.Pid, want)
 		}
 	}
 	return s
