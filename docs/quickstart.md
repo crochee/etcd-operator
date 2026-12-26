@@ -1,15 +1,37 @@
 # Quick start
 
 From an empty cluster to a running three-member etcd cluster, a client talking
-to it with the admin certificate, a snapshot, and cleanup.
+to it with the admin certificate, a snapshot, an upgrade and cleanup. Every
+step is a command you run yourself: this page is the install guide for a
+cluster of your own, and ends with the short cut for trying the operator on a
+local kind cluster.
 
-**Everything the operator issues goes through cert-manager** (the self-signed
-CA and the member certificates alike), so cert-manager must be running in the
-cluster first. You also need a default StorageClass for the members' data
-claims. Snapshots need the operator image to carry `-snapshot-agent-image`
-(the manifests in `config/` already set it to the operator image).
+## Before you begin
+
+**What the operator needs at run time**
+
+- **cert-manager.** Every certificate the operator issues goes through it, the
+  self-signed CA of a cluster and its member certificates alike, and it renews
+  them. Tested with v1.21.3. A pass that waits for a certificate is woken by
+  the object cert-manager issues, so nothing forms while its webhook is down.
+- **A default StorageClass** that provisions dynamically, with the durability
+  your data needs. Each member's `data` claim and every snapshot claim is
+  provisioned by it; a cluster without one leaves the claims `Pending`. The
+  local-path provisioner used on kind below keeps data in a folder of one
+  node: it is for trying the operator, not for production.
+- **An image the cluster can pull.** Nothing is published: you build it from
+  this repository (step 2).
+
+**What you need on your machine**: `kubectl` and `docker`. `helm` as well
+while cert-manager is not installed. Neither `make` nor `go` is needed.
+
+The operator is built and tested against Kubernetes 1.37 (the client
+libraries and the envtest control plane of `go.mod`) and etcd 3.7.
 
 ## 1. cert-manager
+
+Skip this step on a cluster that has it (`kubectl get crd | grep
+cert-manager.io` lists its CRDs). The command this repository tests:
 
 ```sh
 helm repo add jetstack https://charts.jetstack.io --force-update
@@ -17,44 +39,117 @@ helm repo update jetstack
 helm install cert-manager jetstack/cert-manager \
   --version v1.21.3 --namespace cert-manager --create-namespace \
   --set crds.enabled=true
+kubectl -n cert-manager rollout status \
+  deployment/cert-manager deployment/cert-manager-webhook deployment/cert-manager-cainjector \
+  --timeout=180s
 ```
 
-## 2. Install the operator
+These are the tested flags, not a high-availability setup: install
+cert-manager the way your platform requires, since its availability is the
+operator's.
 
-On a local kind cluster, build the image, load it and apply the manifests:
+## 2. Build and push the image
+
+Build from the commit you will record, under a tag that never moves (the
+commit, or a release version: not `latest`, and not the `dev` of the
+Makefile), and push it to a registry the cluster can pull from:
 
 ```sh
-kind create cluster --name etcd-operator-e2e
-make images
-make load-images
-kubectl apply -f deploy/kind/local-path-storage.yaml
-kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=180s
-make deploy
+export IMAGE=<registry>/<path>/etcd-operator:$(git rev-parse --short HEAD)
+docker build -f deploy/build/Dockerfile -t "$IMAGE" .
+docker push "$IMAGE"
 ```
 
-`deploy/kind/local-path-storage.yaml` is the default StorageClass a kind
-cluster does not ship with; `make load-images` has already loaded its
-provisioner image. `make deploy` applies the CRDs, the RBAC and the Deployment into
-`etcd-operator-system` (server-side apply; the CRDs embed the Pod template
-schema and exceed the client-side apply annotation limit).
+The build downloads Go modules; behind a module proxy pass it with
+`--build-arg GOPROXY=$(go env GOPROXY)`. The same image runs in three places:
+the operator, the snapshot Jobs, and the init container that copies the
+operator binary into the first member of a cluster. Step 3 therefore sets it
+twice in the manifests. A digest (`<registry>/<path>/etcd-operator@sha256:…`)
+works in place of the tag.
 
-On a cluster of your own, push the image and pass the same registry and tag to
-`make deploy`:
+## 3. Apply the manifests
+
+Render everything the operator needs into one file, with your image in place
+of the committed `dev` tag:
 
 ```sh
-make images IMG_REGISTRY=<registry> IMG_TAG=<tag>
-docker push <registry>:<tag>
-make deploy IMG_REGISTRY=<registry> IMG_TAG=<tag>
+kubectl kustomize config/default \
+  | sed "s|ghcr.io/crochee/etcd-operator:[A-Za-z0-9._-]*|$IMAGE|g" > etcd-operator.yaml
 ```
 
-## 3. Create an etcd cluster
+Read `etcd-operator.yaml` before applying it, the `ClusterRole` first: the RBAC
+is cluster-wide, since the operator reconciles `EtcdCluster`s in every
+namespace (`-namespace` in the Deployment's args narrows it to one). Then:
+
+```sh
+kubectl apply --server-side --force-conflicts -f etcd-operator.yaml
+```
+
+Server-side, because the CRDs embed the Pod template schema and are larger
+than the annotation client-side apply keeps; `--force-conflicts`, so applying
+over an older install takes the fields back. This is what `make deploy
+IMG_REGISTRY=<registry>/<path> IMG_TAG=<tag>` does.
+
+**What the file holds**, all of it in `etcd-operator-system`:
+
+| Object | What it is |
+|---|---|
+| `Namespace`, `ServiceAccount` | where the operator runs, and as what |
+| `CustomResourceDefinition` ×3 | `etcdclusters`, `etcdmembers`, `etcdsnapshots` of `etcd.crochee.io/v1alpha1` |
+| `ClusterRole`, `ClusterRoleBinding` | generated from the code's markers: what the operator reads and writes, nothing more |
+| `Deployment` `etcd-operator` | two replicas, both active |
+| `PodDisruptionBudget` | one replica unavailable at a time |
+
+**The Deployment as shipped**
+
+- **Two replicas, no leader election.** Every replica reconciles a share of
+  the clusters, assigned by a ring over the Leases of the replicas. A replica
+  that stops hands its share over at once; one that dies, about 35 s after its
+  last heartbeat. The replica count is the capacity: scale the Deployment for
+  more.
+- **Resources.** Requests of 250m CPU and 512Mi, limits of 2 CPU and 1536Mi,
+  `GOMEMLIMIT=1280MiB`. They are sized from `make scale` at 1000 clusters of
+  three members on one replica; the arithmetic and the flags that move it are
+  in the README, under "Scale and cost".
+- **Spread and disruption.** A soft anti-affinity on the node and a spread over
+  zones where the nodes carry the zone label, a `PodDisruptionBudget` of one,
+  and 30 s to finish the work in flight and release its Lease.
+- **Pod security.** A distroless image, non-root (65532), a read-only root
+  filesystem, every capability dropped, `seccomp` `RuntimeDefault`, no
+  privilege escalation.
+- **Endpoints.** `/healthz` and `/readyz` on 8081 (`/readyz` answers once the
+  caches are synced); Prometheus metrics on 8080 at `/metrics`. Both listen on
+  every interface of the Pod without authentication: on a shared cluster, keep
+  them inside the cluster network with a `NetworkPolicy` of your own.
+
+To run in another namespace, replace `etcd-operator-system` under `config/`
+before rendering.
+
+## 4. Verify the installation
+
+```sh
+kubectl -n etcd-operator-system rollout status deployment/etcd-operator --timeout=180s
+kubectl -n etcd-operator-system get pods
+kubectl get crd | grep etcd.crochee.io
+```
+
+Two Pods, each `1/1 Running`, and three CRDs. The health and metrics
+endpoints of one replica:
+
+```sh
+kubectl -n etcd-operator-system port-forward deployment/etcd-operator 8081:8081 8080:8080 &
+curl -sf localhost:8081/readyz        # exits 0 once the caches are synced
+curl -s localhost:8080/metrics | grep etcd_operator_shard_ring_members
+```
+
+## 5. Create an etcd cluster
 
 ```sh
 kubectl apply -f config/samples/etcd.crochee.io_v1alpha1_etcdcluster.yaml
 ```
 
 The sample is a three-member cluster of etcd `3.7.0-0` in
-`etcd-operator-system`. A minimal cluster of your own:
+`etcd-operator-system`. A cluster of your own:
 
 ```yaml
 apiVersion: etcd.crochee.io/v1alpha1
@@ -75,10 +170,20 @@ spec:
             storage: 1Gi
   podTemplate:
     spec:
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    etcd.crochee.io/cluster: demo
       containers:
         - name: etcd
           resources:
             requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
 ```
 
 `spec.repository` + `spec.version` name the etcd image; `spec.podTemplate` is
@@ -92,7 +197,20 @@ follow. `EtcdProtectedArgs` (member identity, data directory, listen/advertise
 addresses, initial cluster, TLS) are refused with `ProtectedFlag` rather than
 overridden. `volumeClaimTemplates` must contain one named `data`.
 
-## 4. Watch it form
+For production:
+
+- Create the cluster in the namespace of its consumers, and give the `etcd`
+  container its limits.
+- Spread the members. The operator adds a `PodDisruptionBudget` the size of
+  the quorum but no anti-affinity of its own: the `podAntiAffinity` above puts
+  one member per node where the cluster has the nodes, so one node going takes
+  one member, not the quorum. Make it
+  `requiredDuringSchedulingIgnoredDuringExecution` on a cluster that always
+  has a node per member.
+- Pick the class per claim with `storageClassName` in the claim template when
+  the default one is not what this data needs.
+
+## 6. Watch it form
 
 ```sh
 kubectl -n default get etcdclusters,etcdmembers,pods -w
@@ -115,12 +233,14 @@ kubectl -n default get etcdcluster demo -o jsonpath='{range .status.endpoints[*]
 # https://demo-2.demo.default.svc:2379
 ```
 
-## 5. Connect with the admin certificate
+## 7. Connect with the admin certificate
 
 The operator publishes the root client certificate in `<cluster>-admin`
 (keys `ca.crt`, `tls.crt`, `tls.key`) and names it in
 `status.adminSecret`. The operator does not create etcd users for you: create
-your own users and roles with this certificate.
+your own users and roles with this certificate. Its CommonName is `etcd-admin`,
+which etcd's JSON gateway (the `/v3/...` endpoints over HTTP) refuses: use it
+from a gRPC client, `etcdctl` or a client library.
 
 ```sh
 kubectl -n default get secret demo-admin -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
@@ -139,7 +259,7 @@ members and fails over when one is unreachable. A consumer that needs extra
 client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
 `ca.crt`) in the cluster's namespace.
 
-## 6. Change, pause, expand
+## 8. Change, pause, expand
 
 - **Scale**: set `spec.replicas` to another odd number (1, 3, 5, 7) or to `0`.
   Scale-up adds one learner at a time; scale-down removes the highest ordinal
@@ -171,7 +291,7 @@ client CAs drops a Secret labelled `etcd.crochee.io/client-ca=true` (key
   its own `spec.podTemplate`; it is not counted against `spec.replicas` and
   is never removed to scale down.
 
-## 7. Take a snapshot
+## 9. Take a snapshot
 
 An `EtcdSnapshot` is one member's snapshot. A manual one, written to a claim
 the operator creates for it:
@@ -210,7 +330,7 @@ To write to S3 instead:
       key: etcd/demo-0.db
       region: us-east-1
       credentialsSecret:
-        name: s3-creds      # accessKeyID, secretAccessKey, optional sessionToken
+        name: s3-creds      # in this namespace: accessKeyID, secretAccessKey, optional sessionToken
 ```
 
 **Deleting the `EtcdSnapshot` keeps the data** (`status.location` tells you
@@ -239,18 +359,82 @@ Snapshot restore is separate: `spec.snapshot.s3` on a new `EtcdCluster`
 restores a snapshot once at bootstrap, before the cluster forms (see
 `docs/adr/0003-snapshot-restore-is-bootstrap-only.md`).
 
-## 8. Clean up
+## 10. Upgrade the operator
+
+Build the commit you are moving to (step 2), then render and apply again
+(step 3). The CRDs and the RBAC are re-applied; the Deployment rolls one
+replica at a time, and each cluster moves from the replica that goes to the
+one that stays through the handoff window, which the operator is built to
+make harmless (every pass re-reads the live state before it acts; see
+`docs/adr/0025-all-replicas-are-active-and-a-cluster-is-one-shard.md`).
+Members restart only where the new operator renders their Pod differently,
+and then one at a time, as any roll.
+
+One release is not a rolling update: a change to the shard ring's compiled-in
+parameters is deployed with the Deployment scaled to 0 first (the Deployment
+carries the reason in a comment).
+
+## 11. Uninstall
+
+Delete every `EtcdCluster` first, and wait until its members, Pods and claims
+are gone: the operator removes each member from etcd, then deletes the member,
+its Pod, claims and certificates.
 
 ```sh
 kubectl delete etcdcluster demo -n default
-kind delete cluster --name etcd-operator-e2e    # local kind only
+kubectl get etcdmembers,pods,pvc -n default
 ```
 
-Deleting the cluster makes the operator remove each member from etcd, then
-delete the member, its Pod, claims and certificates; a retained data claim of
-a cluster scaled to zero is owned by the `EtcdCluster` and goes with it.
-Snapshot data (S3 objects and snapshot claims) is kept. If another finalizer
-holds the cluster (for example a consumer still using it), the operator keeps
-serving until that finalizer is gone.
+Then the operator. Deleting the CRDs deletes every custom resource at once
+without that cleanup, which is why the clusters go first:
+
+```sh
+kubectl delete -f etcd-operator.yaml      # or: kubectl kustomize config/default | kubectl delete -f -
+```
+
+Snapshot data (S3 objects and snapshot claims) is kept, and so is
+cert-manager. If another finalizer holds a cluster (for example a consumer
+still using it), the operator keeps serving until that finalizer is gone.
+
+## Trying it on kind
+
+The same steps, with what a local cluster lacks. You need `kind`, `make`, `go`
+(for `make images`), `docker` and `helm`.
+
+```sh
+kind create cluster --name etcd-quickstart
+make images
+make load-images KIND_CLUSTER=etcd-quickstart
+docker pull registry.k8s.io/etcd:3.7.0-0
+deploy/kind/load-image.sh registry.k8s.io/etcd:3.7.0-0 etcd-quickstart
+```
+
+`make images` builds `ghcr.io/crochee/etcd-operator:dev` and pulls the images
+cert-manager runs, the storage provisioner and the etcd of a version roll
+(`3.7.1-0`); `make load-images` loads them into the cluster. Member Pods run
+the etcd image their cluster names, `registry.k8s.io/etcd:3.7.0-0` for the
+sample and for the cluster below, so that image goes in the same way.
+
+`make images` builds with the `GOPROXY` of your host, which the build container
+has to reach. Where it cannot (a proxy reachable from your machine only),
+build with the `docker build` of step 2, tagged `ghcr.io/crochee/etcd-operator:dev`,
+and run `make load-images`.
+
+Then cert-manager (step 1), a default StorageClass (kind's own `standard` is
+not marked default):
+
+```sh
+kubectl apply -f deploy/kind/local-path-storage.yaml
+kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=180s
+```
+
+and the operator, which is step 3 with the `dev` tag:
+
+```sh
+make deploy
+```
+
+Continue at step 4. When done, `kind delete cluster --name etcd-quickstart`
+removes everything.
 
 See `GLOSSARY.md` for the vocabulary and `docs/adr/` for the decisions.
