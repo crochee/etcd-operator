@@ -39,10 +39,19 @@ type pass struct {
 	pods     map[string]*corev1.Pod
 }
 
-// run drives one unpaused pass over the cluster. The order of the steps is
-// the protocol's: certificates and objects first, then live etcd state, then
-// member-level repairs and alarms, then the readiness gate, then the
-// strategic changes one at a time.
+// stepOutcome is the one checkpoint on the Step contract: an error ends the
+// pass alone, with the zero Stage, and a non-zero Stage ends the pass with no
+// error. The zero Stage with no error passes to the next Step.
+func stepOutcome(s stage, err error) (stage, error) {
+	if err != nil {
+		return stage{}, err
+	}
+	return s, nil
+}
+
+// run drives one unpaused pass over the cluster. The steps before the live
+// protocol stay here; Protocol order itself is declared once in
+// protocolOrder.
 func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if p.cluster.Spec.Paused {
 		return p.observeOnly(ctx)
@@ -56,11 +65,11 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 			return p.refuseRetainedData(ctx, message)
 		}
 	}
-	if s, err := p.prepare(ctx); err != nil || s != nil {
+	if s, err := stepOutcome(p.prepare(ctx)); err != nil || !s.passed() {
 		if err != nil {
 			return p.r.stopped(ctx, p.cluster, *p.status, p.block, err)
 		}
-		return p.r.report(ctx, p.cluster, *p.status, p.block, *s)
+		return p.r.report(ctx, p.cluster, *p.status, p.block, s)
 	}
 	defer p.closeProtocol()
 	p.refresh(ctx)
@@ -104,7 +113,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		}
 		return p.finish(ctx, s, nil)
 	}
-	if done, s, err := p.ensureMemberTemplates(ctx); done {
+	if s, err := stepOutcome(p.ensureMemberTemplates(ctx)); err != nil || !s.passed() {
 		return p.finish(ctx, s, err)
 	}
 	if err := p.loadPods(ctx); err != nil {
@@ -115,18 +124,18 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	// does not answer) must not stop the pass before those Pods are recreated,
 	// because they are what restores quorum. ensureClaims, ensureMemberTemplates
 	// and ensurePods skip terminating members.
-	if done, s, err := p.reconcileTerminating(ctx); done {
+	if s, err := stepOutcome(p.reconcileTerminating(ctx)); err != nil || !s.passed() {
 		return p.finish(ctx, s, err)
 	}
 	if !p.membership.isLive() || len(p.membership.listedMembers()) == 0 {
-		if done, s, err := p.neverReadyWithoutLiveEtcd(ctx); done || err != nil {
+		if s, err := stepOutcome(p.neverReadyWithoutLiveEtcd(ctx)); err != nil || !s.passed() {
 			return p.finish(ctx, s, err)
 		}
 	}
 	if !p.membership.isLive() {
 		return p.finish(ctx, p.unreachableStage(), nil)
 	}
-	if done, s, err := p.protocolActions(ctx); done {
+	if s, err := stepOutcome(p.protocolActions(ctx)); err != nil || !s.passed() {
 		return p.finish(ctx, s, err)
 	}
 	return p.finish(ctx, p.r.readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
@@ -146,33 +155,34 @@ func (p *pass) refuseRetainedData(ctx context.Context, message string) (ctrl.Res
 }
 
 // prepare runs the PKI and object convergence of an unpaused pass and
-// returns a stage when the pass must stop before etcd is reachable (certs
-// pending, a permanent failure), or nil when the Secrets are ready.
-func (p *pass) prepare(ctx context.Context) (*stage, error) {
+// returns a non-zero stage when the pass must stop before etcd is reachable
+// (certs pending, a permanent failure), or the zero stage when the Secrets
+// are ready.
+func (p *pass) prepare(ctx context.Context) (stage, error) {
 	cluster := p.cluster
 	state, err := p.r.etcdCARotationState(ctx, cluster, p.now)
 	if err != nil {
-		return nil, fmt.Errorf("deciding the CA rotation of EtcdCluster %s/%s: %w", cluster.Namespace, cluster.Name, err)
+		return stage{}, fmt.Errorf("deciding the CA rotation of EtcdCluster %s/%s: %w", cluster.Namespace, cluster.Name, err)
 	}
 	applyEtcdCARotation(p.status, cluster, state)
 	if state.clearAnnotation {
 		if err := p.r.clearEtcdRotateCAAnnotation(ctx, cluster); err != nil {
-			return nil, err
+			return stage{}, err
 		}
 	}
 	if err := p.r.ensureCARotationSigner(ctx, cluster, state); err != nil {
-		return nil, err
+		return stage{}, err
 	}
 	if err := p.r.ensureObjects(ctx, cluster, state.rotating); err != nil {
-		return nil, err
+		return stage{}, err
 	}
 	active, activeChain, hasActive, err := p.r.activeCA(ctx, cluster, state)
 	if err != nil {
-		return nil, err
+		return stage{}, err
 	}
 	existingOwn, _, err := p.r.existingOwnCA(ctx, cluster)
 	if err != nil {
-		return nil, err
+		return stage{}, err
 	}
 	ownStaged := false
 	var unsigned []string
@@ -182,7 +192,7 @@ func (p *pass) prepare(ctx context.Context) (*stage, error) {
 		}
 		unsigned, err = p.r.etcdLeavesNotIssuedBy(ctx, cluster, active)
 		if err != nil {
-			return nil, err
+			return stage{}, err
 		}
 	}
 	leavesReady := !hasActive || len(unsigned) == 0
@@ -192,7 +202,7 @@ func (p *pass) prepare(ctx context.Context) (*stage, error) {
 	}
 	var fallback []byte
 	if admin, err := p.r.pkiGetSecret(ctx, cluster.Namespace, cluster.Name+adminSuffix); err != nil {
-		return nil, err
+		return stage{}, err
 	} else if admin != nil {
 		fallback = admin.Data["ca.crt"]
 	}
@@ -207,28 +217,31 @@ func (p *pass) prepare(ctx context.Context) (*stage, error) {
 	}
 	clientCAs, err := p.r.clientCAs(ctx, cluster)
 	if err != nil {
-		return nil, err
+		return stage{}, err
 	}
 	// Trust old+new is written and rolled before any leaf is issued under the
 	// new CA.
 	if len(activeChain) > 0 || len(fallback) > 0 {
 		if _, err := p.r.ensureTrustBundle(ctx, cluster, clientCAs, activeChain, keepOld, fallback); err != nil {
-			return nil, err
+			return stage{}, err
 		}
 	}
 	if err := p.r.triggerEtcdCARotation(ctx, cluster, triggerNames); err != nil {
-		return nil, err
+		return stage{}, err
 	}
-	secrets, s := p.r.issued(ctx, cluster, p.status, state.rotating)
+	secrets, s, err := p.r.issued(ctx, cluster, p.status, state.rotating)
+	if err != nil {
+		return stage{}, err
+	}
 	if secrets == nil {
-		return &s, nil
+		return s, nil
 	}
 	p.secrets = secrets
 	p.status.AdminSecret = cluster.Name + adminSuffix
 	if p.status.Version == "" {
 		p.status.Version = cluster.Spec.Version
 	}
-	return nil, nil
+	return stage{}, nil
 }
 
 // observeOnly is a paused pass: it refreshes what live etcd says into the
@@ -367,7 +380,7 @@ func (p *pass) unreachableStage() stage {
 // the wait of s, and so does a stage that waits for a reason of its own: a
 // failed snapshot restore is a failure a user fixes.
 func (p *pass) backedOff(s stage) stage {
-	if p.membership.liveError() == nil || s.requeue != memberRequeue {
+	if p.membership.liveError() == nil || s.ownRequeue() {
 		return s
 	}
 	s.requeue = p.r.unreachable.next(client.ObjectKeyFromObject(p.cluster))
@@ -382,8 +395,8 @@ func (p *pass) scaledToZeroStage() stage {
 	if p.status.RetainedDataClaim != "" {
 		message = fmt.Sprintf("scaled to 0 members: no member runs; the data claim %s is retained", p.status.RetainedDataClaim)
 	}
-	return stage{phase: etcdv1alpha1.EtcdClusterPhasePending, reason: etcdv1alpha1.ReasonEtcdScaledToZero,
-		message: message, requeue: p.r.settledRequeue()}
+	return newStage(stageScaledToZero, etcdv1alpha1.EtcdClusterPhasePending, etcdv1alpha1.ReasonEtcdScaledToZero,
+		message, p.r.settledRequeue())
 }
 
 // formingStage is the stage while nothing is listed yet: the seed is forming
@@ -415,7 +428,7 @@ func (p *pass) snapshotStage(name string) stage {
 }
 
 // finish syncs the member statuses, ensures the PDB and writes the cluster
-// status once.
+// status once. An error ends the pass alone: the Stage is not used with it.
 func (p *pass) finish(ctx context.Context, s stage, err error) (ctrl.Result, error) {
 	p.status.Members = p.membership.statusEntries()
 	if err != nil {

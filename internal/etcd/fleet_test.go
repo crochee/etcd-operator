@@ -259,7 +259,7 @@ func (f *fleet) build(name string, replicas int) *fleetCluster {
 		CA:                 &etcdv1alpha1.EtcdCAStatus{IssuerRef: etcdv1alpha1.EtcdIssuerRef{Name: name + caSuffix}},
 		Members:            statusFromListed(cluster, fc.members, protocol.members),
 	}
-	status.Conditions = conditions(status, etcdv1alpha1.ReasonEtcdMembersReady,
+	status.Conditions = conditions(status, stageReady, etcdv1alpha1.ReasonEtcdMembersReady,
 		fmt.Sprintf("all %d members are Ready voters, and authentication is on", replicas),
 		cluster.Generation, metav1.NewTime(now), nil)
 	cluster.Status = status

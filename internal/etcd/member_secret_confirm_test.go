@@ -151,11 +151,11 @@ func TestAMemberSecretMissingFromTheScopedCacheIsConfirmedOnceTheCertificateIsIs
 				t.Fatalf("the pass ended over an error: %v", err)
 			}
 			switch {
-			case tc.wantPhase == "" && s != nil:
+			case tc.wantPhase == "" && !s.passed():
 				t.Errorf("the pass carries on, it reports phase %q reason %q (%s)", s.phase, s.reason, s.message)
-			case tc.wantPhase != "" && s == nil:
+			case tc.wantPhase != "" && s.passed():
 				t.Errorf("the pass reports phase %q reason %q, it carries on", tc.wantPhase, tc.wantReason)
-			case s != nil:
+			case !s.passed():
 				if s.phase != tc.wantPhase || s.reason != tc.wantReason {
 					t.Errorf("the pass reports phase %q reason %q (%s), want phase %q reason %q",
 						s.phase, s.reason, s.message, tc.wantPhase, tc.wantReason)

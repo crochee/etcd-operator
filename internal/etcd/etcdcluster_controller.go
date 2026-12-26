@@ -499,41 +499,87 @@ func compareBool(a, b bool) int {
 	}
 }
 
-// stage is what a pass found: the phase it reports, the reason and the
-// message Ready gets, how long the next pass waits, and an error that ended
-// the pass before it had one.
+// stageKind says what a Stage is: the zero value passes to the next Step,
+// and every non-zero kind ends the pass. Status writing, Warning events and
+// the unreachable backoff read the kind, never the reason string or wait.
+type stageKind uint8
+
+const (
+	// stageProgress is work under way, naming it; it comes back in
+	// memberRequeue. The zero stageKind is the zero Stage: go on to the next
+	// Step.
+	stageProgress stageKind = iota + 1
+	// stageRefused stopped before a removal or a restart that would leave
+	// fewer voters answering than a majority.
+	stageRefused
+	// stageFailed stopped for a reason only a user fixes.
+	stageFailed
+	// stageReady is a settled pass.
+	stageReady
+	// stageScaledToZero is a cluster scaled to zero.
+	stageScaledToZero
+)
+
+// stage is what a pass found: the kind it reports as, the phase it writes,
+// the reason and the message Ready gets, and how long the next pass waits. A
+// Stage and an error never travel together: an error ends the pass alone.
 type stage struct {
+	kind    stageKind
 	phase   etcdv1alpha1.EtcdClusterPhase
 	reason  string
 	message string
 	requeue time.Duration
-	err     error
+}
+
+// newStage is the one builder of a non-zero Stage; the zero Stage is the
+// zero value and passes to the next Step.
+func newStage(kind stageKind, phase etcdv1alpha1.EtcdClusterPhase, reason, message string, requeue time.Duration) stage {
+	return stage{kind: kind, phase: phase, reason: reason, message: message, requeue: requeue}
+}
+
+// passed reports whether the Step passed to the next one: the zero Stage.
+func (s stage) passed() bool {
+	return s == (stage{})
+}
+
+// ownRequeue reports whether the Stage carries a wait of its own rather than
+// the default memberRequeue an unreachable pass backs off from: a settled or
+// scaled-to-zero cluster waits the settled requeue, and a failure a user
+// fixes waits retryDelay.
+func (s stage) ownRequeue() bool {
+	switch s.kind {
+	case stageFailed, stageReady, stageScaledToZero:
+		return true
+	default:
+		return false
+	}
 }
 
 // progressing is a pass with work under way, naming it, that comes back in
 // memberRequeue.
 func progressing(reason, format string, args ...any) stage {
-	return stage{phase: etcdv1alpha1.EtcdClusterPhaseProvisioning, reason: reason,
-		message: fmt.Sprintf(format, args...), requeue: memberRequeue}
+	return newStage(stageProgress, etcdv1alpha1.EtcdClusterPhaseProvisioning, reason,
+		fmt.Sprintf(format, args...), memberRequeue)
 }
 
 // refused is a pass that stopped before a removal or a restart that would
 // leave fewer voters answering than a majority.
 func refused(format string, args ...any) stage {
-	return progressing(etcdv1alpha1.ReasonEtcdQuorumWouldBreak, format, args...)
+	return newStage(stageRefused, etcdv1alpha1.EtcdClusterPhaseProvisioning,
+		etcdv1alpha1.ReasonEtcdQuorumWouldBreak, fmt.Sprintf(format, args...), memberRequeue)
 }
 
 // failed is a pass that stopped for a reason only a user fixes.
 func failed(reason, format string, args ...any) stage {
-	return stage{phase: etcdv1alpha1.EtcdClusterPhaseFailed, reason: reason,
-		message: fmt.Sprintf(format, args...), requeue: retryDelay}
+	return newStage(stageFailed, etcdv1alpha1.EtcdClusterPhaseFailed, reason,
+		fmt.Sprintf(format, args...), retryDelay)
 }
 
 // readyStage is a settled pass: the cluster is Ready and comes back after the
 // settled requeue.
 func (r *EtcdClusterReconciler) readyStage(format string, args ...any) stage {
-	return stage{phase: etcdv1alpha1.EtcdClusterPhaseReady, reason: etcdv1alpha1.ReasonEtcdMembersReady,
-		message: fmt.Sprintf(format, args...), requeue: r.settledRequeue()}
+	return newStage(stageReady, etcdv1alpha1.EtcdClusterPhaseReady, etcdv1alpha1.ReasonEtcdMembersReady,
+		fmt.Sprintf(format, args...), r.settledRequeue())
 }
 
 // stopped reports a pass that ended over an error of the cluster's objects:
@@ -557,11 +603,8 @@ func (r *EtcdClusterReconciler) stopped(ctx context.Context, cluster *etcdv1alph
 // blocked.
 func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	status etcdv1alpha1.EtcdClusterStatus, block *upgradeBlock, s stage) (ctrl.Result, error) {
-	if s.err != nil {
-		return r.stopped(ctx, cluster, status, block, s.err)
-	}
 	status.Phase = s.phase
-	status.Conditions = conditions(status, s.reason, s.message, cluster.Generation, metav1.NewTime(r.now()), block)
+	status.Conditions = conditions(status, s.kind, s.reason, s.message, cluster.Generation, metav1.NewTime(r.now()), block)
 	preserveConditionTransitionTimes(status.Conditions, cluster.Status.Conditions)
 	if apiequality.Semantic.DeepEqual(cluster.Status, status) {
 		return ctrl.Result{RequeueAfter: s.requeue}, nil
@@ -576,7 +619,7 @@ func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha
 	if ready.Status == metav1.ConditionTrue && (stored == nil || stored.Status != metav1.ConditionTrue) {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeNormal, eventReady, actionCluster, "%s", s.message)
 	}
-	if (s.phase == etcdv1alpha1.EtcdClusterPhaseFailed || s.reason == etcdv1alpha1.ReasonEtcdQuorumWouldBreak) &&
+	if (s.kind == stageFailed || s.kind == stageRefused) &&
 		(stored == nil || stored.Reason != s.reason || stored.Message != s.message) {
 		r.Recorder.Eventf(cluster, nil, corev1.EventTypeWarning, s.reason, actionCluster, "%s", s.message)
 	}
@@ -595,7 +638,7 @@ func (r *EtcdClusterReconciler) report(ctx context.Context, cluster *etcdv1alpha
 // UpgradeBlocked says whether the etcd version the cluster's Pod template
 // asks for cannot be rolled out to its members; CARotated says where a CA
 // rotation is.
-func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, generation int64, now metav1.Time,
+func conditions(status etcdv1alpha1.EtcdClusterStatus, kind stageKind, reason, message string, generation int64, now metav1.Time,
 	block *upgradeBlock) []metav1.Condition {
 	ready := metav1.Condition{
 		Type:               etcdv1alpha1.ConditionReady,
@@ -605,7 +648,7 @@ func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, g
 		LastTransitionTime: now,
 		Status:             metav1.ConditionFalse,
 	}
-	if reason == etcdv1alpha1.ReasonEtcdMembersReady {
+	if kind == stageReady {
 		ready.Status = metav1.ConditionTrue
 	}
 	voters, answering := tally(statusVoters(status))
@@ -617,7 +660,7 @@ func conditions(status etcdv1alpha1.EtcdClusterStatus, reason, message string, g
 		LastTransitionTime: now,
 	}
 	switch {
-	case reason == etcdv1alpha1.ReasonEtcdQuorumWouldBreak:
+	case kind == stageRefused:
 		quorum.Status, quorum.Reason, quorum.Message = metav1.ConditionTrue, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message
 	case voters == 0:
 		quorum.Message = "no member has a vote yet"
