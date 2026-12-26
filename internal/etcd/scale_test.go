@@ -106,6 +106,17 @@ const scaleSampleInterval = 100 * time.Millisecond
 // three times what it is at 300.
 const rssPerClusterCeiling = 1 << 20
 
+// allocationPerPassCeiling bounds what one pass over a settled fleet
+// allocates, and allocationPerWindow what the window costs whatever the
+// size of the fleet (the two gatherings of the registry, the Client CA
+// list): a pass measured 1.8 to 1.9 MiB at 150 clusters of three members,
+// so the ceiling is about one and a half times that. It catches a pass that
+// starts copying something the size of the fleet, not a few hundred bytes.
+const (
+	allocationPerPassCeiling = 3 << 20
+	allocationPerWindow      = 16 << 20
+)
+
 // TestScaleSteadyState runs a manager over SCALE_CLUSTERS settled clusters
 // and, once the fleet is settled, watches a window of SCALE_WINDOW: every
 // cluster Ready, the passes of the three controllers, what they ask the API
@@ -300,6 +311,13 @@ func TestScaleSteadyState(t *testing.T) {
 	}
 	if misses := after.misses - before.misses; misses != 0 {
 		t.Errorf("the passes of the window should dial through the clients the pool holds, %d misses", int(misses))
+	}
+	// What the passes allocate stays bounded, whatever the size of the
+	// fleet: per pass, plus what the window costs on its own.
+	if budget := uint64(totalPasses(passes))*allocationPerPassCeiling + allocationPerWindow; allocatedByOperator > budget {
+		t.Errorf("the passes over a settled fleet should allocate at most %s per pass and %s per window, allocated %.1fMiB over %.0f passes",
+			kibibytes(float64(allocationPerPassCeiling)), kibibytes(float64(allocationPerWindow)),
+			float64(allocatedByOperator)/(1<<20), totalPasses(passes))
 	}
 	if perCluster := float64(resident) / float64(clusters); perCluster > rssPerClusterCeiling {
 		t.Errorf("a cluster should cost the process at most %v of resident memory, cost %v",

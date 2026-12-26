@@ -85,7 +85,7 @@ _Avoid_: quorum check（泛称时）
 _Avoid_: victim（泛称时）
 
 **Member removal**:
-把成员从集群里移出的过程：先做 **Quorum precheck**，被移除者是 leader 时先 best-effort `MoveLeader`，再对 etcd 做 `MemberRemove`，然后给 `EtcdMember` 打已移出标记，最后以 foreground 删除它，由成员控制器删除 Pod 与 claim 并释放 finalizer；数据永远在成员离开 etcd 之后才删。缩容到 0 的最后成员、删除 `EtcdCluster` 与 **Accept-empty confirmation** 不走协议 `MemberRemove`，直接标记并停止（见 **Scale to zero**）；etcd 里没有被 `EtcdMember` 代表的成员（ghost）同样按此移除但无 CR 可删。
+把成员从集群里移出的过程：先做 **Quorum precheck**，被移除者是 leader 时先 best-effort `MoveLeader`，再对 etcd 做 `MemberRemove`，然后给 `EtcdMember` 打已移出标记，最后以 foreground 删除它，由成员控制器删除 Pod 与 claim 并释放 finalizer；已移出标记先于删除写入，删除没有完成的成员留在原地，下一轮 pass 先把它删掉再继续；数据永远在成员离开 etcd 之后才删。缩容到 0 的最后成员、删除 `EtcdCluster` 与 **Accept-empty confirmation** 不走协议 `MemberRemove`，直接标记并停止（见 **Scale to zero**）；etcd 里没有被 `EtcdMember` 代表的成员（ghost）同样按此移除但无 CR 可删。
 _Avoid_: member deletion, member stop（泛称时）, removal protocol（泛称时）
 
 **Scale to zero**:
