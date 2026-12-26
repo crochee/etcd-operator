@@ -220,7 +220,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 				// event into one.
 				r.Recorder.Eventf(member, nil, corev1.EventTypeWarning, eventMemberTemplateInvalid, actionMember,
 					"the Pod template of %s is invalid: %v", member.Name, err)
-				return ctrl.Result{RequeueAfter: r.settledRequeue()}, nil
+				return ctrl.Result{RequeueAfter: r.settledWaitFor(member.Namespace, member.Name)}, nil
 			}
 			return ctrl.Result{}, err
 		}

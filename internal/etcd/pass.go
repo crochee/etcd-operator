@@ -138,7 +138,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 	if s, err := stepOutcome(p.protocolActions(ctx)); err != nil || !s.passed() {
 		return p.finish(ctx, s, err)
 	}
-	return p.finish(ctx, p.r.readyStage("all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
+	return p.finish(ctx, p.r.readyStage(p.cluster, "all %d members are Ready voters, and authentication is on", len(p.membership.listedMembers())), nil)
 }
 
 // refuseRetainedData is the one answer to a non-empty message from a
@@ -275,7 +275,7 @@ func (p *pass) observeOnly(ctx context.Context) (ctrl.Result, error) {
 			}
 		}
 		if all && len(listed) == len(p.membership.all()) {
-			s = p.r.readyStage("EtcdCluster is paused; all %d members are Ready voters", len(listed))
+			s = p.r.readyStage(p.cluster, "EtcdCluster is paused; all %d members are Ready voters", len(listed))
 		}
 	}
 	return p.r.report(ctx, p.cluster, *p.status, p.block, s)
@@ -396,7 +396,7 @@ func (p *pass) scaledToZeroStage() stage {
 		message = fmt.Sprintf("scaled to 0 members: no member runs; the data claim %s is retained", p.status.RetainedDataClaim)
 	}
 	return newStage(stageScaledToZero, etcdv1alpha1.EtcdClusterPhasePending, etcdv1alpha1.ReasonEtcdScaledToZero,
-		message, p.r.settledRequeue())
+		message, p.r.settledWaitFor(p.cluster.Namespace, p.cluster.Name))
 }
 
 // formingStage is the stage while nothing is listed yet: the seed is forming

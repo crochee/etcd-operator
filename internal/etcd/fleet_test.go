@@ -342,14 +342,16 @@ func (f *fleet) secret(name string, labels map[string]string, data map[string][]
 
 // A cluster of the fleet is settled as built: a pass of each reconciler over
 // it, through a client talking straight to the API server as the harness has
-// it, writes nothing, leaves the cluster Ready and comes back after the
-// default settled requeue. The budget test measures a fleet on the strength
-// of this.
+// it, writes nothing, leaves the cluster Ready and comes back at its slot in
+// the default settled requeue. The budget test measures a fleet on the
+// strength of this.
 func TestAFleetClusterIsSettledAsBuilt(t *testing.T) {
 	f := newFleet(t, 2, 3)
 	counter := newWriteCounter()
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	options := Options{
 		Client: newClient(t, counter), Scheme: etcdScheme, Recorder: events.NewFakeRecorder(64), Dial: f.dial,
+		Now:                func() time.Time { return now },
 		MemberReadyTimeout: 5 * time.Minute, MaxRecreates: 3,
 	}
 	options.PKI = options.Client
@@ -361,8 +363,9 @@ func TestAFleetClusterIsSettledAsBuilt(t *testing.T) {
 		if err != nil {
 			t.Fatalf("the pass over EtcdCluster %s: %v", fc.cluster.Name, err)
 		}
-		if result.RequeueAfter != defaultSettledRequeue {
-			t.Errorf("a settled cluster should come back after %v, got %v", defaultSettledRequeue, result.RequeueAfter)
+		want := settledWait(f.namespace+"/"+fc.cluster.Name, defaultSettledRequeue, now)
+		if result.RequeueAfter != want {
+			t.Errorf("a settled cluster should come back at its slot %v, got %v", want, result.RequeueAfter)
 		}
 		stored := &etcdv1alpha1.EtcdCluster{}
 		f.get(stored, fc.cluster.Name)
