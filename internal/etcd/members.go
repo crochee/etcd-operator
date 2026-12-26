@@ -42,17 +42,6 @@ func (p *pass) createMember(ctx context.Context, name string) (*etcdv1alpha1.Etc
 	return p.membership.create(ctx, p.r.Client, p.r.Scheme, name, p.template)
 }
 
-// isSeedBootstrap reports whether the member is the seed forming the cluster
-// from nothing: the only member, ordinal 0, and the cluster has not latched a
-// cluster ID yet.
-func (p *pass) isSeedBootstrap(member *etcdv1alpha1.EtcdMember) bool {
-	if len(p.membership.listedMembers()) > 0 || p.status.ClusterID != "" || len(p.membership.all()) != 1 {
-		return false
-	}
-	ordinal, ok := ordinalOf(member.Name)
-	return ok && ordinal == 0
-}
-
 // reconcileTerminating processes the EtcdMembers that are being deleted
 // before anything else: each is taken out of the etcd configuration (after a
 // best-effort leader move and a quorum precheck), its Pod and claim are
@@ -308,9 +297,6 @@ func (p *pass) addLearner(ctx context.Context) (bool, stage, error) {
 		return true, progressing(etcdv1alpha1.ReasonVersionIncompatible,
 			"not adding %s as a learner: %s", candidate.Name, p.block.message()), nil
 	}
-	if p.isSeedBootstrap(candidate) {
-		return true, p.formingStage(), nil
-	}
 	if !anyReady(p.membership.listedMembers()) {
 		return true, progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
 			"no member answers the etcd protocol to add %s as a learner", candidate.Name), nil
@@ -376,14 +362,7 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 	// and reported otherwise.
 	for _, member := range p.membership.active() {
 		entry, state := p.membership.lookup(member)
-		unready := false
-		switch {
-		case state == listingListed:
-			unready = !entry.Ready
-		case p.isSeedBootstrap(member):
-			pod := p.pods[member.Name]
-			unready = pod != nil && pod.Status.Phase == corev1.PodRunning && !podReady(pod)
-		}
+		unready := state == listingListed && !entry.Ready
 		if !unready {
 			continue
 		}
