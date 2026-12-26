@@ -139,7 +139,7 @@ func TestCreateStorm(t *testing.T) {
 
 	stop := make(chan struct{})
 	sampled := make(chan samples, 1)
-	go func() { sampled <- sample(t.Context(), stop) }()
+	go func() { sampled <- sample(t.Context(), stop, 0, 0) }()
 	readyAt := map[string]time.Time{}
 	err := wait.PollUntilContextTimeout(storm, createPollInterval, createTimeout, true,
 		func(ctx context.Context) (bool, error) {

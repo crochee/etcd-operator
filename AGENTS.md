@@ -151,8 +151,12 @@ for the 3s that member's status is waited for (its alarms, when it answered,
 have 3s more): with 16 workers about 28 such clusters occupy the cluster
 controller, so raise `--max-concurrent-reconciles` when a node loss can
 leave more members than that unanswered. A settled cluster is looked at
-every settled period (`SettledRequeue`, 30s, also the NOSPACE / CORRUPT
-alarm probe cadence and the TTL of the Client CA list). The standalone flags
+once per settled period (`SettledRequeue`, 30s, also the NOSPACE / CORRUPT
+alarm probe cadence and the TTL of the Client CA list), at the slot of its
+`namespace/name` in that period (FNV-1a 64 modulo the period): an object
+keeps its slot across restarts, and a fleet created or restarted together
+spreads over one period instead of coming back in the same second. The
+standalone flags
 are `--max-concurrent-reconciles`, `--reconciliation-timeout`,
 `--settled-requeue`, `--max-etcd-clients` (how many etcd clients the
 protocol client pool holds, 4096 by default), `--forming-protocol-timeout`
@@ -240,9 +244,14 @@ dialed to the member, which the probe of the member also asks for its alarms
 `-tags scale`, on the fleet `internal/etcd/fleet_test.go` builds;
 `SCALE_CLUSTERS`, `SCALE_WINDOW`) measures a settled fleet in one namespace at
 the 30s requeue and prints the table the Deployment is sized from: pass rate
-and mean duration per controller, API requests by verb, the pool, RSS and
-`workqueue_depth{controller}`. Measured: 300 clusters × 3 members → 10.0
-passes/s, mean pass 2.53ms, 1 LIST per 40s, pool 1200 entries and 0 misses,
+and mean duration per controller, how the passes spread over the seconds of
+one period, API requests by verb, the pool, RSS and
+`workqueue_depth{controller}`. The fleet is built and started at once and
+the test does not stagger it: each cluster comes back at the slot of its name
+in the period, and the test asserts the passes land across the period's
+seconds rather than all returning on the same second. Measured: 300
+clusters × 3 members → 10.0 passes/s, mean pass 2.53ms, 1 LIST per 40s,
+pool 1200 entries and 0 misses,
 169MiB; 1000 clusters → 33.3 passes/s, mean 2.56ms, 1 LIST, pool 4000 entries
 (cap 4096) and 0 misses, queue depth 0, 396MiB, about 0.16 core (the CPU
 time of the test process over the window). That RSS is the test process
@@ -536,7 +545,7 @@ decisions are pure, and so are the ring, the shard key and the Lease expiry.
 | `internal/etcd/pool.go` | the protocol client pool behind the operator's dialer: key, lease and release, idle sweep, cap (`MaxEtcdClients`, 4096) with LRU eviction, metrics |
 | `controller/cache.go` | `CacheOptions`: the manager cache scoped to the operator's labels, the PKI the operator owns included |
 | `internal/etcd/fleet_test.go` | the fleet N settled clusters are built with (real renderers, a real manager with the three controllers, a per-cluster fake etcd protocol); what the steady-state budget test and the scale test run on |
-| `internal/etcd/scale_test.go`|`TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets |
+| `internal/etcd/scale_test.go`|`TestScaleSteadyState` (`-tags scale`, `make scale`): the capacity table of a settled fleet, asserted against budgets, including that the fleet's passes spread over the seconds of one settled period |
 | `internal/etcd/create_test.go`|`TestCreateStorm` (`-tags scale`, `make create`): what it costs to create `CREATE_CLUSTERS` clusters at once, to every one Ready, with stand-ins for cert-manager and kubelet |
 | `internal/etcd/steady_state_test.go` | the steady-state budget on the fleet: 5 settled clusters over 5 periods, no GET, no write, at most one LIST per period, no pool miss |
 | `internal/etcd/client_ca_store.go` | the Client CA Secret lists, one per namespace, each listed again at most once per settled period (`Options.ClientCAs`) |
@@ -578,7 +587,7 @@ decisions are pure, and so are the ring, the shard key and the Lease expiry.
 | sharding | envtest, two and three real managers with their own Pod name, Lease and ring over one control plane (`internal/etcd/sharding_test.go`): nothing passes before the first ring; a replica is asked for nothing it does not own, on any source, and writes nothing; one owner per cluster; a deleted Lease hands the clusters over and the new owner remediates an alarm no Kubernetes event announced; a third replica takes its share, no cluster is left unmanaged, and one that stops gracefully releases its Lease at once; a manual member and a snapshot with its Job follow their shard through a move; a replica that starts passes over what was there before its ring. The window itself (`internal/etcd/handoff_window_test.go`): two unsharded managers over one cluster, their live refreshes meeting at a rendezvous, through a scale up and down, a roll and a CA rotation, under a protocol that accepts a second learner at a listed peer URL and under one that refuses it as real etcd may — what is left once both settle is what one manager leaves; the one harm it found, a member added as a learner twice, is fixed and covered (`ghost_test.go`). The ring itself, tested in `internal/sharding`: the same key belongs to the same replica on every replica, only the removed replica's keys move when one is removed, more than the new replica's share move when one is added (ADR 0025), a replica whose Lease ran out leaves the ring | `make test` |
 | protocol | the real `clientv3` path against a fake etcd gRPC server over TLS that counts its connections: `MemberList` opens none after the first pass, a member's `Status` rides the connection dialed to it (two connections per member over two passes: the cluster's client and the member's probe, where clientv3's own `Status` opened one per call), cluster ID, alarms, compaction, defragmentation, disarm, leader move, users/roles | `make test` |
 | unit | pure lifecycle arithmetic, renderers, CA rotation helpers, S3 signing (GET/PUT/DELETE) and snapshot-save/restore agents, cert-manager state, the protocol client pool (same key dials once, another identity dials again, `Close` returns without closing, idle sweep, LRU eviction at the cap, concurrent dials of a key share one, everything closed when the manager stops), the unreachable backoff table | `make test` |
-| scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, API requests by verb, pool hits/misses, allocation per pass (the test's own sampler taken off), RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, RSS per cluster under a ceiling, no errors), and the heap profile is written to `.metrics/scale-heap.pprof` (`SCALE_PROFILE` names another file) | `make scale` (`-tags scale`; not in `make test`) |
+| scale | capacity, not correctness: `SCALE_CLUSTERS` (default 300) settled clusters on envtest with a real manager and a per-cluster fake protocol, built and started at once and watched for `SCALE_WINDOW` once settled; the log carries per-controller reconcile rate and mean/max duration, how cluster passes spread over the seconds of one settled period, API requests by verb, pool hits/misses, allocation per pass (the test's own sampler taken off), RSS and workqueue depth, asserted against budgets (API request rate near zero, reconcile rate ≈ N / settled requeue, passes spread over one period instead of bursting in one second, RSS per cluster under a ceiling, no errors), and the heap profile is written to `.metrics/scale-heap.pprof` (`SCALE_PROFILE` names another file) | `make scale` (`-tags scale`; not in `make test`) |
 | creation storm | capacity while forming, not correctness: `CREATE_CLUSTERS` (default 100) clusters created at once on envtest, a real manager and a per-cluster fake protocol, with stand-ins for cert-manager and kubelet; the log carries time to every cluster Ready, per-controller passes and durations, API requests by verb, the pool, allocation per pass, RSS and workqueue depth, and the heap profile is written to `.metrics/create-heap.pprof` (`CREATE_PROFILE` names another file); every cluster must come Ready and no pass may error | `make create` (`-tags scale`; not in `make test`) |
 | kind e2e | real etcd image, cert-manager, StorageClass; 3-member bootstrap, scale to 5 and back, version roll, PDB, Paused, deletion cascade, scale to zero and resume on the retained claim (same cluster ID, key still readable), refusal and accept-empty, hand-made member join, PVC EtcdSnapshot to `Succeeded` and data kept after CR deletion; the operator as shipped, two active replicas, through `kubectl scale` 2 → 3 → 2 and a rolling restart — the cluster stays Ready with the same members and Pods, and its scheduled backups keep their cadence | `make e2e` (needs docker and network) |
 

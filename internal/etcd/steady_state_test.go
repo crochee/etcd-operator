@@ -51,12 +51,13 @@ func nonWatchRequests(t *testing.T) float64 {
 // every manager of it together: they share the names of the controllers.
 type reconcileCounts map[string]float64
 
-// readReconcileCounts sums controller_runtime_reconcile_total per controller.
-func readReconcileCounts(t *testing.T) reconcileCounts {
-	t.Helper()
+// gatherReconcileCounts sums controller_runtime_reconcile_total per
+// controller, reporting the gather error instead of failing a test: the
+// sampler of the scale test reads it off the test goroutine.
+func gatherReconcileCounts() (reconcileCounts, error) {
 	families, err := metrics.Registry.Gather()
 	if err != nil {
-		t.Fatalf("gathering the registry: %v", err)
+		return nil, err
 	}
 	counts := reconcileCounts{}
 	for _, family := range families {
@@ -70,6 +71,16 @@ func readReconcileCounts(t *testing.T) reconcileCounts {
 				}
 			}
 		}
+	}
+	return counts, nil
+}
+
+// readReconcileCounts sums controller_runtime_reconcile_total per controller.
+func readReconcileCounts(t *testing.T) reconcileCounts {
+	t.Helper()
+	counts, err := gatherReconcileCounts()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
 	}
 	return counts
 }

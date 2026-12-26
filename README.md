@@ -266,10 +266,15 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
   builds with the real renderers, a real manager, the three controllers and a
   fake etcd protocol per cluster, in one namespace at the settled requeue of
   30s; `SCALE_CLUSTERS` (default 300) and `SCALE_WINDOW` (default 40s) size
-  it. Its log carries the table: per controller the pass rate and the mean
-  and slowest duration, the API requests by verb, the pool, the resident
-  memory and the depth of each workqueue (`workqueue_depth{controller}`,
-  sampled every 100ms). Two runs:
+  it. The fleet is built and started at once and not staggered by the test:
+  each cluster's settled passes land at the slot of its name in the period,
+  so the fleet spreads itself over one period, and the test asserts the
+  passes cover the period's seconds instead of returning together on the
+  same second. Its log carries the table: per controller the pass rate and
+  the mean and slowest duration, how the passes spread over the seconds of
+  one period, the API requests by verb, the pool, the resident memory and
+  the depth of each workqueue (`workqueue_depth{controller}`, sampled every
+  100ms). Two runs:
 
   | | 300 clusters × 3 | 1000 clusters × 3 |
   |---|---|---|
@@ -372,9 +377,13 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     objects is first looked at N / rate seconds after it was queued. It is
     not a throughput knob: measured, it does not make more than 16 workers
     useful (ADR 0023).
-  - `--settled-requeue`: how long a settled cluster waits for its next pass
-    (default 30s, at least 1s). The default stays 30s because the pass is the
-    NOSPACE / CORRUPT alarm probe (etcd has no alarm push) and the bound on
+  - `--settled-requeue`: the period a settled cluster's passes come back in
+    (default 30s, at least 1s), each cluster at the slot of its
+    `namespace/name` in that period (FNV-1a 64 modulo the period), so a fleet
+    spreads over one period even when created or restarted together, and an
+    object keeps its slot across restarts. The default stays 30s because the
+    pass is the NOSPACE / CORRUPT alarm probe (etcd has no alarm push) and
+    the bound on
     seeing a renewed certificate (one settled period) or a changed Client CA
     Secret (two); raising it trades slower alarm remediation and later
     certificate and Client CA changes for fewer etcd RPCs. The pool keeps a

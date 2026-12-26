@@ -21,7 +21,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -96,11 +95,6 @@ func allocated() uint64 {
 // nothing for the fleet to count as settled.
 const scaleQuiet = time.Second
 
-// spreadAnnotation is what the scale test patches on a cluster to give it a
-// pass now, the way a cluster that came up at this moment has its first one.
-// The operator leaves the annotations of a cluster alone.
-const spreadAnnotation = "scale.etcd.crochee.io/phase"
-
 // scaleSampleInterval is how often the window looks at the workqueues.
 const scaleSampleInterval = 100 * time.Millisecond
 
@@ -153,23 +147,18 @@ func TestScaleSteadyState(t *testing.T) {
 	})
 
 	// Settle: every cluster has had the pass its creation asked for and
-	// reports Ready, and the passes have written nothing for a while.
+	// reports Ready, and the passes have written nothing for a while. The
+	// fleet came up at once and is not staggered by the test: each cluster's
+	// next pass lands at the slot of its name in the settled period, so the
+	// fleet spreads itself over one period.
 	settled(t, f, requests, started, clusters)
-	// A fleet that came up at once brings every cluster back in the same
-	// second, and a window of less than two periods would see a single burst
-	// of N passes where the steady state is N per period. So the clusters
-	// are given a pass one after the other over a period, as a fleet whose
-	// clusters came up at different times has its passes.
-	spreadFrom := readReconcileCounts(t)
-	spread(t, f, period)
-	settled(t, f, requests, spreadFrom, clusters)
 
 	// The window, its allocations counted at the two ends.
 	allocatedBefore := allocated()
 	before := readCounters(t, requests)
 	stop := make(chan struct{})
 	sampled := make(chan samples, 1)
-	go func() { sampled <- sample(t.Context(), stop) }()
+	go func() { sampled <- sample(t.Context(), stop, period, before.passes["etcdcluster"]) }()
 	start := time.Now()
 	err := wait.PollUntilContextTimeout(t.Context(), 100*time.Millisecond, window+time.Minute, true,
 		func(context.Context) (bool, error) {
@@ -214,6 +203,17 @@ func TestScaleSteadyState(t *testing.T) {
 		}
 		return times.mean().Round(10 * time.Microsecond).String(), slowest
 	}
+	// How the cluster passes fell across the seconds of one settled period:
+	// each observed second is wall-clock time modulo the period, so the
+	// buckets of one period are compared however long the window runs.
+	periodSecs := int64(period / time.Second)
+	occupied, busiest := 0, 0.0
+	for _, count := range queues.spread {
+		if count > 0 {
+			occupied++
+			busiest = max(busiest, count)
+		}
+	}
 
 	var table strings.Builder
 	report := tabwriter.NewWriter(&table, 0, 0, 2, ' ', 0)
@@ -228,6 +228,8 @@ func TestScaleSteadyState(t *testing.T) {
 		row(controller+" max duration", slowest)
 		row(controller+" errors", fmt.Sprintf("%d", int(after.errors-before.errors)))
 	}
+	row("pass spread", fmt.Sprintf("%d of %d seconds of the period carry a pass, busiest %d",
+		occupied, int(periodSecs), int(busiest)))
 	row("api GET", fmt.Sprintf("%d (%s)", asked.gets, perSecond(float64(asked.gets))))
 	row("api LIST", fmt.Sprintf("%d (%s)", asked.lists, perSecond(float64(asked.lists))))
 	row("api write", fmt.Sprintf("%d (%s)", asked.writes, perSecond(float64(asked.writes))))
@@ -272,6 +274,23 @@ func TestScaleSteadyState(t *testing.T) {
 	if expected := float64(clusters) * window.Seconds() / period.Seconds(); passes["etcdcluster"] < 0.8*expected || passes["etcdcluster"] > 1.5*expected {
 		t.Errorf("the cluster controller should run %.0f passes over %d clusters in %v, give or take the phase, ran %d",
 			expected, clusters, window, int(passes["etcdcluster"]))
+	}
+	// The fleet spreads itself over one settled period: each cluster comes
+	// back at the slot of its name, so one period's passes land across its
+	// seconds instead of returning together on the same second. Names
+	// thrown at the period's seconds cover about what a random placement
+	// does; a fleet returning together covers one or two.
+	uncollided := 1 - math.Pow(1-float64(time.Second)/float64(period), float64(clusters))
+	expectedSeconds := float64(periodSecs) * uncollided
+	if want := max(1, int(expectedSeconds/2)); occupied < want {
+		t.Errorf("the fleet of %d clusters should spread over the %v settled period: %d seconds carried a pass, want at least %d",
+			clusters, period, occupied, want)
+	}
+	// No second of the period should carry a burst: at one slot per cluster
+	// a second holds about N / P passes, never all of them.
+	if ceiling := int(math.Ceil(6*float64(clusters)/float64(periodSecs))) + 2; busiest > float64(max(4, ceiling)) {
+		t.Errorf("no second of the %v settled period should carry a burst: the busiest held %d of %d cluster passes, ceiling %d",
+			period, int(busiest), clusters, max(4, ceiling))
 	}
 	if passes["etcdmember"] != 0 || passes["etcdsnapshot"] != 0 {
 		t.Errorf("nothing should wake the member or the snapshot controller over a settled fleet, got %v", passes)
@@ -388,26 +407,6 @@ func (f *fleet) ready(t *testing.T) int {
 		}
 	}
 	return ready
-}
-
-// spread gives every cluster of the fleet a pass of its own, one after the
-// other over a period, so that their passes are spread the way the passes of
-// clusters that came up at different times are.
-func spread(t *testing.T, f *fleet, period time.Duration) {
-	t.Helper()
-	step := max(period/time.Duration(len(f.clusters)), time.Millisecond)
-	pace := time.NewTicker(step)
-	defer pace.Stop()
-	for i, fc := range f.clusters {
-		patch := client.RawPatch(types.MergePatchType,
-			[]byte(fmt.Sprintf(`{"metadata":{"annotations":{%q:%q}}}`, spreadAnnotation, strconv.Itoa(i))))
-		if err := f.client.Patch(t.Context(), fc.cluster, patch); err != nil {
-			t.Fatalf("giving EtcdCluster %s its pass: %v", fc.cluster.Name, err)
-		}
-		if i+1 < len(f.clusters) {
-			<-pace.C
-		}
-	}
 }
 
 // counters is what the scale test reads of the process at the two ends of
@@ -579,24 +578,32 @@ func (p passTimes) slowest() (time.Duration, bool) {
 	return time.Duration(p.upperBounds[len(p.upperBounds)-1] * float64(time.Second)), false
 }
 
-// samples is what the window saw of the workqueues: the most items each
-// workqueue held ready, over count looks taken scaleSampleInterval apart.
-// An item waiting for its requeue is not ready, and one a worker took is
-// gone: the depth is what waits for a worker.
+// samples is what the window saw of the workqueues and of the cluster
+// controller: the most items each workqueue held ready, over count looks
+// taken scaleSampleInterval apart, and how its passes fell in each second of
+// the settled period. An item waiting for its requeue is not ready, and one a
+// worker took is gone: the depth is what waits for a worker.
 type samples struct {
 	depth map[string]float64
 	count int
 	err   error
+	// spread is how many cluster passes fell in each second of the settled
+	// period, keyed by wall-clock time modulo the period, so the seconds of
+	// one period are compared however long the window runs.
+	spread map[int64]float64
 	// allocated is what the sampler itself allocated in all, which the
 	// table takes off the allocation of the window.
 	allocated uint64
 }
 
-// sample looks at the workqueues every scaleSampleInterval until ctx is done
-// or done is closed, and returns what it saw. It is the goroutine of the
-// test, which waits for the samples it returns before it reads them.
-func sample(ctx context.Context, done <-chan struct{}) samples {
-	most := samples{depth: map[string]float64{}}
+// sample looks at the workqueues and the cluster controller's passes every
+// scaleSampleInterval until ctx is done or done is closed, and returns what
+// it saw. It is the goroutine of the test, which waits for the samples it
+// returns before it reads them. A positive period also records the cluster
+// passes per second of that settled period, starting from clusterBefore.
+func sample(ctx context.Context, done <-chan struct{}, period time.Duration, clusterBefore float64) samples {
+	most := samples{depth: map[string]float64{}, spread: map[int64]float64{}}
+	lastCluster := clusterBefore
 	ticker := time.NewTicker(scaleSampleInterval)
 	defer ticker.Stop()
 	for {
@@ -606,6 +613,7 @@ func sample(ctx context.Context, done <-chan struct{}) samples {
 		case <-done:
 			return most
 		case <-ticker.C:
+			now := time.Now()
 			before := allocated()
 			gauges, err := readGauges("workqueue_depth")
 			most.allocated += allocated() - before
@@ -615,6 +623,17 @@ func sample(ctx context.Context, done <-chan struct{}) samples {
 			}
 			for controller, value := range gauges["workqueue_depth"] {
 				most.depth[controller] = max(most.depth[controller], value)
+			}
+			if period > 0 {
+				counts, err := gatherReconcileCounts()
+				if err != nil {
+					most.err = fmt.Errorf("gathering the registry: %w", err)
+					return most
+				}
+				if cluster := counts["etcdcluster"]; cluster > lastCluster {
+					most.spread[now.Unix()%int64(period/time.Second)] += cluster - lastCluster
+					lastCluster = cluster
+				}
 			}
 			most.count++
 		}
