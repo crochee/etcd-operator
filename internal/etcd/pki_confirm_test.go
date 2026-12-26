@@ -8,6 +8,7 @@ import (
 
 	certmanagerv1 "github.com/cert-manager/cert-manager/pkg/apis/certmanager/v1"
 	cmmeta "github.com/cert-manager/cert-manager/pkg/apis/meta/v1"
+	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -18,6 +19,32 @@ import (
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
+
+// confirmedMissCount reads etcd_operator_confirmed_misses_total off a
+// registry the operator metrics are registered on: the counter is the
+// process's, so a test reads how much it moved.
+func confirmedMissCount(t *testing.T) float64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	if err := registerOperatorMetricsOn(reg); err != nil {
+		t.Fatalf("registering the operator metrics: %v", err)
+	}
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "etcd_operator_confirmed_misses_total" {
+			continue
+		}
+		total := 0.0
+		for _, metric := range family.GetMetric() {
+			total += metric.GetCounter().GetValue()
+		}
+		return total
+	}
+	return 0
+}
 
 // The Secrets cert-manager issues are read through the cache scoped to the
 // cluster label, which cannot tell a Secret that is not there from one that
@@ -130,6 +157,7 @@ func TestAMissOfTheScopedCacheIsConfirmedOnceTheCertificateIsIssued(t *testing.T
 
 			r := &EtcdClusterReconciler{Options: Options{
 				Client: scoped, PKI: scoped, APIReader: direct, Scheme: etcdScheme}}
+			missesBefore := confirmedMissCount(t)
 			secrets, s := r.issued(ctx, cluster, &etcdv1alpha1.EtcdClusterStatus{}, false)
 			if s.err != nil {
 				t.Fatalf("the pass ended over an error: %v", s.err)
@@ -146,6 +174,9 @@ func TestAMissOfTheScopedCacheIsConfirmedOnceTheCertificateIsIssued(t *testing.T
 			}
 			if got := directReads.Load(); got != tc.wantReads {
 				t.Errorf("the pass read %d Secrets straight from the API server, want %d", got, tc.wantReads)
+			}
+			if got := confirmedMissCount(t) - missesBefore; got != float64(tc.wantReads) {
+				t.Errorf("the pass counted %v confirmed misses, want %d", got, tc.wantReads)
 			}
 		})
 	}

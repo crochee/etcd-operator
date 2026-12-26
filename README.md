@@ -406,6 +406,10 @@ Endpoints and Admin Secret; `kubectl get etcdmembers` is the technician view.
     start with, telling them from the other Leases of the namespace; the
     Lease of a replica is the prefix and its Pod name,
     `etcd-operator-shard-<pod name>` by default.
+  - `--pprof-address`: where the manager serves the Go profiler (pprof)
+    over HTTP, e.g. `127.0.0.1:6060`; empty (the default) serves none.
+    Reach it through `kubectl port-forward` rather than binding it to a
+    network.
   - `-warm-standby`: for `--sharding=false` alone, off by default. On, the
     standby replica starts the controller sources and fills its queues
     before it is leader (controller-runtime's `EnableWarmup`, beta), so a

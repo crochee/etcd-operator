@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
+	"runtime/pprof"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,10 +44,53 @@ import (
 const (
 	scaleClustersEnv = "SCALE_CLUSTERS"
 	scaleWindowEnv   = "SCALE_WINDOW"
+	scaleProfileEnv  = "SCALE_PROFILE"
 
 	defaultScaleClusters = 300
 	defaultScaleWindow   = 40 * time.Second
+	// defaultScaleProfile is where the heap profile of the run is written
+	// when SCALE_PROFILE names no file: .metrics/ is not committed.
+	defaultScaleProfile = "../../.metrics/scale-heap.pprof"
 )
+
+// writeHeapProfile writes the heap profile of the process to the file env
+// names, or to fallback when it names none, and returns its path. The profile
+// carries the alloc_space samples: `go tool pprof -alloc_space <path>` says
+// where the process allocated its bytes, the number the table's allocation
+// row counts.
+func writeHeapProfile(t *testing.T, env, fallback string) string {
+	t.Helper()
+	path := os.Getenv(env)
+	if path == "" {
+		path = fallback
+	}
+	if dir := filepath.Dir(path); dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("creating the directory of the heap profile %s: %v", path, err)
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatalf("creating the heap profile %s: %v", path, err)
+	}
+	defer func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("closing the heap profile %s: %v", path, err)
+		}
+	}()
+	if err := pprof.WriteHeapProfile(f); err != nil {
+		t.Fatalf("writing the heap profile %s: %v", path, err)
+	}
+	return path
+}
+
+// allocated returns how many bytes the process has allocated in all, as
+// runtime.MemStats counts them.
+func allocated() uint64 {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return m.TotalAlloc
+}
 
 // scaleQuiet is how long the passes over a settled fleet have to write
 // nothing for the fleet to count as settled.
@@ -81,6 +126,10 @@ func TestScaleSteadyState(t *testing.T) {
 	if window <= period {
 		t.Fatalf("%s is %v: the window has to be longer than the settled requeue of %v", scaleWindowEnv, window, period)
 	}
+	t.Cleanup(func() {
+		path := writeHeapProfile(t, scaleProfileEnv, defaultScaleProfile)
+		t.Logf("heap profile of the test process: %s (`go tool pprof -alloc_space %s`)", path, path)
+	})
 
 	built := time.Now()
 	f := newFleet(t, clusters, 3)
@@ -115,7 +164,8 @@ func TestScaleSteadyState(t *testing.T) {
 	spread(t, f, period)
 	settled(t, f, requests, spreadFrom, clusters)
 
-	// The window.
+	// The window, its allocations counted at the two ends.
+	allocatedBefore := allocated()
 	before := readCounters(t, requests)
 	stop := make(chan struct{})
 	sampled := make(chan samples, 1)
@@ -135,6 +185,13 @@ func TestScaleSteadyState(t *testing.T) {
 		t.Fatalf("sampling the workqueues: %v", queues.err)
 	}
 	after := readCounters(t, requests)
+	allocatedInWindow := allocated() - allocatedBefore
+	// The sampler is the test's own goroutine: what it allocated while it
+	// looked at the queues every scaleSampleInterval is not the operator's.
+	allocatedByOperator := uint64(0)
+	if allocatedInWindow > queues.allocated {
+		allocatedByOperator = allocatedInWindow - queues.allocated
+	}
 	// The memory the live fleet costs, not what the collector has not yet
 	// taken back; the peak says what the process held in between.
 	runtime.GC()
@@ -178,6 +235,9 @@ func TestScaleSteadyState(t *testing.T) {
 	row("pool misses", fmt.Sprintf("%d", int(after.misses-before.misses)))
 	row("pool evictions", fmt.Sprintf("%d", int(after.evictions-before.evictions)))
 	row("pool entries", fmt.Sprintf("%d", int(after.entries)))
+	row("allocation", fmt.Sprintf("%s per pass of the operator (%.1fMiB in the window, %.1fMiB the sampler)",
+		kibibytes(float64(allocatedByOperator)/totalPasses(passes)), float64(allocatedInWindow)/(1<<20),
+		float64(queues.allocated)/(1<<20)))
 	row("memory resident", fmt.Sprintf("%.1fMiB (%.0fKiB per cluster)", float64(resident)/(1<<20),
 		float64(resident)/(1<<10)/float64(clusters)))
 	row("memory peak", fmt.Sprintf("%.1fMiB", float64(peak)/(1<<20)))
@@ -226,6 +286,15 @@ func TestScaleSteadyState(t *testing.T) {
 		t.Errorf("a cluster should cost the process at most %v of resident memory, cost %v",
 			kibibytes(rssPerClusterCeiling), kibibytes(perCluster))
 	}
+}
+
+// totalPasses returns how many passes the three controllers ran in all.
+func totalPasses(passes map[string]float64) float64 {
+	total := 0.0
+	for _, count := range passes {
+		total += count
+	}
+	return total
 }
 
 // envClusters returns the size of the fleet SCALE_CLUSTERS asks for, or the
@@ -518,6 +587,9 @@ type samples struct {
 	depth map[string]float64
 	count int
 	err   error
+	// allocated is what the sampler itself allocated in all, which the
+	// table takes off the allocation of the window.
+	allocated uint64
 }
 
 // sample looks at the workqueues every scaleSampleInterval until ctx is done
@@ -534,7 +606,9 @@ func sample(ctx context.Context, done <-chan struct{}) samples {
 		case <-done:
 			return most
 		case <-ticker.C:
+			before := allocated()
 			gauges, err := readGauges("workqueue_depth")
+			most.allocated += allocated() - before
 			if err != nil {
 				most.err = err
 				return most

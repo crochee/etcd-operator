@@ -40,9 +40,13 @@ const (
 	createFormingTimeoutEnv = "CREATE_FORMING_TIMEOUT"
 	createRateEnv           = "CREATE_RATE"
 	createPodDelayEnv       = "CREATE_POD_DELAY"
+	createProfileEnv        = "CREATE_PROFILE"
 
 	defaultCreateClusters = 100
 	defaultCreateReplicas = 3
+	// defaultCreateProfile is where the heap profile of the storm is written
+	// when CREATE_PROFILE names no file: .metrics/ is not committed.
+	defaultCreateProfile = "../../.metrics/create-heap.pprof"
 
 	// createPollInterval is how often the test looks at what the operator
 	// reported.
@@ -68,6 +72,13 @@ func TestCreateStorm(t *testing.T) {
 	formingTimeout := envDuration(t, createFormingTimeoutEnv, 0)
 	rate := envInt(t, createRateEnv, 0)
 	podDelay := envDuration(t, createPodDelayEnv, 0)
+
+	// The profile is written however the storm ends: one that timed out is
+	// the one whose allocations are worth looking at.
+	t.Cleanup(func() {
+		path := writeHeapProfile(t, createProfileEnv, defaultCreateProfile)
+		t.Logf("heap profile of the test process: %s (`go tool pprof -alloc_space %s`)", path, path)
+	})
 
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
@@ -116,6 +127,7 @@ func TestCreateStorm(t *testing.T) {
 
 	// The storm: every cluster at once, as a user creating a fleet does.
 	started := time.Now()
+	allocatedBefore := allocated()
 	spec := fmt.Sprintf(`{"version": %q, "replicas": %d}`, stormEtcdVersion, replicas)
 	for i := range clusters {
 		name := fmt.Sprintf("c%d", i)
@@ -179,7 +191,12 @@ func TestCreateStorm(t *testing.T) {
 	}
 
 	after := readCounters(t, requests)
+	allocatedInStorm := allocated() - allocatedBefore
 	resident, peak := residentMemory(t)
+	allocatedByOperator := uint64(0)
+	if allocatedInStorm > queues.allocated {
+		allocatedByOperator = allocatedInStorm - queues.allocated
+	}
 	asked := after.requests.since(before.requests)
 	passes := after.passes.since(before.passes)
 	seconds := elapsed.Seconds()
@@ -229,6 +246,9 @@ func TestCreateStorm(t *testing.T) {
 	row("pool misses", fmt.Sprintf("%d", int(after.misses-before.misses)))
 	row("pool evictions", fmt.Sprintf("%d", int(after.evictions-before.evictions)))
 	row("pool entries", fmt.Sprintf("%d", int(after.entries)))
+	row("allocation", fmt.Sprintf("%s per pass of the operator (%.1fMiB in the storm, %.1fMiB the sampler)",
+		kibibytes(float64(allocatedByOperator)/totalPasses(passes)), float64(allocatedInStorm)/(1<<20),
+		float64(queues.allocated)/(1<<20)))
 	row("memory resident", fmt.Sprintf("%.1fMiB", float64(resident)/(1<<20)))
 	row("memory peak", fmt.Sprintf("%.1fMiB", float64(peak)/(1<<20)))
 	for _, controller := range []string{"etcdcluster", "etcdmember", "etcdsnapshot"} {

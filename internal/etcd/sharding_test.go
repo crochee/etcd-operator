@@ -878,6 +878,7 @@ func TestAShardTakeoverLogsWhatItHandedOverAndTheGaugesSayWhatTheReplicaOwns(t *
 	// The counters are the process's: what earlier tests handed over is
 	// left out of what this one reads.
 	before := handedOver(t)
+	observationsBefore := takeoverObservations(t)
 	lone := startReplica(t, f.namespace, sharding.Config{PodName: me, LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"}, f.dial, me)
 
 	everything := map[string]int{"EtcdCluster": takeoverClusters, "EtcdMember": takeoverClusters, "EtcdSnapshot": snapshots}
@@ -934,6 +935,30 @@ func TestAShardTakeoverLogsWhatItHandedOverAndTheGaugesSayWhatTheReplicaOwns(t *
 			t.Errorf("the takeovers handed over %v %ss in all, want %v", handed, kind, 2*everything[kind]+share[kind])
 		}
 	}
+	if got := takeoverObservations(t) - observationsBefore; got < 3 {
+		t.Errorf("the three takeovers should each be timed, the histogram holds %d observations", got)
+	}
+}
+
+// takeoverObservations reads how many times the takeover duration was
+// observed off the registry of the process.
+func takeoverObservations(t *testing.T) uint64 {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatalf("gathering the registry: %v", err)
+	}
+	for _, family := range families {
+		if family.GetName() != "etcd_operator_shard_takeover_duration_seconds" {
+			continue
+		}
+		var count uint64
+		for _, metric := range family.GetMetric() {
+			count += metric.GetHistogram().GetSampleCount()
+		}
+		return count
+	}
+	return 0
 }
 
 // takeoverKinds are the kinds the takeover hands over, as its metric label
