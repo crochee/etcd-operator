@@ -4,9 +4,9 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 一个 Stale Pod 判定，6 处调用改用它
-- [ ] `TestPodTemplateHashAnnotation` 删除；判定测试覆盖 nil、终止中、hash 不等、hash 相等
-- [ ] 既有 member 场景测试通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] 一个 Stale Pod 判定，6 处调用改用它
+- [x] `TestPodTemplateHashAnnotation` 删除；判定测试覆盖 nil、终止中、hash 不等、hash 相等
+- [x] 既有 member 场景测试通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

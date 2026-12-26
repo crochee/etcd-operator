@@ -4,9 +4,9 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] scale 测试不再手工摊开 fleet；一周期内各秒 pass 数摊开
-- [ ] 小规模 `make scale` 通过，稳态预算不变
-- [ ] 相关文档（`AGENTS.md`、spec 相关描述）与新行为一致
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] scale 测试不再手工摊开 fleet；一周期内各秒 pass 数摊开
+- [x] 小规模 `make scale` 通过，稳态预算不变
+- [x] 相关文档（`AGENTS.md`、spec 相关描述）与新行为一致
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

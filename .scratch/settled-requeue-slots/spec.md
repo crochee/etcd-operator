@@ -1,6 +1,6 @@
 # 稳态周期按名字落槽位：一个重启后的 fleet 在一个周期内自己摊平
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

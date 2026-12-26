@@ -4,10 +4,10 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 所有写成员 status 的地方走同一模块，一轮每对象至多一次 patch，相同不写
-- [ ] 移除成员的 pass 不再写该成员的 status
-- [ ] 步骤测试断言写记录与最终 status
-- [ ] 既有场景测试断言不变并通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] 所有写成员 status 的地方走同一模块，一轮每对象至多一次 patch，相同不写
+- [x] 移除成员的 pass 不再写该成员的 status
+- [x] 步骤测试断言写记录与最终 status
+- [x] 既有场景测试断言不变并通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

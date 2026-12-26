@@ -4,10 +4,10 @@
 
 **Blocked by:** 01
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] listed view 是唯一输入，status view 由投影得出；一次变动后 voter 数、名单、endpoints 一致
-- [ ] 移除不原地改调用方持有的切片（测试断言移除前取到的视图保持移除前的事实）
-- [ ] 失败后复现的 `status.endpoints` 滞后：新建成员当轮出现、被移除成员当轮消失
-- [ ] 已收敛集群夹具可供步骤测试复用（无需 envtest 启动控制平面）
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] listed view 是唯一输入，status view 由投影得出；一次变动后 voter 数、名单、endpoints 一致
+- [x] 移除不原地改调用方持有的切片（测试断言移除前取到的视图保持移除前的事实）
+- [x] 失败后复现的 `status.endpoints` 滞后：新建成员当轮出现、被移除成员当轮消失
+- [x] 已收敛集群夹具可供步骤测试复用（无需 envtest 启动控制平面）
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

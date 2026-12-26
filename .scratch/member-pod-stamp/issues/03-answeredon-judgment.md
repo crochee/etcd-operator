@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `answeredOn` 是唯一判定；既有 status 判定的测试改到它的缝
-- [ ] 既有 never-ready 场景测试通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] `answeredOn` 是唯一判定；既有 status 判定的测试改到它的缝
+- [x] 既有 never-ready 场景测试通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

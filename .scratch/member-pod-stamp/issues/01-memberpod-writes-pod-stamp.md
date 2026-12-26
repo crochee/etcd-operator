@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 新 Pod 由 `MemberPod` 生来带两个 stamp；单独盖章的步骤与调用方补盖删除
-- [ ] `MemberPod` 测试断言两个注解；`TestMemberTokenTransition` 并删
-- [ ] 既有 member 场景测试（重启、滚动、证书续期）通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] 新 Pod 由 `MemberPod` 生来带两个 stamp；单独盖章的步骤与调用方补盖删除
+- [x] `MemberPod` 测试断言两个注解；`TestMemberTokenTransition` 并删
+- [x] 既有 member 场景测试（重启、滚动、证书续期）通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

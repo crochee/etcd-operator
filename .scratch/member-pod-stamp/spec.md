@@ -1,6 +1,6 @@
 # 成员 Pod 的状态收口：MemberPod 一次盖上 Pod stamp，一个 Stale Pod 判定，一个 seed 判定
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

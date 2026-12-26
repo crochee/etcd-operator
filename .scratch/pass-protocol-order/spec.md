@@ -1,6 +1,6 @@
 # 一轮 pass 的顺序只有一个主人：Step 返回 Stage，Membership 管三个视角，Member Phase 一处写
 
-Status: ready-for-agent
+Status: resolved
 
 ## Problem Statement
 

@@ -4,8 +4,8 @@
 
 **Blocked by:** 02
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] 两个场景测试改写为步骤测试并从 envtest 套件移除其环境依赖；新测试等价断言失败后的状态
-- [ ] 其余 envtest 场景测试保留且通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] 两个场景测试改写为步骤测试并从 envtest 套件移除其环境依赖；新测试等价断言失败后的状态
+- [x] 其余 envtest 场景测试保留且通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过

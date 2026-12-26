@@ -4,8 +4,8 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] `isSeedBootstrap` 与它的测试删除；只剩按名的 seed 判定，无残留引用
-- [ ] seed / manual member 场景测试通过
-- [ ] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
+- [x] `isSeedBootstrap` 与它的测试删除；只剩按名的 seed 判定，无残留引用
+- [x] seed / manual member 场景测试通过
+- [x] `make test`、`crapper .`、`dryer .`、`make fmt vet lint` 通过
