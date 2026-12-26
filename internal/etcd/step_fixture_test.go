@@ -42,6 +42,9 @@ type stepFixture struct {
 	reconciler *EtcdClusterReconciler
 	cluster    *etcdv1alpha1.EtcdCluster
 	now        time.Time
+	// failDelete, when set, can refuse a Delete through the fixture's client:
+	// an error fails it without reaching the fake store.
+	failDelete func(client.Object) error
 }
 
 // newStepFixture builds a settled cluster of replicas Ready voters: every
@@ -152,6 +155,11 @@ func newStepFixture(t *testing.T, replicas int) *stepFixture {
 			},
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				f.record("delete", obj, false)
+				if f.failDelete != nil {
+					if err := f.failDelete(obj); err != nil {
+						return err
+					}
+				}
 				return c.Delete(ctx, obj, opts...)
 			},
 			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {

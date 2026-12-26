@@ -183,12 +183,12 @@ var (
 		Name: "etcd_operator_confirmed_misses_total",
 		Help: "Secrets read straight from the API server to confirm a miss of the label-scoped cache: their Certificate says cert-manager issued them and the cache does not hold them.",
 	})
-	registerOperatorMetrics = sync.OnceValue(func() error { return registerOperatorMetricsOn(metrics.Registry) })
+	registerConfirmedMissMetrics = sync.OnceValue(func() error { return registerConfirmedMissMetricsOn(metrics.Registry) })
 )
 
-// registerOperatorMetricsOn registers the metrics of the operator itself on
-// reg, and answers the first registration it refuses.
-func registerOperatorMetricsOn(reg prometheus.Registerer) error {
+// registerConfirmedMissMetricsOn registers the confirmed-miss counter on reg,
+// and answers the first registration it refuses.
+func registerConfirmedMissMetricsOn(reg prometheus.Registerer) error {
 	return reg.Register(confirmedMisses)
 }
 

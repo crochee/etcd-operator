@@ -2,6 +2,7 @@ package sharding
 
 import (
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
@@ -57,4 +58,10 @@ func registerMetricsOn(reg prometheus.Registerer) error {
 		}
 	}
 	return nil
+}
+
+// RecordTakeoverDuration records how long one shard takeover took: the
+// histogram of the seconds the takeovers of a replica took.
+func RecordTakeoverDuration(d time.Duration) {
+	takeoverDuration.Observe(d.Seconds())
 }

@@ -3,14 +3,12 @@ package etcd
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -49,22 +47,21 @@ var etcdScheme = func() *runtime.Scheme {
 	return s
 }()
 
+// guardEnv names the variable that tells a copy of this binary it is the
+// guard of the control plane, and what it guards.
+const guardEnv = "ETCD_OPERATOR_TEST_GUARD"
+
 // One management control plane serves the whole package: installing the CRDs
 // is the expensive part of envtest, and every test works on objects named
 // after itself. It starts at its first use: a test that reads no API object
 // never starts one.
-var testEnv *envtest.Environment
-var testCfg *rest.Config
-
-var controlPlaneOnce sync.Once
-var controlPlaneErr error
-
-// guardEnv names the variable that tells a copy of this binary it is the
-// guard of the control plane, and what it guards; guard is the one this
-// process started, kept for the life of the process.
-const guardEnv = "ETCD_OPERATOR_TEST_GUARD"
-
-var guard *testguard.Guard
+var controlPlaneTest = testguard.NewControlPlane(guardEnv, func() *envtest.Environment {
+	return &envtest.Environment{
+		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+		ErrorIfCRDPathMissing: true,
+		CRDs:                  certManagerCRDs(),
+	}
+})
 
 func TestMain(m *testing.M) {
 	// A copy of this binary that guards the control plane of the process
@@ -72,11 +69,9 @@ func TestMain(m *testing.M) {
 	testguard.Run(guardEnv)
 	logf.SetLogger(zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true)))
 	code := m.Run()
-	if testEnv != nil {
-		if err := testEnv.Stop(); err != nil {
-			fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
-			code = 1
-		}
+	if err := controlPlaneTest.Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
+		code = 1
 	}
 	os.Exit(code)
 }
@@ -87,33 +82,7 @@ func TestMain(m *testing.M) {
 // the envtest assets.
 func controlPlane(t *testing.T) *rest.Config {
 	t.Helper()
-	controlPlaneOnce.Do(func() {
-		if _, set := os.LookupEnv("KUBEBUILDER_ASSETS"); !set {
-			controlPlaneErr = errors.New("KUBEBUILDER_ASSETS is not set; run `make test` or `make test-envtest`")
-			return
-		}
-		testEnv = &envtest.Environment{
-			CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
-			ErrorIfCRDPathMissing: true,
-			CRDs:                  certManagerCRDs(),
-		}
-		cfg, err := testEnv.Start()
-		if err != nil {
-			controlPlaneErr = fmt.Errorf("unable to start the envtest control plane: %w", err)
-			return
-		}
-		testCfg = cfg
-		// The guard kills the API server and etcd should this process die
-		// without stopping them: see testguard. It lives as long as this
-		// process, which keeps a reference to it.
-		if guard, controlPlaneErr = testguard.Arm(guardEnv); controlPlaneErr != nil {
-			controlPlaneErr = fmt.Errorf("the envtest control plane has no guard: %w", controlPlaneErr)
-		}
-	})
-	if controlPlaneErr != nil {
-		t.Fatal(controlPlaneErr)
-	}
-	return testCfg
+	return controlPlaneTest.Config(t)
 }
 
 // certManagerCRDs returns the CRDs of cert-manager that the operator writes
@@ -422,7 +391,7 @@ func servedCRD(t *testing.T, name string) *apiextensionsv1.CustomResourceDefinit
 	if err := apiextensionsv1.AddToScheme(schemeWithCRDs); err != nil {
 		t.Fatalf("building a scheme: %v", err)
 	}
-	c, err := client.New(testCfg, client.Options{Scheme: schemeWithCRDs})
+	c, err := client.New(controlPlane(t), client.Options{Scheme: schemeWithCRDs})
 	if err != nil {
 		t.Fatalf("creating client: %v", err)
 	}

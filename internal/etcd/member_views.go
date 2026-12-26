@@ -56,7 +56,7 @@ type membership struct {
 func newMembership(cluster *etcdv1alpha1.EtcdCluster, members []*etcdv1alpha1.EtcdMember,
 	status []etcdv1alpha1.EtcdClusterMember) *membership {
 	m := &membership{cluster: cluster, members: members}
-	m.listed = listedFromStatus(cluster, status)
+	m.listed = statusMembers(cluster, status, listedFromStatusOptions)
 	m.projectStatus()
 	return m
 }
@@ -283,22 +283,31 @@ func (m *membership) recordLearner(name string, id uint64) {
 	m.projectStatus()
 }
 
-// remove drops the member from the listed view by member ID or name and
-// re-derives the status view from it, without touching any slice a caller
-// already holds; the matching EtcdMember is marked removed from etcd in the
-// view the endpoints are derived from.
+// remove drops the member from the listed view by member ID when id is
+// non-zero, else by name, and re-derives the status view from it, without
+// touching any slice a caller already holds; only the targeted EtcdMember
+// (the one with that member ID, or the one with that name when id is zero)
+// is marked removed from etcd in the view the endpoints are derived from.
 func (m *membership) remove(name string, id uint64) {
-	idText := ""
 	if id != 0 {
-		idText = strconv.FormatUint(id, 10)
-	}
-	for _, member := range m.members {
-		if name != "" && member.Name == name || idText != "" && member.Status.MemberID == idText {
-			markMemberRemovedAnnotation(member)
+		idText := strconv.FormatUint(id, 10)
+		for _, member := range m.members {
+			if member.Status.MemberID == idText {
+				markMemberRemovedAnnotation(member)
+			}
+		}
+	} else if name != "" {
+		for _, member := range m.members {
+			if member.Name == name {
+				markMemberRemovedAnnotation(member)
+			}
 		}
 	}
 	m.listed = slices.DeleteFunc(slices.Clone(m.listed), func(member Member) bool {
-		return id != 0 && member.ID == id || name != "" && member.Name == name
+		if id != 0 {
+			return member.ID == id
+		}
+		return name != "" && member.Name == name
 	})
 	m.projectStatus()
 }
@@ -380,7 +389,7 @@ func (m *membership) observe(ctx context.Context, protocol Protocol, dial DialFu
 		// a Status RPC needs no quorum — a cluster that lost its quorum
 		// still says which of its members answer.
 		m.liveErr = err
-		known := listedFromStatus(m.cluster, m.status)
+		known := statusMembers(m.cluster, m.status, listedFromStatusOptions)
 		probed, _ := probeMembers(ctx, dial, identity, known)
 		m.listed = probed
 		m.projectStatus()
@@ -393,22 +402,51 @@ func (m *membership) observe(ctx context.Context, protocol Protocol, dial DialFu
 	return alarms
 }
 
-// listedFromStatus turns what the status last recorded into the listed view,
-// for the passes that could not ask live etcd and for the membership a pass
-// starts from.
-func listedFromStatus(cluster *etcdv1alpha1.EtcdCluster, status []etcdv1alpha1.EtcdClusterMember) []Member {
-	if len(status) == 0 {
-		return nil
+// statusMemberOptions says what a projection of the status needs from the
+// listed view, each difference between the projections made explicit.
+type statusMemberOptions struct {
+	skipWithoutID bool // leave out an entry with no member ID
+	parseID       bool // read the member ID into Member.ID
+	clientURL     bool // fill the client URL dialed for a member
+	nilWhenEmpty  bool // answer nil rather than an empty slice for no entries
+}
+
+// listedFromStatusOptions projects the status into the listed view: every
+// entry, its member ID parsed, and the client URL dialed for it.
+var listedFromStatusOptions = statusMemberOptions{parseID: true, clientURL: true, nilWhenEmpty: true}
+
+// bootstrapMemberOptions lists the members a Pod bootstrapping from the
+// status needs: every entry etcd knows by a member ID, without parsing it or
+// a client URL.
+var bootstrapMemberOptions = statusMemberOptions{skipWithoutID: true}
+
+// statusMembers turns what the status last recorded into the listed view.
+func statusMembers(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1.EtcdClusterMember,
+	opts statusMemberOptions) []Member {
+	if len(entries) == 0 {
+		if opts.nilWhenEmpty {
+			return nil
+		}
+		return make([]Member, 0)
 	}
-	listed := make([]Member, 0, len(status))
-	for _, entry := range status {
-		id, _ := strconv.ParseUint(entry.MemberID, 10, 64) // a malformed ID only reads as not listed
-		listed = append(listed, Member{
-			ID: id, Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name), ClientURL: ClientURL(cluster, entry.Name),
+	members := make([]Member, 0, len(entries))
+	for _, entry := range entries {
+		if opts.skipWithoutID && entry.MemberID == "" {
+			continue
+		}
+		member := Member{
+			Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name),
 			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready,
-		})
+		}
+		if opts.parseID {
+			member.ID, _ = strconv.ParseUint(entry.MemberID, 10, 64) // a malformed ID only reads as not listed
+		}
+		if opts.clientURL {
+			member.ClientURL = ClientURL(cluster, entry.Name)
+		}
+		members = append(members, member)
 	}
-	return listed
+	return members
 }
 
 // statusFromListed reports what etcd lists as the members of the status,
@@ -456,22 +494,6 @@ func listedName(names map[string]string, member Member) string {
 	host, _, _ := strings.Cut(strings.TrimPrefix(member.PeerURL, "https://"), ":")
 	name, _, _ := strings.Cut(host, ".")
 	return name
-}
-
-// membersFromStatus returns the etcd members the status records, for
-// building a Pod that needs the member list.
-func membersFromStatus(cluster *etcdv1alpha1.EtcdCluster, entries []etcdv1alpha1.EtcdClusterMember) []Member {
-	members := make([]Member, 0, len(entries))
-	for _, entry := range entries {
-		if entry.MemberID == "" {
-			continue
-		}
-		members = append(members, Member{
-			Name: entry.Name, PeerURL: PeerURL(cluster, entry.Name),
-			Learner: entry.State == etcdv1alpha1.EtcdMemberLearner, Ready: entry.Ready,
-		})
-	}
-	return members
 }
 
 // isManualMember reports whether a user wrote the member by hand: it has no

@@ -345,13 +345,18 @@ func (p *pass) loadPods(ctx context.Context) error {
 	return nil
 }
 
+// hasPodToRun reports whether pod is a Pod a member has to run: present and
+// not on its way out.
+func hasPodToRun(pod *corev1.Pod) bool {
+	return pod != nil && pod.DeletionTimestamp.IsZero()
+}
+
 // hasPodToRun reports whether the member has a Pod to run: one this pass saw
 // that is not on its way out. A member without one is where a Secret the
 // scoped cache does not hold is confirmed, since nothing else is about to
 // start for it.
 func (p *pass) hasPodToRun(member *etcdv1alpha1.EtcdMember) bool {
-	pod := p.pods[member.Name]
-	return pod != nil && pod.DeletionTimestamp.IsZero()
+	return hasPodToRun(p.pods[member.Name])
 }
 
 // unreachableStage is the stage of a pass whose live refresh failed.

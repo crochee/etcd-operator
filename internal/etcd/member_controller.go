@@ -317,7 +317,7 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	}
 	podSpec := PodSpec{
 		Bootstrap: bootstrap,
-		Members:   membersFromStatus(cluster, cluster.Status.Members),
+		Members:   statusMembers(cluster, cluster.Status.Members, bootstrapMemberOptions),
 		Role:      memberRole(cluster, member),
 	}
 	if bootstrap && cluster.Spec.Snapshot != nil && cluster.Status.ClusterID == "" {

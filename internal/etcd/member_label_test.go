@@ -123,6 +123,45 @@ func TestManualMemberWithoutALabelIsLeftAlone(t *testing.T) {
 	}
 }
 
+// memberIsSeed is a pure judgment of the member name and the cluster status:
+// only <cluster>-0 of a cluster that has not latched an ID and lists no
+// member is the seed.
+func TestMemberIsSeed(t *testing.T) {
+	cluster := testCluster()
+	seed := &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace}}
+	if !memberIsSeed(cluster, seed) {
+		t.Errorf("%s should be the seed of a forming cluster", seed.Name)
+	}
+	for _, tc := range []struct {
+		name   string
+		member *etcdv1alpha1.EtcdMember
+		status func(*etcdv1alpha1.EtcdCluster)
+	}{
+		{name: "another ordinal is not the seed",
+			member: &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 1)}}},
+		{name: "a manual name ending in -0 is not the seed",
+			member: &etcdv1alpha1.EtcdMember{ObjectMeta: metav1.ObjectMeta{Name: "other-0"}}},
+		{name: "a cluster that latched an ID has no seed",
+			member: seed,
+			status: func(cluster *etcdv1alpha1.EtcdCluster) { cluster.Status.ClusterID = "1" }},
+		{name: "a cluster that lists a member has no seed",
+			member: seed,
+			status: func(cluster *etcdv1alpha1.EtcdCluster) {
+				cluster.Status.Members = []etcdv1alpha1.EtcdClusterMember{{Name: MemberName(cluster, 0), MemberID: "101"}}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			other := testCluster()
+			if tc.status != nil {
+				tc.status(other)
+			}
+			if memberIsSeed(other, tc.member) {
+				t.Errorf("%s should not be the seed", tc.member.Name)
+			}
+		})
+	}
+}
+
 // The seed of a forming cluster is the member named <cluster>-0 and no one
 // else: a member a user created by hand whose name merely ends in -0 waits
 // until etcd lists it, like any other member. Started as a seed, it would

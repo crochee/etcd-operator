@@ -3,7 +3,6 @@ package etcd
 import (
 	"context"
 	"fmt"
-	"strconv"
 
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -109,15 +108,14 @@ func (w *memberStatusWriter) conditions(member *etcdv1alpha1.EtcdMember, conditi
 	return conditions
 }
 
-// observedCondition returns the Ready condition of member from what the pass
-// observed: its condition status, reason and message.
-func (w *memberStatusWriter) observedCondition(member *etcdv1alpha1.EtcdMember) (metav1.ConditionStatus, string, string) {
-	reason, message := w.p.memberCondition(member)
-	status := metav1.ConditionFalse
-	if reason == etcdv1alpha1.ReasonMemberReady {
-		status = metav1.ConditionTrue
-	}
-	return status, reason, message
+// observeReady fills desired with the Ready condition of member from what the
+// pass observed and records the template hash the member answered under.
+func (w *memberStatusWriter) observeReady(ctx context.Context, member *etcdv1alpha1.EtcdMember,
+	desired *etcdv1alpha1.EtcdMemberStatus, obs memberObservation) {
+	status, reason, message := w.p.memberCondition(member)
+	desired.Conditions = w.conditions(member,
+		w.condition(member, etcdv1alpha1.ConditionReady, status, reason, message))
+	w.rememberTemplateHash(ctx, member, desired, obs)
 }
 
 // rememberTemplateHash writes into desired the hash of the Pod template a
@@ -136,12 +134,9 @@ func (w *memberStatusWriter) rememberTemplateHash(ctx context.Context, member *e
 // Ready, its recreate budget is reset, and its Ready condition is true.
 func (w *memberStatusWriter) ready(ctx context.Context, member *etcdv1alpha1.EtcdMember, obs memberObservation) error {
 	desired := obs.status
-	status, reason, message := w.observedCondition(member)
-	desired.Conditions = w.conditions(member,
-		w.condition(member, etcdv1alpha1.ConditionReady, status, reason, message))
 	desired.Phase = etcdv1alpha1.EtcdMemberPhaseReady
 	desired.RecreateCount = 0
-	w.rememberTemplateHash(ctx, member, &desired, obs)
+	w.observeReady(ctx, member, &desired, obs)
 	return w.write(ctx, member, desired)
 }
 
@@ -150,9 +145,6 @@ func (w *memberStatusWriter) ready(ctx context.Context, member *etcdv1alpha1.Etc
 // pass saw.
 func (w *memberStatusWriter) progressing(ctx context.Context, member *etcdv1alpha1.EtcdMember, obs memberObservation) error {
 	desired := obs.status
-	status, reason, message := w.observedCondition(member)
-	desired.Conditions = w.conditions(member,
-		w.condition(member, etcdv1alpha1.ConditionReady, status, reason, message))
 	if desired.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing {
 		switch {
 		case desired.RecreateCount > 0:
@@ -163,7 +155,7 @@ func (w *memberStatusWriter) progressing(ctx context.Context, member *etcdv1alph
 			desired.Phase = etcdv1alpha1.EtcdMemberPhasePending
 		}
 	}
-	w.rememberTemplateHash(ctx, member, &desired, obs)
+	w.observeReady(ctx, member, &desired, obs)
 	return w.write(ctx, member, desired)
 }
 
@@ -172,10 +164,7 @@ func (w *memberStatusWriter) progressing(ctx context.Context, member *etcdv1alph
 // are.
 func (w *memberStatusWriter) observing(ctx context.Context, member *etcdv1alpha1.EtcdMember, obs memberObservation) error {
 	desired := obs.status
-	status, reason, message := w.observedCondition(member)
-	desired.Conditions = w.conditions(member,
-		w.condition(member, etcdv1alpha1.ConditionReady, status, reason, message))
-	w.rememberTemplateHash(ctx, member, &desired, obs)
+	w.observeReady(ctx, member, &desired, obs)
 	return w.write(ctx, member, desired)
 }
 
@@ -210,26 +199,17 @@ func (w *memberStatusWriter) recreating(ctx context.Context, member *etcdv1alpha
 	desired := obs.status
 	desired.RecreateCount = count
 	desired.Phase = etcdv1alpha1.EtcdMemberPhaseRecreating
-	status, reason, message := w.observedCondition(member)
-	desired.Conditions = w.conditions(member,
-		w.condition(member, etcdv1alpha1.ConditionReady, status, reason, message))
-	w.rememberTemplateHash(ctx, member, &desired, obs)
+	w.observeReady(ctx, member, &desired, obs)
 	return w.write(ctx, member, desired)
 }
 
 // terminating states that the member is being deleted and held back by the
 // etcd protocol: it reports Terminating, not Ready, and why it is held.
-func (w *memberStatusWriter) terminating(ctx context.Context, member *etcdv1alpha1.EtcdMember, entry *Member,
+func (w *memberStatusWriter) terminating(ctx context.Context, member *etcdv1alpha1.EtcdMember, obs memberObservation,
 	quorumReason, message string) error {
-	desired := *member.Status.DeepCopy()
-	desired.ObservedGeneration = member.Generation
+	desired := obs.status
 	desired.Phase = etcdv1alpha1.EtcdMemberPhaseTerminating
-	desired.PeerURL = PeerURL(w.p.cluster, member.Name)
 	desired.Ready = false
-	if entry != nil {
-		desired.MemberID = strconv.FormatUint(entry.ID, 10)
-		desired.State = stateOf(entry.Learner)
-	}
 	desired.Conditions = w.conditions(member,
 		w.condition(member, etcdv1alpha1.ConditionReady, metav1.ConditionFalse, etcdv1alpha1.ReasonMemberNotReady, message),
 		w.condition(member, etcdv1alpha1.ConditionQuorumAtRisk, metav1.ConditionTrue, quorumReason, message))
@@ -273,27 +253,27 @@ func (w *memberStatusWriter) syncAll(ctx context.Context, observeOnly bool) erro
 	return nil
 }
 
-// memberCondition returns the Ready condition reason and message of a member
-// from what etcd lists.
-func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember) (reason, message string) {
+// memberCondition returns the Ready condition status, reason and message of a
+// member from what etcd lists.
+func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember) (metav1.ConditionStatus, string, string) {
 	entry, ok := p.membership.statusEntry(member.Name)
 	if p.membership.isLive() && ok {
 		switch {
 		case entry.State == etcdv1alpha1.EtcdMemberLearner:
-			return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is a learner, catching up with the leader", member.Name)
+			return metav1.ConditionFalse, etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is a learner, catching up with the leader", member.Name)
 		case !entry.Ready:
-			return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s does not answer the etcd protocol", member.Name)
+			return metav1.ConditionFalse, etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s does not answer the etcd protocol", member.Name)
 		default:
-			return etcdv1alpha1.ReasonMemberReady, fmt.Sprintf("%s answers the etcd protocol as a voter", member.Name)
+			return metav1.ConditionTrue, etcdv1alpha1.ReasonMemberReady, fmt.Sprintf("%s answers the etcd protocol as a voter", member.Name)
 		}
 	}
 	if p.status.ClusterID == "" && len(p.membership.listedMembers()) == 0 && len(p.membership.all()) == 1 {
-		return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s forms the cluster; no member answers yet", member.Name)
+		return metav1.ConditionFalse, etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s forms the cluster; no member answers yet", member.Name)
 	}
 	if p.memberReplacing(member) {
-		return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is being replaced at the same ordinal", member.Name)
+		return metav1.ConditionFalse, etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is being replaced at the same ordinal", member.Name)
 	}
-	return etcdv1alpha1.ReasonMemberMembershipPending, fmt.Sprintf("etcd does not list %s yet", member.Name)
+	return metav1.ConditionFalse, etcdv1alpha1.ReasonMemberMembershipPending, fmt.Sprintf("etcd does not list %s yet", member.Name)
 }
 
 func (p *pass) memberReplacing(member *etcdv1alpha1.EtcdMember) bool {

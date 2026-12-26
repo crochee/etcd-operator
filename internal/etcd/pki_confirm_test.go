@@ -21,13 +21,13 @@ import (
 )
 
 // confirmedMissCount reads etcd_operator_confirmed_misses_total off a
-// registry the operator metrics are registered on: the counter is the
+// registry the confirmed-miss metric is registered on: the counter is the
 // process's, so a test reads how much it moved.
 func confirmedMissCount(t *testing.T) float64 {
 	t.Helper()
 	reg := prometheus.NewRegistry()
-	if err := registerOperatorMetricsOn(reg); err != nil {
-		t.Fatalf("registering the operator metrics: %v", err)
+	if err := registerConfirmedMissMetricsOn(reg); err != nil {
+		t.Fatalf("registering the confirmed-miss metric: %v", err)
 	}
 	families, err := reg.Gather()
 	if err != nil {

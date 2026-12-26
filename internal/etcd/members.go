@@ -47,6 +47,27 @@ func (p *pass) createMember(ctx context.Context, name string) (*etcdv1alpha1.Etc
 // best-effort leader move and a quorum precheck), its Pod and claim are
 // deleted, and its finalizer is released once both are gone.
 func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
+	// A member marked removed from etcd whose deletion never reached the API
+	// server — the foreground delete failed, or the operator died between the
+	// mark and the delete — is deleted again before anything else; until its
+	// EtcdMember goes it holds its ordinal.
+	var waiting string
+	for _, member := range p.membership.all() {
+		if !memberRemoved(member) || !member.DeletionTimestamp.IsZero() ||
+			clusterOwnerOf(member) == nil || foreignOwner(member, p.cluster) != nil {
+			continue
+		}
+		if err := deleteForeground(ctx, p.r.Client, member); err != nil {
+			return stage{}, err
+		}
+		if waiting == "" {
+			waiting = member.Name
+		}
+	}
+	if waiting != "" {
+		return progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+			"waiting for %s to clean up its Pod and claims", waiting), nil
+	}
 	for _, member := range p.membership.terminating() {
 		if foreignOwner(member, p.cluster) != nil {
 			if _, err := releaseFinalizer(ctx, p.r.Client, member, etcdv1alpha1.EtcdMemberFinalizer); err != nil {
@@ -70,7 +91,8 @@ func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
 			// report why — the member's removal waits on quorum.
 			if _, listedBefore := p.membership.statusEntry(member.Name); listedBefore {
 				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.membership.liveError(), member.Name)
-				if err := p.memberStatusWriter().terminating(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
+				writer := p.memberStatusWriter()
+				if err := writer.terminating(ctx, member, writer.observe(member), etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
 					return stage{}, err
 				}
 				continue
@@ -82,7 +104,8 @@ func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
 		}
 		if result.outcome == removalRefused {
 			message := result.refusal(member.Name)
-			if err := p.memberStatusWriter().terminating(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
+			writer := p.memberStatusWriter()
+			if err := writer.terminating(ctx, member, writer.observe(member), etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
 				return stage{}, err
 			}
 			return refused("%s", message), nil
@@ -140,7 +163,7 @@ func (p *pass) claimsPresent(ctx context.Context, member *etcdv1alpha1.EtcdMembe
 // next Step, a non-zero Stage to end the pass with that outcome, or an error.
 type protocolStep struct {
 	name string
-	run  func(context.Context) (stage, error)
+	run  func(*pass, context.Context) (stage, error)
 }
 
 // protocolOrder is the one ordered statement of the live pass's protocol:
@@ -149,28 +172,26 @@ type protocolStep struct {
 // repair, the readiness gate, retained-data restore, scale-down, scale-up and
 // the roll. The driver runs the table in order and stops at the first Stage
 // or error.
-func (p *pass) protocolOrder() []protocolStep {
-	return []protocolStep{
-		{"forming", p.formingGate},
-		{"authentication", p.ensureAuthentication},
-		{"alarm remediation", p.remediateAlarms},
-		{"ghost removal", p.removeGhosts},
-		{"learner promotion", p.promoteLearner},
-		{"learner addition", p.addLearner},
-		{"member repair", p.repairMembers},
-		{"readiness gate", p.readinessGate},
-		{"retained-data restore", p.restoreRetainedData},
-		{"scale-down", p.scaleDown},
-		{"scale-up", p.scaleUp},
-		{"roll", p.roll},
-	}
+var protocolOrder = []protocolStep{
+	{"forming", (*pass).formingGate},
+	{"authentication", (*pass).ensureAuthentication},
+	{"alarm remediation", (*pass).remediateAlarms},
+	{"ghost removal", (*pass).removeGhosts},
+	{"learner promotion", (*pass).promoteLearner},
+	{"learner addition", (*pass).addLearner},
+	{"member repair", (*pass).repairMembers},
+	{"readiness gate", (*pass).readinessGate},
+	{"retained-data restore", (*pass).restoreRetainedData},
+	{"scale-down", (*pass).scaleDown},
+	{"scale-up", (*pass).scaleUp},
+	{"roll", (*pass).roll},
 }
 
 // protocolActions runs Protocol order: the first Step that does not pass ends
 // the pass with its Stage or error.
 func (p *pass) protocolActions(ctx context.Context) (stage, error) {
-	for _, step := range p.protocolOrder() {
-		s, err := stepOutcome(step.run(ctx))
+	for _, step := range protocolOrder {
+		s, err := stepOutcome(step.run(p, ctx))
 		if err != nil || !s.passed() {
 			return s, err
 		}
@@ -350,7 +371,7 @@ func (p *pass) repairMembers(ctx context.Context) (stage, error) {
 		if !unready {
 			continue
 		}
-		if member.Spec.PodTemplate != nil && !answeredOn(p.cluster, member) {
+		if !answeredOn(p.cluster, member) {
 			if s, err := stepOutcome(p.neverReadyMemberCheck(ctx, member)); err != nil || !s.passed() {
 				return s, err
 			}

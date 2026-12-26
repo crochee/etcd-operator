@@ -11,6 +11,7 @@ import (
 	"k8s.io/client-go/kubernetes/scheme"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
@@ -105,10 +106,7 @@ func TestShardingCountsRefusedLeaseWorkAndTimesTakeovers(t *testing.T) {
 	)
 
 	refused := errors.New("the API server refused the Lease")
-	real, err := client.NewWithWatch(controlPlane(t), client.Options{Scheme: scheme.Scheme})
-	if err != nil {
-		t.Fatalf("creating the client: %v", err)
-	}
+	real := fake.NewClientBuilder().WithScheme(scheme.Scheme).Build()
 	c := interceptor.NewClient(real, interceptor.Funcs{
 		Apply: func(context.Context, client.WithWatch, runtime.ApplyConfiguration, ...client.ApplyOption) error {
 			return refused
@@ -117,7 +115,7 @@ func TestShardingCountsRefusedLeaseWorkAndTimesTakeovers(t *testing.T) {
 			return refused
 		},
 	})
-	cfg, err := Config{PodName: "etcd-operator-a", LeaseNamespace: newNamespace(t)}.resolve()
+	cfg, err := Config{PodName: "etcd-operator-a", LeaseNamespace: objectName(t)}.resolve()
 	if err != nil {
 		t.Fatalf("resolving the config: %v", err)
 	}
@@ -162,7 +160,7 @@ func TestShardingCountsRefusedLeaseWorkAndTimesTakeovers(t *testing.T) {
 		return 0, 0
 	}
 	countBefore, sumBefore := observations()
-	(&Sharding{}).RecordTakeoverDuration(250 * time.Millisecond)
+	RecordTakeoverDuration(250 * time.Millisecond)
 	countAfter, sumAfter := observations()
 	if countAfter-countBefore != 1 {
 		t.Errorf("a takeover of 250ms should be one observation, got %d", countAfter-countBefore)

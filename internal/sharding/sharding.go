@@ -134,12 +134,6 @@ func (s *Sharding) TookOver(kind string, count int) {
 	ownedObjects.WithLabelValues(kind).Set(float64(count))
 }
 
-// RecordTakeoverDuration records how long one shard takeover took: the
-// histogram of the seconds the takeovers of this replica took.
-func (s *Sharding) RecordTakeoverDuration(d time.Duration) {
-	takeoverDuration.Observe(d.Seconds())
-}
-
 // Start is the sharding on the manager: it watches the Leases of the ring,
 // renews the Lease of this replica, and deletes it when the context ends.
 func (s *Sharding) Start(ctx context.Context) error {

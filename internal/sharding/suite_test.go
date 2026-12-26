@@ -2,11 +2,9 @@ package sharding
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -22,23 +20,18 @@ import (
 	"github.com/crochee/etcd-operator/internal/testguard"
 )
 
+// guardEnv names the variable that tells a copy of this binary it is the
+// guard of the control plane, and what it guards.
+const guardEnv = "ETCD_OPERATOR_SHARDING_TEST_GUARD"
+
 // One control plane serves the whole package, in the test binary of this
 // package alone: `go test` gives every package a process of its own, so it
 // shares nothing with the one of internal/etcd. Starting it is the expensive
 // part of envtest, and every test works on objects named after itself. It
 // needs no CRD: the package talks to nothing but Leases.
-var testEnv *envtest.Environment
-var testCfg *rest.Config
-
-var controlPlaneOnce sync.Once
-var controlPlaneErr error
-
-// guardEnv names the variable that tells a copy of this binary it is the
-// guard of the control plane, and what it guards; guard is the one this
-// process started, kept for the life of the process.
-const guardEnv = "ETCD_OPERATOR_SHARDING_TEST_GUARD"
-
-var guard *testguard.Guard
+var controlPlaneTest = testguard.NewControlPlane(guardEnv, func() *envtest.Environment {
+	return &envtest.Environment{}
+})
 
 func TestMain(m *testing.M) {
 	// A copy of this binary that guards the control plane of the process
@@ -46,11 +39,9 @@ func TestMain(m *testing.M) {
 	testguard.Run(guardEnv)
 	logf.SetLogger(zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true)))
 	code := m.Run()
-	if testEnv != nil {
-		if err := testEnv.Stop(); err != nil {
-			fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
-			code = 1
-		}
+	if err := controlPlaneTest.Stop(); err != nil {
+		fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
+		code = 1
 	}
 	os.Exit(code)
 }
@@ -60,29 +51,7 @@ func TestMain(m *testing.M) {
 // it and needs no KUBEBUILDER_ASSETS.
 func controlPlane(t *testing.T) *rest.Config {
 	t.Helper()
-	controlPlaneOnce.Do(func() {
-		if _, set := os.LookupEnv("KUBEBUILDER_ASSETS"); !set {
-			controlPlaneErr = errors.New("KUBEBUILDER_ASSETS is not set; run `make test` or `make test-envtest`")
-			return
-		}
-		testEnv = &envtest.Environment{}
-		cfg, err := testEnv.Start()
-		if err != nil {
-			controlPlaneErr = fmt.Errorf("unable to start the envtest control plane: %w", err)
-			return
-		}
-		testCfg = cfg
-		// The guard kills the API server and etcd should this process die
-		// without stopping them: see testguard. It lives as long as this
-		// process, which keeps a reference to it.
-		if guard, controlPlaneErr = testguard.Arm(guardEnv); controlPlaneErr != nil {
-			controlPlaneErr = fmt.Errorf("the envtest control plane has no guard: %w", controlPlaneErr)
-		}
-	})
-	if controlPlaneErr != nil {
-		t.Fatal(controlPlaneErr)
-	}
-	return testCfg
+	return controlPlaneTest.Config(t)
 }
 
 // newClient returns a client talking straight to the envtest API server, so

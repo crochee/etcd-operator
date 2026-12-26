@@ -151,7 +151,7 @@ func (t *takeover) NeedLeaderElection() bool {
 // line with the members of the ring, and reports the counts to the metrics.
 func (t *takeover) handOver(ctx context.Context) error {
 	started := time.Now()
-	defer func() { t.shard.RecordTakeoverDuration(time.Since(started)) }()
+	defer func() { sharding.RecordTakeoverDuration(time.Since(started)) }()
 	line := []any{"members", t.shard.Members()}
 	for i := range t.rows {
 		row := &t.rows[i]

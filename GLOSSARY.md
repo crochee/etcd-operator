@@ -33,7 +33,7 @@ member controller 启动 Pod 时盖在 Pod 上的两样东西：成员当时的 
 _Avoid_: pod annotations（泛指时）, pod marker
 
 **Stale Pod**:
-`etcd.crochee.io/pod-template-hash` 不等于其成员当前 **Member Pod state** 的 Pod hash 的 Pod：只有 cluster pass 判定它过期，并经 **Restart token** 让 member controller 重建它。
+不是其成员当前 **Member Pod state** 的 Pod：Pod 不存在、正在终止（有 deletionTimestamp），或 `etcd.crochee.io/pod-template-hash` 不等于当前 **Member Pod state** 的 Pod hash。只有 cluster pass 判定它过期，并经 **Restart token** 让 member controller 重建它。
 _Avoid_: outdated Pod, drifted Pod
 
 **Restart token**:
@@ -153,7 +153,7 @@ _Avoid_: suspended, frozen
 _Avoid_: status cache, snapshot（指状态时）
 
 **Protocol order**:
-一轮 live pass 在 **Live refresh** 之后依次执行的固定步骤序列（处置告警、移除 ghost、提升 learner、加入 learner、修复成员、就绪门、恢复保留数据、缩容、扩容、roll）：第一个给出 **Stage** 的 **Step** 结束本轮，其后的不再执行；全部放行则本轮以 Ready 收尾。
+一轮 live pass 在 **Live refresh** 之后依次执行的固定步骤序列（成形门 forming gate、认证 authentication、处置告警 alarm remediation、移除 ghost ghost removal、提升 learner learner promotion、加入 learner learner addition、修复成员 member repair、就绪门 readiness gate、恢复保留数据 retained-data restore、缩容 scale-down、扩容 scale-up、roll）：第一个给出 **Stage** 的 **Step** 结束本轮，其后的不再执行；全部放行则本轮以 Ready 收尾。
 _Avoid_: ladder（与 recreate 阶梯撞名）, reconcile chain, priority list
 
 **Step**:

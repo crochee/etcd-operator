@@ -436,8 +436,9 @@ func TestReadyTemplateHashIsWrittenWithTheMemberStatus(t *testing.T) {
 // answeredOn reads the ready memory from the status of the member alone: a
 // member whose status names the template hash of its spec answered the etcd
 // protocol on its current template, and one whose status names another hash,
-// or none, did not. A template that is absent or cannot be rendered is one
-// the member never answered on.
+// or none, did not. A member with no template in its spec is not judged by
+// the never-ready guard; a template that cannot be rendered is one the member
+// never answered on.
 func TestMemberAnsweredOnIsReadFromTheStatus(t *testing.T) {
 	cluster := testCluster()
 	member := testPodStateMember(cluster)
@@ -469,7 +470,7 @@ func TestMemberAnsweredOnIsReadFromTheStatus(t *testing.T) {
 	withoutTemplate := testPodStateMember(cluster)
 	withoutTemplate.Status.ReadyTemplateHash = hash
 	withoutTemplate.Spec.PodTemplate = nil
-	if answeredOn(cluster, withoutTemplate) {
-		t.Error("a member with no template in its spec has not answered on one")
+	if !answeredOn(cluster, withoutTemplate) {
+		t.Error("a member with no template in its spec is not judged by the never-ready guard")
 	}
 }

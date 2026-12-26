@@ -481,3 +481,38 @@ func TestMembershipRemoveIsCopyOnWriteAndMatchesByName(t *testing.T) {
 		t.Errorf("remove by name should drop events-1 from the status view, got %v", got)
 	}
 }
+
+// Removing a duplicate ghost entry by its member ID keeps the standing entry
+// and its member active: the two entries share a name, and only the targeted
+// member ID leaves the listed view.
+func TestMembershipRemoveGhostByIDKeepsTheStandingMember(t *testing.T) {
+	cluster := testCluster()
+	standing := testMembershipMember(t, cluster, 0)
+	standing.Status.MemberID = "101"
+	live := testMembershipMember(t, cluster, 1)
+	live.Status.MemberID = "102"
+	m := newMembership(cluster, []*etcdv1alpha1.EtcdMember{standing, live}, nil)
+	m.live = true
+	m.listed = []Member{
+		{ID: 101, Name: standing.Name, PeerURL: PeerURL(cluster, standing.Name), ClientURL: ClientURL(cluster, standing.Name), Ready: true, Leader: true},
+		{ID: 4242, Name: standing.Name, PeerURL: PeerURL(cluster, "old-member"), ClientURL: ClientURL(cluster, "old-member"), Ready: true},
+		{ID: 102, Name: live.Name, PeerURL: PeerURL(cluster, live.Name), ClientURL: ClientURL(cluster, live.Name), Ready: true},
+	}
+	m.projectStatus()
+
+	m.remove(standing.Name, 4242)
+
+	if got := m.listedMembers(); len(got) != 2 || got[0].ID != 101 || got[1].ID != 102 {
+		t.Errorf("removing the ghost entry by its ID should keep the real entries listed, got %+v", got)
+	}
+	if !slices.ContainsFunc(m.active(), func(member *etcdv1alpha1.EtcdMember) bool { return member.Name == standing.Name }) {
+		t.Errorf("the standing member %s should stay active after its duplicate ghost leaves", standing.Name)
+	}
+	if memberRemoved(standing) {
+		t.Errorf("the standing member %s should not be marked removed when its duplicate ghost leaves", standing.Name)
+	}
+	wantEndpoints := []string{ClientURL(cluster, standing.Name), ClientURL(cluster, live.Name)}
+	if got := m.statusEndpoints(); !slices.Equal(got, wantEndpoints) {
+		t.Errorf("the standing member %s should stay an endpoint: want %v, got %v", standing.Name, wantEndpoints, got)
+	}
+}
