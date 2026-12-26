@@ -441,3 +441,43 @@ func TestMembershipClearStatus(t *testing.T) {
 		t.Errorf("a snapshot must not change after clearStatus, got %v", before)
 	}
 }
+
+// Removing a member leaves every view a caller took before the removal as it
+// was: the listed view is filtered through a copy, and a member etcd lists is
+// dropped by name as well as by member ID.
+func TestMembershipRemoveIsCopyOnWriteAndMatchesByName(t *testing.T) {
+	ctx := context.Background()
+	cluster := testCluster()
+	members := []*etcdv1alpha1.EtcdMember{testMembershipMember(t, cluster, 0), testMembershipMember(t, cluster, 1)}
+	fake := newFakeProtocol()
+	fake.members = testListingMembers(cluster, "events-0", "events-1")
+	m := newMembership(cluster, members, nil)
+	protocol, _ := m.refresh(ctx, fake.dial, Identity{})
+	// Closing failure leaves nothing a retry fixes.
+	_ = protocol.Close()
+
+	listedBefore := m.listedMembers()
+	statusBefore := m.statusEntries()
+	m.remove("events-1", 102)
+	if len(listedBefore) != 2 || listedBefore[0].ID != 101 || listedBefore[1].ID != 102 {
+		t.Errorf("a listed view taken before remove must keep its members, got %v", listedBefore)
+	}
+	if len(statusBefore) != 2 || statusBefore[1].Name != "events-1" {
+		t.Errorf("a status view taken before remove must keep its members, got %v", statusBefore)
+	}
+	if got := m.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("remove should drop events-1 from the listed view, got %v", got)
+	}
+
+	byName := newMembership(cluster, members, nil)
+	protocol, _ = byName.refresh(ctx, fake.dial, Identity{})
+	// Closing failure leaves nothing a retry fixes.
+	_ = protocol.Close()
+	byName.remove("events-1", 0)
+	if got := byName.listedMembers(); len(got) != 1 || got[0].ID != 101 {
+		t.Errorf("remove by name should drop events-1 from the listed view, got %v", got)
+	}
+	if got := byName.statusEntries(); len(got) != 1 || got[0].Name != "events-0" {
+		t.Errorf("remove by name should drop events-1 from the status view, got %v", got)
+	}
+}
