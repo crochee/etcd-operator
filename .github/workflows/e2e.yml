@@ -12,6 +12,21 @@ on:
       - Makefile
       - go.mod
       - go.sum
+  push:
+    branches:
+      - master
+    paths:
+      - "api/**"
+      - "cmd/**"
+      - "controller/**"
+      - "internal/**"
+      - "config/**"
+      - "deploy/**"
+      - "test/**"
+      - Makefile
+      - go.mod
+      - go.sum
+  workflow_call:
 jobs:
   e2e:
     runs-on: ubuntu-latest
