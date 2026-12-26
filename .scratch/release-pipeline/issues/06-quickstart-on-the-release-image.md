@@ -108,7 +108,7 @@ ok  	github.com/crochee/etcd-operator/test/ci	1.017s
 
 没有改 Go 文件，也没有改 `test/`：`go.mod`、`go.sum` 与改动前逐字节一致（`cmp`），所以没有跑 `go vet -tags e2e ./test/...` 和 `go mod tidy -diff`。
 
-做完时 `release-pipeline` 已经前进到 `7cbb6e1`（带进了 01–03 号票和 `CHANGELOG.md`），把它合并进本分支后重跑这五条，结果相同；上面的绿输出和行号是在合并后的树上重新核对过的。`git diff --stat release-pipeline` 只涉及本票的三个文件。
+做这张票期间 `release-pipeline` 离开了起点：先到 `7cbb6e1`（带进了 01–03 号票和 `CHANGELOG.md`），报告前又到 `e062faf`（04 号票）。两次都合并进了本分支，没有冲突，合并后重跑这五条，结果相同；上面的绿输出和行号是在合并后的树上重新核对过的。`git diff --stat release-pipeline` 只涉及本票的三个文件。
 
 ### 票里没有写明、自己定的几处
 
