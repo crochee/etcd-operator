@@ -934,7 +934,7 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 		if err != nil {
 			t.Fatalf("the Pod template of %s should render", stored.Name)
 		}
-		if !readyOnTemplate(stored, hash) {
+		if !answeredOn(cluster, stored) {
 			t.Fatalf("the member %s should have answered on its template, got %q", stored.Name, stored.Status.ReadyTemplateHash)
 		}
 		templates[stored.Name] = hash
@@ -974,7 +974,7 @@ func TestCertificateRotationRestartsOneMemberAtATimeAndKeepsTheTemplateHash(t *t
 			t.Errorf("a renewed certificate is not a template change: the template hash of %s should stay %q, got %q",
 				stored.Name, templates[stored.Name], hash)
 		}
-		if !readyOnTemplate(stored, hash) {
+		if !answeredOn(cluster, stored) {
 			t.Errorf("the member %s should still be recorded as having answered on its template", stored.Name)
 		}
 		pod := h.pod(stored)

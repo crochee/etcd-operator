@@ -387,7 +387,7 @@ func (p *pass) repairMembers(ctx context.Context) (bool, stage, error) {
 		if !unready {
 			continue
 		}
-		if neverReadyOnTemplate(p.cluster, member) {
+		if member.Spec.PodTemplate != nil && !answeredOn(p.cluster, member) {
 			if done, s, err := p.neverReadyMemberCheck(ctx, member); done || err != nil {
 				return done, s, err
 			}

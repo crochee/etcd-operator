@@ -15,28 +15,26 @@ import (
 // The readiness of the member is remembered in its status, as the template
 // hash it last answered under (EtcdMemberStatus.ReadyTemplateHash).
 
-// readyOnTemplate reports whether the member last answered the etcd protocol
-// under the Pod template hash: the status of the member names it.
-func readyOnTemplate(member *etcdv1alpha1.EtcdMember, hash string) bool {
-	return member.Status.ReadyTemplateHash == hash
-}
-
-// neverReadyOnTemplate reports whether the member has not answered the etcd
-// protocol once since the Pod template in its spec was last set: the status
-// names the template hash the member last answered under, and a member whose
-// status names another hash, or none, never came up on the template it was
-// given.
-func neverReadyOnTemplate(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
+// answeredOn reports whether the member answered the etcd protocol on the
+// Pod template its spec names: its status names that template's hash. A
+// member whose status names another hash, or none, has not answered on its
+// current template; neither has one whose template is absent or cannot be
+// rendered, since no Pod comes up on it.
+func answeredOn(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
 	if member.Spec.PodTemplate == nil {
 		return false
 	}
 	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
 	if err != nil {
-		// A template that cannot be rendered starts no Pod: the member never
-		// comes up on it.
-		return true
+		return false
 	}
-	return !readyOnTemplate(member, hash)
+	return statusNamesTemplateHash(member, hash)
+}
+
+// statusNamesTemplateHash reports whether the status of the member names the
+// Pod template hash it last answered the etcd protocol under.
+func statusNamesTemplateHash(member *etcdv1alpha1.EtcdMember, hash string) bool {
+	return member.Status.ReadyTemplateHash == hash
 }
 
 // answeredOnTemplate returns the hash of the Pod template in the spec of
@@ -54,7 +52,7 @@ func (p *pass) answeredOnTemplate(ctx context.Context, member *etcdv1alpha1.Etcd
 	if err != nil {
 		return "", false
 	}
-	if readyOnTemplate(member, hash) {
+	if statusNamesTemplateHash(member, hash) {
 		return "", false
 	}
 	pod := p.pods[member.Name]
@@ -157,7 +155,7 @@ func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.E
 // left forming or unavailable forever.
 func (p *pass) neverReadyWithoutLiveEtcd(ctx context.Context) (bool, stage, error) {
 	for _, member := range p.membership.active() {
-		if !neverReadyOnTemplate(p.cluster, member) {
+		if member.Spec.PodTemplate == nil || answeredOn(p.cluster, member) {
 			continue
 		}
 		if done, s, err := p.neverReadyMemberCheck(ctx, member); done || err != nil {

@@ -433,23 +433,43 @@ func TestReadyTemplateHashIsWrittenWithTheMemberStatus(t *testing.T) {
 	}
 }
 
-// The ready memory is read from the status of the member alone: a member whose
-// status names the template hash answered the etcd protocol under it, and one
-// whose status names another hash, or none, did not.
-func TestMemberReadyOnTemplateIsReadFromTheStatus(t *testing.T) {
-	member := &etcdv1alpha1.EtcdMember{}
-	if readyOnTemplate(member, "template-1") {
-		t.Error("a member whose status names no template has not answered on template-1")
+// answeredOn reads the ready memory from the status of the member alone: a
+// member whose status names the template hash of its spec answered the etcd
+// protocol on its current template, and one whose status names another hash,
+// or none, did not. A template that is absent or cannot be rendered is one
+// the member never answered on.
+func TestMemberAnsweredOnIsReadFromTheStatus(t *testing.T) {
+	cluster := testCluster()
+	member := testPodStateMember(cluster)
+	hash, err := memberTemplateHash(cluster, member, member.Spec.PodTemplate)
+	if err != nil {
+		t.Fatalf("the Pod template should render: %v", err)
 	}
-	member.Status.ReadyTemplateHash = "template-1"
-	if !readyOnTemplate(member, "template-1") {
-		t.Error("a member whose status names template-1 answered on it")
+
+	if answeredOn(cluster, member) {
+		t.Error("a member whose status names no template has not answered on its template")
 	}
-	if readyOnTemplate(member, "template-2") {
-		t.Error("a member whose status names template-1 did not answer on template-2")
+	member.Status.ReadyTemplateHash = hash
+	if !answeredOn(cluster, member) {
+		t.Error("a member whose status names the template hash of its spec answered on it")
 	}
 	member.Status.ReadyTemplateHash = "an earlier template"
-	if readyOnTemplate(member, "template-1") {
-		t.Error("a member whose status names an earlier template has not answered on template-1")
+	if answeredOn(cluster, member) {
+		t.Error("a member whose status names an earlier template has not answered on its template")
+	}
+
+	unrenderable := testPodStateMember(cluster)
+	unrenderable.Status.ReadyTemplateHash = hash
+	unrenderable.Spec.PodTemplate = testPodTemplate()
+	unrenderable.Spec.PodTemplate.Spec.Containers = nil
+	if answeredOn(cluster, unrenderable) {
+		t.Error("a member whose template cannot be rendered has not answered on it, whatever its status names")
+	}
+
+	withoutTemplate := testPodStateMember(cluster)
+	withoutTemplate.Status.ReadyTemplateHash = hash
+	withoutTemplate.Spec.PodTemplate = nil
+	if answeredOn(cluster, withoutTemplate) {
+		t.Error("a member with no template in its spec has not answered on one")
 	}
 }
