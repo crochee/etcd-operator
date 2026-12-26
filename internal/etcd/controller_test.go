@@ -15,8 +15,10 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	etcdv1alpha1 "github.com/crochee/etcd-operator/api/v1alpha1"
 )
@@ -1671,6 +1673,67 @@ func TestManualMemberWithoutATemplateTakesTheClusterTemplate(t *testing.T) {
 	wantEndpoints := []string{ClientURL(cluster, "east-0"), ClientURL(cluster, "east-1")}
 	if !slices.Equal(cluster.Status.Endpoints, wantEndpoints) {
 		t.Errorf("status.endpoints should list the manual member, want %v, got %v", wantEndpoints, cluster.Status.Endpoints)
+	}
+}
+
+// A permanent refusal by the API server when the operator creates an
+// EtcdMember is a condition on the cluster, not an error returned to the
+// queue: no retry fixes a forbidden or invalid Create. Both places that
+// create a member report it the same way: the seed of an empty cluster, and
+// a scale-up.
+func TestAPermanentMemberCreateFailureIsAConditionOnTheCluster(t *testing.T) {
+	refused := apierrors.NewForbidden(
+		schema.GroupResource{Group: etcdv1alpha1.GroupVersion.Group, Resource: "etcdmembers"}, "etcdmembers",
+		errors.New("cannot create resource \"etcdmembers\""))
+	for _, tc := range []struct {
+		name string
+		seed bool
+	}{
+		{name: "the seed of a new cluster", seed: true},
+		{name: "a member a scale-up adds"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := context.Background()
+			var cluster *etcdv1alpha1.EtcdCluster
+			var member string
+			if tc.seed {
+				cluster = h.createCluster(objectName(t), `{"version": "3.7.0", "replicas": 3}`)
+				member = MemberName(cluster, 0)
+			} else {
+				cluster, _ = h.readyCluster(objectName(t), 3)
+				member = MemberName(cluster, 3)
+				cluster.Spec.Replicas = 5
+				if err := h.client.Update(ctx, cluster); err != nil {
+					t.Fatalf("raising spec.replicas to 5: %v", err)
+				}
+			}
+			c := interceptor.NewClient(newDirectClient(t, interceptor.Funcs{}), interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if _, ok := obj.(*etcdv1alpha1.EtcdMember); ok && obj.GetName() == member {
+						return refused
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			h.reconciler.Client = c
+			h.reconciler.PKI = c
+			result, err := h.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)})
+			if err != nil {
+				t.Fatalf("a permanent Create refusal is a condition, not an error: %v", err)
+			}
+			stored := h.storedCluster(cluster.Namespace, cluster.Name)
+			ready := h.conditionOf(stored, etcdv1alpha1.ConditionReady)
+			if stored.Status.Phase != etcdv1alpha1.EtcdClusterPhaseFailed || ready == nil ||
+				ready.Status != metav1.ConditionFalse || ready.Reason != etcdv1alpha1.ReasonEtcdProvisioningFailed ||
+				!strings.Contains(ready.Message, member) {
+				t.Errorf("want phase Failed and Ready=False/%s naming %s, got phase %q and %+v",
+					etcdv1alpha1.ReasonEtcdProvisioningFailed, member, stored.Status.Phase, ready)
+			}
+			if result.RequeueAfter != retryDelay {
+				t.Errorf("want a requeue after %v, got %+v", retryDelay, result)
+			}
+		})
 	}
 }
 

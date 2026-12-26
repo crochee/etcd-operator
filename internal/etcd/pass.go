@@ -83,7 +83,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		if retained, ok := retainedMemberName(p.cluster); ok {
 			member, err := p.createMember(ctx, retained)
 			if err != nil {
-				return ctrl.Result{}, err
+				return p.finish(ctx, stage{}, err)
 			}
 			p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberCreated, actionMember,
 				"created %s to resume on its retained data claim %s", member.Name, p.status.RetainedDataClaim)
@@ -93,7 +93,7 @@ func (p *pass) run(ctx context.Context) (ctrl.Result, error) {
 		}
 		member, err := p.createMember(ctx, MemberName(p.cluster, 0))
 		if err != nil {
-			return ctrl.Result{}, err
+			return p.finish(ctx, stage{}, err)
 		}
 		p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberCreated, actionMember,
 			"created %s, the seed: it forms the cluster", member.Name)

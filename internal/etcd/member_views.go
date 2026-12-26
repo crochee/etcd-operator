@@ -289,7 +289,7 @@ func (m *membership) create(ctx context.Context, c client.Client, scheme *runtim
 		return nil, &permanentError{err: err}
 	}
 	if err := c.Create(ctx, member); err != nil {
-		return nil, fmt.Errorf("creating EtcdMember %s: %w", name, err)
+		return nil, permanent(fmt.Errorf("creating EtcdMember %s: %w", name, err))
 	}
 	m.members = append(m.members, member)
 	return member, nil
