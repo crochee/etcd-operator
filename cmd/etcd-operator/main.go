@@ -64,6 +64,7 @@ type options struct {
 	sharding                bool
 	shardLeaseNamespace     string
 	shardLeasePrefix        string
+	pprofAddress            string
 }
 
 // validate refuses option combinations that would silently fall back to a
@@ -153,6 +154,8 @@ func registerFlags(fs *flag.FlagSet, o *options, zapOpts *zap.Options) {
 		"Namespace of the Leases of the replicas, the operator's own; empty takes the POD_NAMESPACE environment variable.")
 	fs.StringVar(&o.shardLeasePrefix, "shard-lease-prefix", "",
 		"What the names of the Leases of this Deployment start with, telling them from the other Leases of the namespace; empty takes the operator's own prefix.")
+	fs.StringVar(&o.pprofAddress, "pprof-address", "",
+		"Address of the Go profiler (pprof) HTTP server, e.g. 127.0.0.1:6060; empty serves none. Keep it off the network and reach it through a port-forward.")
 	zapOpts.BindFlags(fs)
 }
 
@@ -264,6 +267,7 @@ func managerOptionsFor(o options, scheme *runtime.Scheme, cacheOptions cache.Opt
 		Cache:                  cacheOptions,
 		Metrics:                metricsserver.Options{BindAddress: metricsAddress},
 		HealthProbeBindAddress: healthProbeAddress,
+		PprofBindAddress:       o.pprofAddress,
 		Controller:             controllerConfigFor(o.warmStandby),
 	}
 	if o.sharding {

@@ -251,3 +251,27 @@ func TestNamespaceFromFileBoundsItsInput(t *testing.T) {
 		t.Errorf("a missing namespace file should fall back to default, got %q", got)
 	}
 }
+
+// The profiler of the manager is off unless the flag names an address: a
+// port at which anyone who can reach the Pod could profile the operator is
+// not a default. The address the flag names is the one the manager serves.
+func TestPprofAddressIsOffUnlessTheFlagNamesOne(t *testing.T) {
+	var o options
+	fs := flag.NewFlagSet("etcd-operator", flag.ContinueOnError)
+	registerFlags(fs, &o, &zap.Options{})
+	if err := fs.Parse(nil); err != nil {
+		t.Fatalf("parsing no arguments: %v", err)
+	}
+	if o.pprofAddress != "" {
+		t.Errorf("the profiler should be off by default, got %q", o.pprofAddress)
+	}
+	if got := managerOptionsFor(o, runtime.NewScheme(), ctrl.Options{}.Cache).PprofBindAddress; got != "" {
+		t.Errorf("the manager should serve no profiler by default, got %q", got)
+	}
+	if err := fs.Parse([]string{"--pprof-address=127.0.0.1:6060"}); err != nil {
+		t.Fatalf("parsing --pprof-address: %v", err)
+	}
+	if got := managerOptionsFor(o, runtime.NewScheme(), ctrl.Options{}.Cache).PprofBindAddress; got != "127.0.0.1:6060" {
+		t.Errorf("the manager should serve the profiler at the address the flag names, got %q", got)
+	}
+}
