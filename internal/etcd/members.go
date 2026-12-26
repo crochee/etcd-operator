@@ -70,7 +70,7 @@ func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
 			// report why — the member's removal waits on quorum.
 			if _, listedBefore := p.membership.statusEntry(member.Name); listedBefore {
 				message := fmt.Sprintf("the etcd cluster does not answer the etcd protocol: %v; %s is not removed from its configuration until it does", p.membership.liveError(), member.Name)
-				if err := p.patchTerminatingStatus(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
+				if err := p.memberStatusWriter().terminating(ctx, member, nil, etcdv1alpha1.ReasonEtcdQuorumAtRisk, message); err != nil {
 					return stage{}, err
 				}
 				continue
@@ -82,7 +82,7 @@ func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
 		}
 		if result.outcome == removalRefused {
 			message := result.refusal(member.Name)
-			if err := p.patchTerminatingStatus(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
+			if err := p.memberStatusWriter().terminating(ctx, member, entry, etcdv1alpha1.ReasonEtcdQuorumWouldBreak, message); err != nil {
 				return stage{}, err
 			}
 			return refused("%s", message), nil
@@ -95,38 +95,6 @@ func (p *pass) reconcileTerminating(ctx context.Context) (stage, error) {
 			"%s is removed from etcd; its Pod and claims are cleaned up", member.Name), nil
 	}
 	return stage{}, nil
-}
-
-// patchTerminatingStatus writes the status of a terminating member that is
-// held by the etcd protocol: not listed yet or refused by quorum.
-func (p *pass) patchTerminatingStatus(ctx context.Context, member *etcdv1alpha1.EtcdMember, entry *Member,
-	quorumReason, message string) error {
-	desired := member.Status.DeepCopy()
-	desired.ObservedGeneration = member.Generation
-	desired.Phase = etcdv1alpha1.EtcdMemberPhaseTerminating
-	desired.PeerURL = PeerURL(p.cluster, member.Name)
-	desired.Ready = false
-	if entry != nil {
-		desired.MemberID = strconv.FormatUint(entry.ID, 10)
-		desired.State = stateOf(entry.Learner)
-	}
-	now := metav1.NewTime(p.now)
-	desired.Conditions = []metav1.Condition{
-		{Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: etcdv1alpha1.ReasonMemberNotReady,
-			Message: message, ObservedGeneration: member.Generation, LastTransitionTime: now},
-		{Type: etcdv1alpha1.ConditionQuorumAtRisk, Status: metav1.ConditionTrue, Reason: quorumReason,
-			Message: message, ObservedGeneration: member.Generation, LastTransitionTime: now},
-	}
-	preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
-	if apiequality.Semantic.DeepEqual(&member.Status, desired) {
-		return nil
-	}
-	base := member.DeepCopy()
-	member.Status = *desired
-	if err := p.r.Client.Status().Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("reporting the status of terminating EtcdMember %s: %w", member.Name, err)
-	}
-	return nil
 }
 
 // markMemberRemoved marks an EtcdMember as taken out of the etcd
@@ -412,19 +380,16 @@ func (p *pass) repairMembers(ctx context.Context) (stage, error) {
 		}
 		// Write the count before deleting the Pod: a crash in between must
 		// not restart the ladder from zero.
-		desired := member.Status.DeepCopy()
-		desired.ObservedGeneration = member.Generation
-		desired.RecreateCount = member.Status.RecreateCount + 1
-		desired.Phase = etcdv1alpha1.EtcdMemberPhaseRecreating
-		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
+		attempt := member.Status.RecreateCount + 1
+		if err := p.memberStatusWriter().recreating(ctx, member, attempt); err != nil {
 			return stage{}, err
 		}
-		if err := p.requestRestart(ctx, member, nextRecreateToken(member, pod, desired.RecreateCount)); err != nil {
+		if err := p.requestRestart(ctx, member, nextRecreateToken(member, pod, attempt)); err != nil {
 			return stage{}, err
 		}
 		delete(p.pods, member.Name)
 		return progressing(etcdv1alpha1.ReasonEtcdMemberNotReady,
-			"%s did not answer the etcd protocol; its Pod is recreated (%d of %d)", member.Name, desired.RecreateCount, p.r.maxRecreates()), nil
+			"%s did not answer the etcd protocol; its Pod is recreated (%d of %d)", member.Name, attempt, p.r.maxRecreates()), nil
 	}
 	return stage{}, nil
 }
@@ -436,15 +401,7 @@ func (p *pass) repairMembers(ctx context.Context) (stage, error) {
 func (p *pass) replaceMember(ctx context.Context, member *etcdv1alpha1.EtcdMember, entry *Member,
 	reason, memberReason, message string) (stage, error) {
 	if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing {
-		desired := member.Status.DeepCopy()
-		desired.ObservedGeneration = member.Generation
-		desired.Phase = etcdv1alpha1.EtcdMemberPhaseReplacing
-		desired.Conditions = []metav1.Condition{{
-			Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: memberReason,
-			Message: message, ObservedGeneration: member.Generation, LastTransitionTime: metav1.NewTime(p.now),
-		}}
-		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
-		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
+		if err := p.memberStatusWriter().replacing(ctx, member, memberReason, message); err != nil {
 			return stage{}, err
 		}
 	}
@@ -871,88 +828,6 @@ func defragmentOrder(listed []Member) []Member {
 	return ordered
 }
 
-// syncMembers writes the observed status of every non-terminating member
-// when it differs: the observed fields, the Ready condition, and the hash of
-// the Pod template a member answered under when this pass observed it answer
-// on the template its spec names. In a paused pass only the observed fields
-// and the Ready condition move; the phase and recreate count stay as they are.
-func (p *pass) syncMembers(ctx context.Context, observeOnly bool) error {
-	for _, member := range p.membership.nonTerminating() {
-		if owner := foreignOwner(member, p.cluster); owner != nil {
-			desired := member.Status.DeepCopy()
-			desired.ObservedGeneration = member.Generation
-			desired.Ready = false
-			now := metav1.NewTime(p.now)
-			desired.Conditions = []metav1.Condition{{
-				Type: etcdv1alpha1.ConditionReady, Status: metav1.ConditionFalse, Reason: etcdv1alpha1.ReasonEtcdObjectConflict,
-				Message: fmt.Sprintf("EtcdMember %s is owned by %s %s, not by EtcdCluster %s: the operator neither adopts it nor starts its Pod",
-					member.Name, owner.Kind, owner.Name, p.cluster.Name),
-				ObservedGeneration: member.Generation, LastTransitionTime: now,
-			}}
-			preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
-			if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
-				return err
-			}
-			continue
-		}
-		desired := member.Status.DeepCopy()
-		desired.ObservedGeneration = member.Generation
-		desired.PeerURL = PeerURL(p.cluster, member.Name)
-		entry, listed := p.membership.statusEntry(member.Name)
-		if p.membership.isLive() {
-			if listed {
-				desired.MemberID = entry.MemberID
-				desired.State = entry.State
-				desired.Ready = entry.Ready && entry.State == etcdv1alpha1.EtcdMemberVoter
-			} else {
-				desired.MemberID = ""
-				desired.State = ""
-				desired.Ready = false
-			}
-		} else {
-			desired.Ready = false
-		}
-		reason, message := p.memberCondition(member)
-		readyStatus := metav1.ConditionFalse
-		if reason == etcdv1alpha1.ReasonMemberReady {
-			readyStatus = metav1.ConditionTrue
-		}
-		now := metav1.NewTime(p.now)
-		desired.Conditions = []metav1.Condition{{
-			Type: etcdv1alpha1.ConditionReady, Status: readyStatus, Reason: reason, Message: message,
-			ObservedGeneration: member.Generation, LastTransitionTime: now,
-		}}
-		if !observeOnly {
-			if desired.Ready {
-				desired.Phase = etcdv1alpha1.EtcdMemberPhaseReady
-				desired.RecreateCount = 0
-			} else if desired.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing {
-				switch {
-				case desired.RecreateCount > 0:
-					desired.Phase = etcdv1alpha1.EtcdMemberPhaseRecreating
-				case listed || p.pods[member.Name] != nil:
-					desired.Phase = etcdv1alpha1.EtcdMemberPhaseProvisioning
-				case desired.Phase == "":
-					desired.Phase = etcdv1alpha1.EtcdMemberPhasePending
-				}
-			}
-		}
-		if p.membership.isLive() && listed && entry.Ready {
-			// The member answers from a Pod built from the template its spec
-			// names now: it answered under that template, and the memory of it
-			// goes with this status write.
-			if hash, answered := p.answeredOnTemplate(ctx, member); answered {
-				desired.ReadyTemplateHash = hash
-			}
-		}
-		preserveConditionTransitionTimes(desired.Conditions, member.Status.Conditions)
-		if err := p.patchMemberStatus(ctx, member, *desired); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 // ensureMemberTemplates hands an EtcdMember with no template in its spec the
 // Pod template the cluster needs: one created before the template lived in
 // the spec, or one a user created by hand without a template. A member the
@@ -1004,46 +879,6 @@ func (p *pass) patchMemberTemplate(ctx context.Context, member *etcdv1alpha1.Etc
 	if err := p.r.Client.Patch(ctx, member,
 		client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return fmt.Errorf("setting the Pod template of EtcdMember %s: %w", member.Name, err)
-	}
-	return nil
-}
-
-// memberCondition returns the Ready condition reason and message of a member
-// from what etcd lists.
-func (p *pass) memberCondition(member *etcdv1alpha1.EtcdMember) (reason, message string) {
-	entry, ok := p.membership.statusEntry(member.Name)
-	if p.membership.isLive() && ok {
-		switch {
-		case entry.State == etcdv1alpha1.EtcdMemberLearner:
-			return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is a learner, catching up with the leader", member.Name)
-		case !entry.Ready:
-			return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s does not answer the etcd protocol", member.Name)
-		default:
-			return etcdv1alpha1.ReasonMemberReady, fmt.Sprintf("%s answers the etcd protocol as a voter", member.Name)
-		}
-	}
-	if p.status.ClusterID == "" && len(p.membership.listedMembers()) == 0 && len(p.membership.all()) == 1 {
-		return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s forms the cluster; no member answers yet", member.Name)
-	}
-	if p.memberReplacing(member) {
-		return etcdv1alpha1.ReasonMemberNotReady, fmt.Sprintf("%s is being replaced at the same ordinal", member.Name)
-	}
-	return etcdv1alpha1.ReasonMemberMembershipPending, fmt.Sprintf("etcd does not list %s yet", member.Name)
-}
-
-func (p *pass) memberReplacing(member *etcdv1alpha1.EtcdMember) bool {
-	return member.Status.Phase == etcdv1alpha1.EtcdMemberPhaseReplacing
-}
-
-// patchMemberStatus writes the status of a member when it differs.
-func (p *pass) patchMemberStatus(ctx context.Context, member *etcdv1alpha1.EtcdMember, desired etcdv1alpha1.EtcdMemberStatus) error {
-	if apiequality.Semantic.DeepEqual(&member.Status, &desired) {
-		return nil
-	}
-	base := member.DeepCopy()
-	member.Status = desired
-	if err := p.r.Client.Status().Patch(ctx, member, client.MergeFrom(base)); err != nil {
-		return fmt.Errorf("reporting the status of EtcdMember %s: %w", member.Name, err)
 	}
 	return nil
 }
