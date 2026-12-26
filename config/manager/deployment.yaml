@@ -28,6 +28,27 @@ spec:
       # the grace period before SIGKILL: the other replicas take over its
       # clusters at once, instead of once the Lease ran out (35s).
       terminationGracePeriodSeconds: 30
+      # The replicas stay apart: a node that dies takes one replica's shards
+      # away, not both, and two replicas do not compete for one node. Both
+      # constraints are soft: a single-node cluster (a kind test cluster, an
+      # edge box) still schedules both replicas, and where the nodes carry the
+      # zone label the replicas spread across zones as well.
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: etcd-operator
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: etcd-operator
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
