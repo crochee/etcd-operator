@@ -55,15 +55,15 @@ func (p *pass) answeredOnTemplate(ctx context.Context, member *etcdv1alpha1.Etcd
 	if statusNamesTemplateHash(member, hash) {
 		return "", false
 	}
-	pod := p.pods[member.Name]
-	if pod == nil || !pod.DeletionTimestamp.IsZero() {
+	if !p.hasPodToRun(member) {
 		return "", false
 	}
+	pod := p.pods[member.Name]
 	// The hash the Pod carries names the template, the Secrets and the trust
 	// bundle it was built from: only a Pod at the hash of the member's
 	// template now answers under that template.
 	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
-	if err != nil || !podBuiltFrom(pod, state.PodHash) {
+	if err != nil || stalePod(pod, state) {
 		// The Secrets are not issued yet or the Pod is still the old one: this
 		// pass observed nothing that makes the member Ready on its template.
 		return "", false
@@ -95,8 +95,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 		if err != nil {
 			return stage{}, err
 		}
-		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
-			!podBuiltFrom(pod, state.PodHash) {
+		if pod := p.pods[member.Name]; p.hasPodToRun(member) && stalePod(pod, state) {
 			if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
 				return stage{}, err
 			}
@@ -110,9 +109,7 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 	if err != nil {
 		return stage{}, err
 	}
-	pod := p.pods[member.Name]
-	if pod == nil || !pod.DeletionTimestamp.IsZero() ||
-		podBuiltFrom(pod, state.PodHash) {
+	if pod := p.pods[member.Name]; !p.hasPodToRun(member) || !stalePod(pod, state) {
 		return stage{}, nil
 	}
 	if err := p.requestRestart(ctx, member, state.PodHash); err != nil {

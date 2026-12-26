@@ -35,6 +35,13 @@ type memberPodState struct {
 	TemplateHash string // the template alone
 }
 
+// stalePod reports whether pod is not the current Pod state of its member: it
+// is absent, terminating, or was built from another Pod hash. The cluster pass
+// is the only judge of a Stale Pod and rebuilds it through the Restart token.
+func stalePod(pod *corev1.Pod, state memberPodState) bool {
+	return pod == nil || !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, state.PodHash)
+}
+
 // invalidTemplateError reports that the Pod template of a member cannot be
 // rendered: a template without the etcd container, or one that sets an etcd
 // flag the operator owns.

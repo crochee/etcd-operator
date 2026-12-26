@@ -104,6 +104,36 @@ func TestDesiredMemberPodStateReadsSecretsAndBundle(t *testing.T) {
 	}
 }
 
+// stalePod judges whether a Pod is not the current Member Pod state of its
+// member: absent, terminating, or built from another Pod hash.
+func TestStalePodJudgment(t *testing.T) {
+	state := memberPodState{PodHash: "current-hash"}
+	builtFrom := func(hash string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: hash},
+		}}
+	}
+	terminating := builtFrom("current-hash")
+	now := metav1.Now()
+	terminating.DeletionTimestamp = &now
+	for _, tc := range []struct {
+		name  string
+		pod   *corev1.Pod
+		stale bool
+	}{
+		{"a missing Pod is stale", nil, true},
+		{"a terminating Pod is stale", terminating, true},
+		{"a Pod built from another hash is stale", builtFrom("older-hash"), true},
+		{"a Pod built from the current hash is not stale", builtFrom("current-hash"), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stalePod(tc.pod, state); got != tc.stale {
+				t.Errorf("stalePod: want %v, got %v", tc.stale, got)
+			}
+		})
+	}
+}
+
 // A certificate Secret that is not issued yet is a typed not-ready error.
 func TestDesiredMemberPodStateNotReady(t *testing.T) {
 	ctx := context.Background()

@@ -621,13 +621,13 @@ func (p *pass) roll(ctx context.Context) (stage, error) {
 		if member == nil || !member.DeletionTimestamp.IsZero() {
 			continue
 		}
-		pod := p.pods[member.Name]
-		if pod == nil || !pod.DeletionTimestamp.IsZero() {
+		if !p.hasPodToRun(member) {
 			if inFlight == "" {
 				inFlight = member.Name
 			}
 			continue
 		}
+		pod := p.pods[member.Name]
 		if owner := metav1.GetControllerOf(pod); owner == nil || owner.UID != member.UID {
 			continue
 		}
@@ -638,13 +638,13 @@ func (p *pass) roll(ctx context.Context) (stage, error) {
 			// Secrets and the trust bundle no longer hash to what the Pod
 			// carries.
 			if stateErr != nil || member.Spec.PodTemplate == nil ||
-				!podBuiltFrom(pod, state.PodHash) {
+				stalePod(pod, state) {
 				stale[entry.ID] = true
 			}
 			continue
 		}
 		if member.Spec.PodTemplate == nil || !apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) ||
-			stateErr != nil || !podBuiltFrom(pod, state.PodHash) {
+			stateErr != nil || stalePod(pod, state) {
 			// The desired etcd version may be one this member cannot be rolled
 			// to; the UpgradeBlocked condition says so and the member stays as
 			// it is, Pod included.
@@ -973,7 +973,7 @@ func (p *pass) ensureMemberTemplates(ctx context.Context) (stage, error) {
 				if stateErr != nil {
 					return stage{}, stateErr
 				}
-				if !pod.DeletionTimestamp.IsZero() || !podBuiltFrom(pod, state.PodHash) {
+				if stalePod(pod, state) {
 					continue
 				}
 			case !apierrors.IsNotFound(err):

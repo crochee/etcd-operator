@@ -95,22 +95,6 @@ func TestNextRecreateTokenNeverRepeatsAReusedToken(t *testing.T) {
 	}
 }
 
-// The Pod template hash annotation is written by the Pod builder and read
-// back by both controllers.
-func TestPodTemplateHashAnnotation(t *testing.T) {
-	pod := &corev1.Pod{}
-	if podTemplateHash(pod) != "" {
-		t.Errorf("a Pod with no annotation should carry the empty hash, got %q", podTemplateHash(pod))
-	}
-	pod.Annotations = memberPodAnnotations(&etcdv1alpha1.EtcdMember{}, "pod-hash")
-	if got := podTemplateHash(pod); got != "pod-hash" {
-		t.Errorf("Pod template hash: want pod-hash, got %q", got)
-	}
-	if !podBuiltFrom(pod, "pod-hash") || podBuiltFrom(pod, "other-hash") {
-		t.Error("the Pod should be built from pod-hash and from no other hash")
-	}
-}
-
 // An invalid member template is reported as a Warning event on the member,
 // and the member controller looks again later, slowly: nothing else wakes
 // the member while the template that breaks it stays, so a Pod it lost in
