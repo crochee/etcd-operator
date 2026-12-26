@@ -632,6 +632,8 @@ decisions are pure, and so are the ring, the shard key and the Lease expiry.
   settles is added there in the same change. A decision is an ADR in
   `docs/adr/`, one file per decision: `status`, the decision, the options
   considered, the consequences.
+- Releases are cut as the preamble of `CHANGELOG.md` says: a `v*` tag runs
+  the end-to-end on the tagged commit, and publishes only when it passes.
 - A member is removed from etcd before its Pod and PVC go; a new member of an
   ordinal is created only after the old `EtcdMember`, Pod and PVC are gone.
   The exception is scaling the last operator-managed member to 0: its `data`

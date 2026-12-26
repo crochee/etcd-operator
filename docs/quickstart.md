@@ -19,11 +19,18 @@ local kind cluster.
   provisioned by it; a cluster without one leaves the claims `Pending`. The
   local-path provisioner used on kind below keeps data in a folder of one
   node: it is for trying the operator, not for production.
-- **An image the cluster can pull.** Nothing is published: you build it from
-  this repository (step 2).
+- **An image the cluster can pull.** The release image is
+  `ghcr.io/crochee/etcd-operator:<release tag>`, for example `v0.1.0`. The
+  Releases page of the repository
+  (`https://github.com/crochee/etcd-operator/releases`) lists each release
+  with its image digest, the install manifest and the SBOM. You pick one and
+  verify its signature in step 2.
 
-**What you need on your machine**: `kubectl` and `docker`. `helm` as well
-while cert-manager is not installed. Neither `make` nor `go` is needed.
+**What you need on your machine**: `kubectl` and `cosign`, to verify the
+signature of the image; `etcdctl` in step 7, to talk to the cluster. `helm`
+as well while cert-manager is not installed. `docker` and `go` are needed
+only under Building from source (step 2), for a commit that is not released;
+`make` is not needed.
 
 The operator is built and tested against Kubernetes 1.37 (the client
 libraries and the envtest control plane of `go.mod`) and etcd 3.7.
@@ -48,11 +55,43 @@ These are the tested flags, not a high-availability setup: install
 cert-manager the way your platform requires, since its availability is the
 operator's.
 
-## 2. Build and push the image
+## 2. Pull the release image
 
-Build from the commit you will record, under a tag that never moves (the
-commit, or a release version: not `latest`, and not the `dev` of the
-Makefile), and push it to a registry the cluster can pull from:
+Every release is on `ghcr.io` as
+`ghcr.io/crochee/etcd-operator:<release tag>`, signed by the release
+workflow of this repository. Take the tag of the release you are
+installing, `v0.1.0` here, and verify the signature before you run it:
+
+```sh
+export IMAGE=ghcr.io/crochee/etcd-operator:v0.1.0
+cosign verify "$IMAGE" \
+  --certificate-identity "https://github.com/crochee/etcd-operator/.github/workflows/release.yml@refs/tags/v0.1.0" \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com
+```
+
+`--certificate-identity` names the workflow that signed the image: its file
+in this repository, `release.yml`, and the tag that built it,
+`refs/tags/v0.1.0`. `--certificate-oidc-issuer` names who issued the
+short-lived certificate the workflow signed with: GitHub's OIDC issuer. The
+identity carries the tag, so another release changes the tag in `$IMAGE` and
+the one after `refs/tags/`.
+
+On success the command prints, as JSON, the digest it verified and the
+issuer and identity of the signing certificate, and exits 0. A non-zero exit
+means the image is not verified: do not apply it. The release page also
+gives the digest of the image: `ghcr.io/crochee/etcd-operator@sha256:…` can
+take the place of the tag in `$IMAGE`; the same command verifies it.
+
+The same image runs in three places: the operator, the snapshot Jobs, and
+the init container that copies the operator binary into the first member of
+a cluster. Step 3 therefore sets it twice in the manifests.
+
+### Building from source
+
+For a commit that is not released, build it yourself and push it to a
+registry the cluster can pull from. Tag it with the commit, never `latest`
+and not the `dev` of the Makefile: the tag never moves, so what you
+installed stays known.
 
 ```sh
 export IMAGE=<registry>/<path>/etcd-operator:$(git rev-parse --short HEAD)
@@ -61,15 +100,11 @@ docker push "$IMAGE"
 ```
 
 The build downloads Go modules; behind a module proxy pass it with
-`--build-arg GOPROXY=$(go env GOPROXY)`. The same image runs in three places:
-the operator, the snapshot Jobs, and the init container that copies the
-operator binary into the first member of a cluster. Step 3 therefore sets it
-twice in the manifests. A digest (`<registry>/<path>/etcd-operator@sha256:…`)
-works in place of the tag.
+`--build-arg GOPROXY=$(go env GOPROXY)`.
 
 ## 3. Apply the manifests
 
-Render everything the operator needs into one file, with your image in place
+Render everything the operator needs into one file, with `$IMAGE` in place
 of the committed `dev` tag:
 
 ```sh
@@ -361,11 +396,12 @@ restores a snapshot once at bootstrap, before the cluster forms (see
 
 ## 10. Upgrade the operator
 
-Build the commit you are moving to (step 2), then render and apply again
-(step 3). The CRDs and the RBAC are re-applied; the Deployment rolls one
-replica at a time, and each cluster moves from the replica that goes to the
-one that stays through the handoff window, which the operator is built to
-make harmless (every pass re-reads the live state before it acts; see
+Set `$IMAGE` to the image of the release you are moving to and verify it as
+in step 2, then render and apply again (step 3). The CRDs and the RBAC are
+re-applied; the Deployment rolls one replica at a time, and each cluster
+moves from the replica that goes to the one that stays through the handoff
+window, which the operator is built to make harmless (every pass re-reads
+the live state before it acts; see
 `docs/adr/0025-all-replicas-are-active-and-a-cluster-is-one-shard.md`).
 Members restart only where the new operator renders their Pod differently,
 and then one at a time, as any roll.
