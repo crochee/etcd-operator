@@ -13,6 +13,14 @@ KUBEBUILDER_ASSETS ?= $(shell $(GO) tool setup-envtest use $(ENVTEST_K8S_VERSION
 # The operator image, tagged IMG_TAG.
 IMG_REGISTRY ?= ghcr.io/crochee/etcd-operator
 IMG_TAG ?= dev
+# The buildx builder `make image-release` builds and pushes on: created on its
+# first use with the docker-container driver, never made the default.
+BUILDX_BUILDER ?= etcd-operator-release
+# A buildkitd configuration file for that builder (a plain-HTTP registry, for
+# a rehearsal). BUILDX_CONFIG in the environment is buildx's own configuration
+# directory, so this one is neither taken from there nor passed to the recipe.
+BUILDX_CONFIG =
+unexport BUILDX_CONFIG
 # The kind cluster `make e2e` creates.
 KIND_CLUSTER ?= etcd-operator-e2e
 CERT_MANAGER_VERSION ?= v1.21.3
@@ -20,7 +28,7 @@ CERT_MANAGER_IMAGES = quay.io/jetstack/cert-manager-controller:$(CERT_MANAGER_VE
 LOCAL_PATH_IMAGE ?= rancher/local-path-provisioner:v0.0.28
 ETCD_LIFECYCLE_IMAGE ?= registry.k8s.io/etcd:3.7.1-0
 
-.PHONY: tools fmt vet test test-envtest scale create lint manifests envtest-assets vuln images load-images deploy undeploy-kind e2e e2e-cleanup
+.PHONY: tools fmt vet test test-envtest scale create lint manifests envtest-assets vuln images load-images image-release deploy install-manifest undeploy-kind e2e e2e-cleanup
 
 tools: ## download modules and tools
 	$(GO) mod download
@@ -94,12 +102,25 @@ load-images: ## load the operator and the cached images into the kind cluster
 	deploy/kind/load-image.sh $(IMG_REGISTRY):$(IMG_TAG) $(KIND_CLUSTER)
 	for image in $(CERT_MANAGER_IMAGES) $(LOCAL_PATH_IMAGE) $(ETCD_LIFECYCLE_IMAGE); do deploy/kind/load-image.sh $$image $(KIND_CLUSTER); done
 
-# kustomize renders the manifests with their committed tag; this puts IMG_TAG
-# there instead, so the tree stays clean.
+# The build and its output stay on stderr: the digest is the only line on stdout.
+image-release: ## build the image on BUILDX_BUILDER for linux/amd64 with SLSA provenance, push it as IMG_REGISTRY:IMG_TAG and print the digest
+	@docker buildx inspect --bootstrap $(BUILDX_BUILDER) >/dev/null 2>&1 || \
+		docker buildx create --name $(BUILDX_BUILDER) --driver docker-container$(if $(BUILDX_CONFIG), --buildkitd-config $(BUILDX_CONFIG)) >/dev/null
+	@docker buildx build --builder $(BUILDX_BUILDER) \
+		--build-arg GOPROXY=$(shell $(GO) env GOPROXY) -f deploy/build/Dockerfile \
+		--platform linux/amd64 --provenance=mode=max --push --tag $(IMG_REGISTRY):$(IMG_TAG) . 1>&2
+	@docker buildx imagetools inspect --builder $(BUILDX_BUILDER) $(IMG_REGISTRY):$(IMG_TAG) --format '{{printf "%s\n" .Manifest.Digest}}'
+
+# kustomize renders the manifests with their committed tag; this puts
+# IMG_REGISTRY and IMG_TAG there instead, so the tree stays clean. deploy,
+# install-manifest and e2e render through it, so a release ships what deploy applies.
 retag = sed -e 's|ghcr.io/crochee/etcd-operator:[A-Za-z0-9._-]*|$(IMG_REGISTRY):$(IMG_TAG)|g'
 
 deploy: ## apply the CRDs, the RBAC and the Deployment
 	kubectl kustomize config/default | $(retag) | kubectl apply --server-side --force-conflicts -f -
+
+install-manifest: ## print the install manifest with the image at IMG_REGISTRY:IMG_TAG, and nothing else
+	@kubectl kustomize config/default | $(retag)
 
 # The images `make e2e` loads so member Pods never wait on a registry.
 ETCD_E2E_IMAGES ?= registry.k8s.io/etcd:3.7.0-0 registry.k8s.io/etcd:3.7.1-0
