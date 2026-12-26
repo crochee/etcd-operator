@@ -265,8 +265,13 @@ func TestBackupScheduleIsDueEveryInterval(t *testing.T) {
 	}
 }
 
-// The pass comes back at the next due time when it is closer than its own
-// requeue: a pass ten seconds before the next backup asks for ten seconds.
+// The pass comes back at the closer of two times: its own requeue and the
+// next due time. A pass ten seconds before the next backup asks for ten
+// seconds when its own requeue is further away, and for its own requeue when
+// that is closer. The requeue of a settled pass is the distance to the slot
+// of the cluster, so it repeats every settled period: half an hour is sixty
+// periods, and a pass half an hour earlier, far from the next due time, has
+// the requeue of the pass ten seconds before it.
 func TestBackupScheduleRequeuesAtNextDue(t *testing.T) {
 	h := newHarness(t)
 	cluster, _ := h.readyCluster("east", 1)
@@ -274,15 +279,19 @@ func TestBackupScheduleRequeuesAtNextDue(t *testing.T) {
 
 	h.now = time.Now().UTC()
 	h.reconcile(cluster)
-	latest := latestScheduledCreation(t, h, cluster)
+	due := latestScheduledCreation(t, h, cluster).Add(time.Hour)
 
-	h.now = latest.Add(time.Hour).Add(-10 * time.Second)
+	h.now = due.Add(-10*time.Second - 30*time.Minute)
+	own := h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name)).RequeueAfter
+
+	h.now = due.Add(-10 * time.Second)
 	result := h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
 	if len(snapshotsOf(t, h, cluster)) != 1 {
 		t.Error("not due yet: no snapshot should be created")
 	}
-	if result.RequeueAfter != 10*time.Second {
-		t.Errorf("the pass should requeue for the next due time, want %v got %v", 10*time.Second, result.RequeueAfter)
+	if want := min(own, 10*time.Second); result.RequeueAfter != want {
+		t.Errorf("the pass should requeue for the closer of its own requeue %v and the next due time in %v, want %v got %v",
+			own, 10*time.Second, want, result.RequeueAfter)
 	}
 }
 
@@ -663,16 +672,20 @@ func TestBackupScheduleRequeuesAtEarliestMemberDue(t *testing.T) {
 		east3Old: base.Add(20 * time.Minute),
 	}}
 
-	// Ten seconds before east-0's next due time the pass asks for ten seconds,
-	// not the later due time of east-3.
+	// Ten seconds before east-0's next due time the pass asks for ten seconds
+	// and not for the later due time of east-3, unless its own requeue is
+	// closer: the requeue of a settled pass repeats every settled period, so a
+	// pass half an hour earlier, far from both due times, has that requeue.
+	h.now = base.Add(time.Hour - 10*time.Second - 30*time.Minute)
+	own := h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name)).RequeueAfter
 	h.now = base.Add(time.Hour - 10*time.Second)
 	result := h.reconcile(h.storedCluster(cluster.Namespace, cluster.Name))
 	if got := len(snapshotsOf(t, h, cluster)); got != 2 {
 		t.Errorf("no snapshot should be due yet, got %d", got)
 	}
-	if result.RequeueAfter != 10*time.Second {
-		t.Errorf("the pass should requeue at the earliest member's next due time, want %v got %v",
-			10*time.Second, result.RequeueAfter)
+	if want := min(own, 10*time.Second); result.RequeueAfter != want {
+		t.Errorf("the pass should requeue for the closer of its own requeue %v and the earliest member's next due time in %v, want %v got %v",
+			own, 10*time.Second, want, result.RequeueAfter)
 	}
 }
 
