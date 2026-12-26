@@ -18,7 +18,7 @@ import (
 
 func TestConvergeFindsObjectsOutsideTheCache(t *testing.T) {
 	ctx := context.Background()
-	real, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
+	real, err := client.NewWithWatch(controlPlane(t), client.Options{Scheme: etcdScheme})
 	if err != nil {
 		t.Fatalf("creating the client: %v", err)
 	}

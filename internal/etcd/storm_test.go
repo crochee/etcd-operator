@@ -144,7 +144,7 @@ type pendingPod struct {
 // the way the two do, and returns when ctx is done and nothing of it is
 // left running.
 func (s *storm) run(ctx context.Context) error {
-	informers, err := cache.New(testCfg, cache.Options{
+	informers, err := cache.New(controlPlane(s.t), cache.Options{
 		Scheme:            etcdScheme,
 		DefaultNamespaces: map[string]cache.Config{s.namespace: {}},
 	})

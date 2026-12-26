@@ -3,12 +3,14 @@ package etcd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -49,9 +51,13 @@ var etcdScheme = func() *runtime.Scheme {
 
 // One management control plane serves the whole package: installing the CRDs
 // is the expensive part of envtest, and every test works on objects named
-// after itself.
+// after itself. It starts at its first use: a test that reads no API object
+// never starts one.
 var testEnv *envtest.Environment
 var testCfg *rest.Config
+
+var controlPlaneOnce sync.Once
+var controlPlaneErr error
 
 // guardEnv names the variable that tells a copy of this binary it is the
 // guard of the control plane, and what it guards; guard is the one this
@@ -64,35 +70,50 @@ func TestMain(m *testing.M) {
 	// A copy of this binary that guards the control plane of the process
 	// that started it ends here.
 	testguard.Run(guardEnv)
-	if _, set := os.LookupEnv("KUBEBUILDER_ASSETS"); !set {
-		fmt.Fprintln(os.Stderr, "KUBEBUILDER_ASSETS is not set; run `make test` or `make test-envtest`")
-		os.Exit(1)
-	}
 	logf.SetLogger(zap.New(zap.WriteTo(os.Stderr), zap.UseDevMode(true)))
-
-	testEnv = &envtest.Environment{
-		CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
-		ErrorIfCRDPathMissing: true,
-		CRDs:                  certManagerCRDs(),
-	}
-	var err error
-	if testCfg, err = testEnv.Start(); err != nil {
-		fmt.Fprintf(os.Stderr, "unable to start the envtest control plane: %v\n", err)
-		os.Exit(1)
-	}
-	// The guard kills the API server and etcd should this process die
-	// without stopping them: see testguard. It lives as long as this
-	// process, which keeps a reference to it.
-	if guard, err = testguard.Arm(guardEnv); err != nil {
-		fmt.Fprintf(os.Stderr, "the envtest control plane has no guard: %v\n", err)
-	}
-
 	code := m.Run()
-	if err := testEnv.Stop(); err != nil {
-		fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
-		os.Exit(1)
+	if testEnv != nil {
+		if err := testEnv.Stop(); err != nil {
+			fmt.Fprintf(os.Stderr, "unable to stop the envtest control plane: %v\n", err)
+			code = 1
+		}
 	}
 	os.Exit(code)
+}
+
+// controlPlane starts the one management control plane of the package at its
+// first use and returns its configuration: a test that reads no API object
+// never starts it and needs no KUBEBUILDER_ASSETS. It needs the binaries of
+// the envtest assets.
+func controlPlane(t *testing.T) *rest.Config {
+	t.Helper()
+	controlPlaneOnce.Do(func() {
+		if _, set := os.LookupEnv("KUBEBUILDER_ASSETS"); !set {
+			controlPlaneErr = errors.New("KUBEBUILDER_ASSETS is not set; run `make test` or `make test-envtest`")
+			return
+		}
+		testEnv = &envtest.Environment{
+			CRDDirectoryPaths:     []string{filepath.Join("..", "..", "config", "crd", "bases")},
+			ErrorIfCRDPathMissing: true,
+			CRDs:                  certManagerCRDs(),
+		}
+		cfg, err := testEnv.Start()
+		if err != nil {
+			controlPlaneErr = fmt.Errorf("unable to start the envtest control plane: %w", err)
+			return
+		}
+		testCfg = cfg
+		// The guard kills the API server and etcd should this process die
+		// without stopping them: see testguard. It lives as long as this
+		// process, which keeps a reference to it.
+		if guard, controlPlaneErr = testguard.Arm(guardEnv); controlPlaneErr != nil {
+			controlPlaneErr = fmt.Errorf("the envtest control plane has no guard: %w", controlPlaneErr)
+		}
+	})
+	if controlPlaneErr != nil {
+		t.Fatal(controlPlaneErr)
+	}
+	return testCfg
 }
 
 // certManagerCRDs returns the CRDs of cert-manager that the operator writes
@@ -208,7 +229,7 @@ func newClient(t *testing.T, counter *writeCounter) client.Client {
 // clusterLabelIndexAsLabel.
 func newDirectClient(t *testing.T, funcs interceptor.Funcs) client.WithWatch {
 	t.Helper()
-	c, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
+	c, err := client.NewWithWatch(controlPlane(t), client.Options{Scheme: etcdScheme})
 	if err != nil {
 		t.Fatalf("creating client: %v", err)
 	}

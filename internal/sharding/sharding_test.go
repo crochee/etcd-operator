@@ -121,7 +121,7 @@ type replica struct {
 
 func startReplica(t *testing.T, cfg Config) *replica {
 	t.Helper()
-	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{Metrics: metricsserver.Options{BindAddress: "0"}})
+	mgr, err := ctrl.NewManager(controlPlane(t), ctrl.Options{Metrics: metricsserver.Options{BindAddress: "0"}})
 	if err != nil {
 		t.Fatalf("creating the manager of %s: %v", cfg.PodName, err)
 	}

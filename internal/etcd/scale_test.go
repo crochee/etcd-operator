@@ -96,7 +96,7 @@ func TestScaleSteadyState(t *testing.T) {
 	// may have made their first passes by the time the manager's informers
 	// are synced.
 	started := readReconcileCounts(t)
-	startManagerWithCache(t, requests.wrap(testCfg), fleetCacheOptions(t, f.namespace), func(mgr ctrl.Manager) error {
+	startManagerWithCache(t, requests.wrap(controlPlane(t)), fleetCacheOptions(t, f.namespace), func(mgr ctrl.Manager) error {
 		if err := mgr.Add(pool); err != nil {
 			return fmt.Errorf("registering the protocol client pool: %w", err)
 		}

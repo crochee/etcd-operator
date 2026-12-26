@@ -297,7 +297,7 @@ func TestAMemberWaitingForItsCertificatesIsWokenByTheSecret(t *testing.T) {
 func startWatches(t *testing.T, namespace string) {
 	t.Helper()
 	protocol := newFakeProtocol()
-	startManagerWithCache(t, testCfg, fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+	startManagerWithCache(t, controlPlane(t), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
 		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: protocol.dial,
 			Recorder: events.NewFakeRecorder(128), SnapshotAgentImage: testSnapshotAgentImage})
 	})

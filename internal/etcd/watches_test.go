@@ -56,7 +56,7 @@ func TestAMemberAUserCreatedEnqueuesItsCluster(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := newClient(t, nil)
 	namespace := newNamespace(t, c)
-	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{
+	mgr, err := ctrl.NewManager(controlPlane(t), ctrl.Options{
 		Scheme:  etcdScheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 		// The control plane is shared with every other test of the package:

@@ -143,7 +143,7 @@ func (b *readBarrier) requireReached(t *testing.T) {
 // cache is synced.
 func startManager(t *testing.T, namespace string, register func(ctrl.Manager) error) {
 	t.Helper()
-	startManagerWithCache(t, testCfg, cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}, register)
+	startManagerWithCache(t, controlPlane(t), cache.Options{DefaultNamespaces: map[string]cache.Config{namespace: {}}}, register)
 }
 
 // The member controller reconciles as many EtcdMembers at once as

@@ -90,7 +90,7 @@ func TestCreateStorm(t *testing.T) {
 		workers = defaultMaxConcurrentReconciles
 	}
 	before := readCounters(t, requests)
-	startManagerWithCache(t, requests.wrap(testCfg), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+	startManagerWithCache(t, requests.wrap(controlPlane(t)), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
 		if err := mgr.Add(pool); err != nil {
 			return fmt.Errorf("registering the protocol client pool: %w", err)
 		}

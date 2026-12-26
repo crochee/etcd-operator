@@ -362,7 +362,7 @@ func TestEtcdClusterColumnsAsKubectlPrintsThem(t *testing.T) {
 	}
 
 	// kubectl get etcdclusters asks the API server for a Table of the list.
-	clientset, err := kubernetes.NewForConfig(testCfg)
+	clientset, err := kubernetes.NewForConfig(controlPlane(t))
 	if err != nil {
 		t.Fatalf("creating a clientset: %v", err)
 	}
@@ -441,7 +441,7 @@ func TestEtcdMemberNamesItsClusterByItsLabel(t *testing.T) {
 // prints for the namespaced list of the kind, Name left out.
 func columnsOf(t *testing.T, namespace, resource, name string) []any {
 	t.Helper()
-	clientset, err := kubernetes.NewForConfig(testCfg)
+	clientset, err := kubernetes.NewForConfig(controlPlane(t))
 	if err != nil {
 		t.Fatalf("creating a clientset: %v", err)
 	}

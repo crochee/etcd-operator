@@ -544,7 +544,7 @@ type handoffWorld struct {
 // envtest does not run until ctx is done, and returns once informers watch
 // what they act on.
 func (w *handoffWorld) run(ctx context.Context) {
-	informers, err := cache.New(testCfg, cache.Options{
+	informers, err := cache.New(controlPlane(w.t), cache.Options{
 		Scheme:            etcdScheme,
 		DefaultNamespaces: map[string]cache.Config{w.namespace: {}},
 	})
@@ -685,7 +685,7 @@ func (c *handoffCollector) release(ctx context.Context, object client.Object, na
 func (w *handoffWorld) startManager(t *testing.T, name string) *handoffManager {
 	t.Helper()
 	m := &handoffManager{name: name}
-	startManagerWithCache(t, testCfg, fleetCacheOptions(t, w.namespace), func(mgr ctrl.Manager) error {
+	startManagerWithCache(t, controlPlane(t), fleetCacheOptions(t, w.namespace), func(mgr ctrl.Manager) error {
 		return SetupWithManager(mgr, Options{
 			Client: mgr.GetClient(), Scheme: etcdScheme, Dial: w.dialFor(name, &m.dials),
 			SnapshotAgentImage: testSnapshotAgentImage,

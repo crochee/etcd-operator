@@ -39,7 +39,7 @@ func TestTheClientOfAManagerListsMembersAndPodsByTheirClusterLabel(t *testing.T)
 	// The passes are counted from before the manager starts: a controller may
 	// have made its first pass by the time its informers are synced.
 	started := readReconcileCounts(t)
-	mgr := startManagerWithCache(t, testCfg, fleetCacheOptions(t, f.namespace), func(mgr ctrl.Manager) error {
+	mgr := startManagerWithCache(t, controlPlane(t), fleetCacheOptions(t, f.namespace), func(mgr ctrl.Manager) error {
 		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: f.dial})
 	})
 	// The controllers come up with the manager over the fleet. Their first

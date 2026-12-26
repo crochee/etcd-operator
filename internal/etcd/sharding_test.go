@@ -77,7 +77,7 @@ func TestNothingIsReconciledBeforeTheRingWasComputed(t *testing.T) {
 	}
 
 	// The sharding of a manager that never started: no ring was computed.
-	mgr, err := ctrl.NewManager(testCfg, ctrl.Options{Metrics: metricsserver.Options{BindAddress: "0"}})
+	mgr, err := ctrl.NewManager(controlPlane(t), ctrl.Options{Metrics: metricsserver.Options{BindAddress: "0"}})
 	if err != nil {
 		t.Fatalf("creating the manager: %v", err)
 	}
@@ -1069,7 +1069,7 @@ func TestAReplicaStartsOverTheObjectsThatWereThereBeforeItsRing(t *testing.T) {
 	// storm's stand-in issues them and nothing else is asked of it.
 	runWorld(t, newStorm(t, c, f.namespace, 0, 0))
 
-	lone := startReplicaOn(t, delayingLeaseWrites(testCfg, 5*time.Second), f.namespace,
+	lone := startReplicaOn(t, delayingLeaseWrites(controlPlane(t), 5*time.Second), f.namespace,
 		sharding.Config{PodName: "etcd-operator-lone", LeaseNamespace: leaseNamespace, LeasePrefix: "shard-"},
 		f.dial, nil, "etcd-operator-lone")
 	awaitDisarmed(t, f.byName["c0"].protocol)
@@ -1207,7 +1207,7 @@ type replica struct {
 // named, when any is.
 func startReplica(t *testing.T, namespace string, cfg sharding.Config, dial DialFunc, members ...string) *replica {
 	t.Helper()
-	return startReplicaOn(t, testCfg, namespace, cfg, dial, nil, members...)
+	return startReplicaOn(t, controlPlane(t), namespace, cfg, dial, nil, members...)
 }
 
 // startReplicaWith runs one replica as startReplica does, with tune changing
@@ -1215,7 +1215,7 @@ func startReplica(t *testing.T, namespace string, cfg sharding.Config, dial Dial
 func startReplicaWith(t *testing.T, namespace string, cfg sharding.Config, dial DialFunc, tune func(*Options),
 	members ...string) *replica {
 	t.Helper()
-	return startReplicaOn(t, testCfg, namespace, cfg, dial, tune, members...)
+	return startReplicaOn(t, controlPlane(t), namespace, cfg, dial, tune, members...)
 }
 
 // startReplicaOn runs one replica as startReplicaWith does, its manager

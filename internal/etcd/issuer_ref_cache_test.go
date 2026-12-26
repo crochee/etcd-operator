@@ -129,7 +129,7 @@ func TestAClusterSigningWithAnIssuerOfItsUserConvergesFromTheCache(t *testing.T)
 	}
 	// What the manager asks the API server, seen at its transport.
 	requests := &requestCounter{}
-	startManagerWithCache(t, requests.wrap(testCfg), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
+	startManagerWithCache(t, requests.wrap(controlPlane(t)), fleetCacheOptions(t, namespace), func(mgr ctrl.Manager) error {
 		return SetupWithManager(mgr, Options{Client: mgr.GetClient(), Dial: protocol.dial, SettledRequeue: period,
 			Recorder: events.NewFakeRecorder(128), SnapshotAgentImage: testSnapshotAgentImage})
 	})

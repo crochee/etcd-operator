@@ -70,7 +70,7 @@ func TestAMemberSecretMissingFromTheScopedCacheIsConfirmedOnceTheCertificateIsIs
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			real, err := client.NewWithWatch(testCfg, client.Options{Scheme: etcdScheme})
+			real, err := client.NewWithWatch(controlPlane(t), client.Options{Scheme: etcdScheme})
 			if err != nil {
 				t.Fatalf("creating the client: %v", err)
 			}
