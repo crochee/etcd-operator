@@ -61,9 +61,10 @@ const (
 	// waits between two passes: the wait doubles with every unreachable pass
 	// in a row and stops there.
 	unreachableRequeueMax = 2 * time.Minute
-	// defaultSettledRequeue is how long a settled cluster waits for its next
-	// pass when Options.SettledRequeue is left out: the pace the NOSPACE and
-	// CORRUPT alarms are probed at too, etcd having no alarm push.
+	// defaultSettledRequeue is the default period a settled cluster comes
+	// back in when Options.SettledRequeue is left out, each at the slot of
+	// its name: the pace the NOSPACE and CORRUPT alarms are probed at too,
+	// etcd having no alarm push.
 	defaultSettledRequeue = 30 * time.Second
 	// retryDelay comes back after a failure nothing the operator does fixes.
 	retryDelay = time.Minute
@@ -158,7 +159,8 @@ type Options struct {
 	Recorder events.EventRecorder
 	// Dial opens the etcd protocol of a cluster as the Identity.
 	Dial DialFunc
-	// Now is the clock condition times count on; nil takes time.Now.
+	// Now is the clock condition times count on and settled slots are placed
+	// at; nil takes time.Now.
 	Now func() time.Time
 	// MemberReadyTimeout is how long a member may stay unanswered before its
 	// Pod is recreated. Zero takes defaultMemberReadyTimeout.
@@ -183,10 +185,12 @@ type Options struct {
 	// next pass carries on from there. Zero takes the default,
 	// defaultReconciliationTimeout.
 	ReconciliationTimeout time.Duration
-	// SettledRequeue is how long a pass that found nothing to do comes back:
-	// a Ready cluster, one scaled to zero, one being deleted that another
-	// finalizer holds, and a member whose Pod template cannot be rendered. It
-	// is also the pace certificate renewals and Client CA Secrets are noticed
+	// SettledRequeue is the period a settled object's passes come back in: a
+	// Ready cluster, one scaled to zero, one being deleted that another
+	// finalizer holds, and a member whose Pod template cannot be rendered.
+	// Each comes back at the slot of its name in that period, so a fleet
+	// spreads over it and an object keeps its slot across restarts. It is
+	// also the pace certificate renewals and Client CA Secrets are noticed
 	// at. Zero takes the default, defaultSettledRequeue.
 	SettledRequeue time.Duration
 	// FormingProtocolTimeout is how long a pass over a cluster etcd has never
@@ -418,7 +422,7 @@ func (r *EtcdClusterReconciler) releaseOrphanMembers(ctx context.Context, key cl
 func (r *EtcdClusterReconciler) reconcileDeletion(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
 	members []*etcdv1alpha1.EtcdMember) (ctrl.Result, error) {
 	if len(cluster.Finalizers) > 1 {
-		return ctrl.Result{RequeueAfter: r.settledRequeue()}, nil
+		return ctrl.Result{RequeueAfter: r.settledWaitFor(cluster.Namespace, cluster.Name)}, nil
 	}
 	if !slices.Contains(cluster.Finalizers, etcdv1alpha1.EtcdClusterFinalizer) {
 		return ctrl.Result{}, nil
@@ -544,8 +548,8 @@ func (s stage) passed() bool {
 
 // ownRequeue reports whether the Stage carries a wait of its own rather than
 // the default memberRequeue an unreachable pass backs off from: a settled or
-// scaled-to-zero cluster waits the settled requeue, and a failure a user
-// fixes waits retryDelay.
+// scaled-to-zero cluster waits its slot in the settled requeue, and a failure
+// a user fixes waits retryDelay.
 func (s stage) ownRequeue() bool {
 	switch s.kind {
 	case stageFailed, stageReady, stageScaledToZero:
@@ -575,11 +579,11 @@ func failed(reason, format string, args ...any) stage {
 		fmt.Sprintf(format, args...), retryDelay)
 }
 
-// readyStage is a settled pass: the cluster is Ready and comes back after the
-// settled requeue.
-func (r *EtcdClusterReconciler) readyStage(format string, args ...any) stage {
+// readyStage is a settled pass: the cluster is Ready and comes back at its
+// slot in the settled requeue.
+func (r *EtcdClusterReconciler) readyStage(cluster *etcdv1alpha1.EtcdCluster, format string, args ...any) stage {
 	return newStage(stageReady, etcdv1alpha1.EtcdClusterPhaseReady, etcdv1alpha1.ReasonEtcdMembersReady,
-		fmt.Sprintf(format, args...), r.settledRequeue())
+		fmt.Sprintf(format, args...), r.settledWaitFor(cluster.Namespace, cluster.Name))
 }
 
 // stopped reports a pass that ended over an error of the cluster's objects:
@@ -708,10 +712,7 @@ func preserveConditionTransitionTimes(desired []metav1.Condition, stored []metav
 }
 
 func (r *EtcdClusterReconciler) now() time.Time {
-	if r.Now != nil {
-		return r.Now().UTC()
-	}
-	return time.Now().UTC()
+	return r.clock()
 }
 
 func (r *EtcdClusterReconciler) memberReadyTimeout() time.Duration {

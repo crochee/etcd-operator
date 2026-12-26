@@ -445,8 +445,11 @@ func TestOneReplicaReconcilesACluster(t *testing.T) {
 		// the ring that sent the others home.
 		owning := second.options
 		owning.shard = first.shard
-		if result, err := (&EtcdClusterReconciler{Options: owning}).Reconcile(ctx, request(held)); err != nil || result.RequeueAfter != defaultSettledRequeue {
-			t.Errorf("the pass over the held EtcdCluster with its replica's ring should come back after %v, got %+v, %v", defaultSettledRequeue, result, err)
+		now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		owning.Now = func() time.Time { return now }
+		want := settledWait(namespace+"/"+held, defaultSettledRequeue, now)
+		if result, err := (&EtcdClusterReconciler{Options: owning}).Reconcile(ctx, request(held)); err != nil || result.RequeueAfter != want {
+			t.Errorf("the pass over the held EtcdCluster with its replica's ring should come back at its slot %v, got %+v, %v", want, result, err)
 		}
 		if result, err := (&EtcdSnapshotReconciler{Options: owning}).Reconcile(ctx, request(unfinished)); err != nil || result.RequeueAfter != memberRequeue {
 			t.Errorf("the pass over the running EtcdSnapshot with its replica's ring should come back after %v, got %+v, %v", memberRequeue, result, err)

@@ -114,10 +114,12 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 		},
 		Spec: etcdv1alpha1.EtcdMemberSpec{PodTemplate: bad},
 	}
+	now := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	c := fake.NewClientBuilder().WithScheme(etcdScheme).WithObjects(cluster, member).Build()
 	recorder := events.NewFakeRecorder(8)
 	r := &EtcdMemberReconciler{Options: Options{
 		Client: c, PKI: c, Scheme: etcdScheme, Recorder: recorder,
+		Now:                func() time.Time { return now },
 		MemberReadyTimeout: 5 * time.Minute, MaxRecreates: 3,
 	}}
 
@@ -125,8 +127,9 @@ func TestMemberControllerReportsInvalidTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("an invalid template should not be a transient error: %v", err)
 	}
-	if result.RequeueAfter != defaultSettledRequeue {
-		t.Errorf("an invalid template should requeue after %v, got %v", defaultSettledRequeue, result.RequeueAfter)
+	want := settledWait(member.Namespace+"/"+member.Name, defaultSettledRequeue, now)
+	if result.RequeueAfter != want {
+		t.Errorf("an invalid template should requeue at its slot %v, got %v", want, result.RequeueAfter)
 	}
 	select {
 	case event := <-recorder.Events:
