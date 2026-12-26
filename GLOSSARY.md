@@ -165,7 +165,7 @@ _Avoid_: rung, phase（与 Member Phase、集群 phase 撞名）
 _Avoid_: outcome, result, decision
 
 **Settled requeue**:
-一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期被看到的最长期限（Client CA Secret 的变化最晚两个稳态周期被看到，见 **Client CA Secret**）；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。自建 CA 的稳态 pass 不请求 API server、不写任何对象，带 `spec.ca.issuerRef` 的集群每轮为用户的 Issuer 与它的 CA Secret 付 3 个 GET（`make scale` 实测，全部自建 CA：300 集群 × 3 成员平均 2.53 毫秒、RSS 169 MiB，1000 集群平均 2.56 毫秒、RSS 396 MiB、约 0.16 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
+一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期被看到的最长期限（Client CA Secret 的变化最晚两个稳态周期被看到，见 **Client CA Secret**）；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走，且按对象名落在周期内的一个槽位：`slot = FNV-1a 64(namespace/name) mod period`，`wait = (slot − now mod period) mod period`（为 0 取整个周期），所以一起创建或重启后的 fleet 在一个周期内自然摊开、同一对象总是同一槽位，告警延迟上界仍是一个周期；等 etcd 或等变更的 5 秒重排队不是它。自建 CA 的稳态 pass 不请求 API server、不写任何对象，带 `spec.ca.issuerRef` 的集群每轮为用户的 Issuer 与它的 CA Secret 付 3 个 GET（`make scale` 实测，全部自建 CA：300 集群 × 3 成员平均 2.53 毫秒、RSS 169 MiB，1000 集群平均 2.56 毫秒、RSS 396 MiB、约 0.16 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
 _Avoid_: poll interval, reconcile interval, idle period（泛称时）
 
 **Forming wait**:
