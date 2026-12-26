@@ -3,6 +3,7 @@ package testguard
 import (
 	"context"
 	"encoding/json"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,6 +13,20 @@ import (
 
 	"k8s.io/apimachinery/pkg/util/wait"
 )
+
+// standInEnv marks a copy of this test binary started under the name of a
+// process of the control plane: it does nothing until the test that started
+// it kills it. A system `sleep` under that name is refused by the uutils
+// coreutils, which runs under its own name only.
+const standInEnv = "TESTGUARD_STAND_IN"
+
+func TestMain(m *testing.M) {
+	if os.Getenv(standInEnv) != "" {
+		time.Sleep(math.MaxInt64)
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
 
 // The rules of the guard, on processes of the test itself: it kills exactly
 // the processes it was told of, only while each still runs the command it was
@@ -82,14 +97,15 @@ func TestTheGuardActsWhenItsStandardInputEnds(t *testing.T) {
 
 // TestTheGuardIsToldOfTheAPIServerAndEtcdAmongTheChildren is what the guard
 // is told of: the children of this process that run the API server or the
-// etcd of the assets, and nothing else this process started.
+// etcd of the assets, and nothing else this process started. The etcd of the
+// assets is this test binary under the name etcd.
 func TestTheGuardIsToldOfTheAPIServerAndEtcdAmongTheChildren(t *testing.T) {
-	sleep, err := exec.LookPath("sleep")
+	self, err := os.Executable()
 	if err != nil {
-		t.Skipf("no sleep to stand in for a process of the control plane: %v", err)
+		t.Fatalf("finding this test binary: %v", err)
 	}
 	etcd := filepath.Join(t.TempDir(), "etcd")
-	if err := os.Symlink(sleep, etcd); err != nil {
+	if err := os.Symlink(self, etcd); err != nil {
 		t.Skipf("no symlink to stand in for the etcd of the assets: %v", err)
 	}
 	standingIn := startProcess(t, etcd, "300")
@@ -152,10 +168,12 @@ func startSleeper(t *testing.T, seconds string) *sleeper {
 }
 
 // startProcess starts name with args and returns it; the test kills it when
-// it ends.
+// it ends. Every process it starts carries standInEnv, so one that is this
+// test binary under another name waits instead of running the tests.
 func startProcess(t *testing.T, name string, args ...string) *sleeper {
 	t.Helper()
 	cmd := exec.Command(name, args...)
+	cmd.Env = append(os.Environ(), standInEnv+"=1")
 	if err := cmd.Start(); err != nil {
 		t.Skipf("cannot start %s to stand in for a process of the control plane: %v", name, err)
 	}
