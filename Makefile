@@ -145,7 +145,9 @@ e2e: ## the etcd operator e2e on kind: real etcd, cert-manager, storage, scale u
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply --server-side --force-conflicts -f config/crd/bases
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl kustomize config/default | $(retag) | KUBECONFIG=$(E2E_KUBECONFIG) kubectl apply --server-side --force-conflicts -f -
 	KUBECONFIG=$(E2E_KUBECONFIG) kubectl -n etcd-operator-system rollout status deployment/etcd-operator --timeout=180s
-	KUBECONFIG=$(E2E_KUBECONFIG) KUBEBUILDER_ASSETS= $(GO) test -tags e2e ./test/e2e/ -v -count=1 -timeout 40m
+	# An hour: a four-core runner runs the suite several times slower than a
+	# workstation, and the e2e job of CI waits for this run.
+	KUBECONFIG=$(E2E_KUBECONFIG) KUBEBUILDER_ASSETS= $(GO) test -tags e2e ./test/e2e/ -v -count=1 -timeout 60m
 
 e2e-cleanup: ## delete the kind cluster an e2e left behind
 	-KUBECONFIG=$(E2E_KUBECONFIG) kind delete cluster --name $(KIND_CLUSTER)

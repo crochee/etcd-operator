@@ -51,6 +51,7 @@ func TestEtcdClusterLifecycleOnKind(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
 	}
+	deleteOnCleanup(t, c, cluster)
 	waitReady(t, c, cluster, 3, "3.7.0-0", 8*time.Minute)
 
 	// The user-facing facts of status are set.
@@ -308,6 +309,7 @@ func TestScaleToZeroRetainsAndResumesDataOnKind(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
 	}
+	deleteOnCleanup(t, c, cluster)
 	waitReady(t, c, cluster, 3, "3.7.0-0", 8*time.Minute)
 
 	before := &etcdv1alpha1.EtcdCluster{}
@@ -454,6 +456,7 @@ func TestScaleToZeroRefusesMissingRetainedDataUntilAcceptedOnKind(t *testing.T) 
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
 	}
+	deleteOnCleanup(t, c, cluster)
 	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
 	before := &etcdv1alpha1.EtcdCluster{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(cluster), before); err != nil {
@@ -595,6 +598,7 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
 	}
+	deleteOnCleanup(t, c, cluster)
 	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
 
 	member := &etcdv1alpha1.EtcdMember{
@@ -604,6 +608,7 @@ func TestAMemberAUserCreatedWithTheClusterLabelJoinsOnKind(t *testing.T) {
 	if err := c.Create(ctx, member); err != nil {
 		t.Fatalf("creating the EtcdMember by hand: %v", err)
 	}
+	deleteOnCleanup(t, c, member)
 
 	wantEndpoint := "https://manual-9.manual." + namespace + ".svc:2379"
 	deadline := time.Now().Add(10 * time.Minute)
@@ -664,6 +669,7 @@ func TestEtcdSnapshotToPVCSucceedsAndKeepsDataOnDeletion(t *testing.T) {
 	if err := c.Create(ctx, cluster); err != nil {
 		t.Fatalf("creating the EtcdCluster: %v", err)
 	}
+	deleteOnCleanup(t, c, cluster)
 	waitReady(t, c, cluster, 1, "3.7.0-0", 8*time.Minute)
 
 	snapName := "backup-snap"
@@ -1075,6 +1081,18 @@ func etcdArgsOf(pod *corev1.Pod) []string {
 	return nil
 }
 
+// deleteOnCleanup deletes the object when the test ends, however it ends: a
+// test that fails halfway would otherwise leave its members running, and
+// their Pods take CPU from the tests after it.
+func deleteOnCleanup(t *testing.T, c client.Client, obj client.Object) {
+	t.Helper()
+	t.Cleanup(func() {
+		if err := c.Delete(context.Background(), obj); err != nil && !apierrors.IsNotFound(err) {
+			t.Errorf("deleting %T %s: %v", obj, obj.GetName(), err)
+		}
+	})
+}
+
 // e2eClusterSpec is the spec of the clusters of the e2e: the etcd image
 // repository and version, the data claim template and a Pod template with
 // the etcd container the operator overlays.
@@ -1090,9 +1108,16 @@ func e2eClusterSpec(version string, replicas int32) etcdv1alpha1.EtcdClusterSpec
 				},
 			},
 		}},
+		// The limit caps what a member may use; the request is what the
+		// scheduler reserves for it. A limit alone makes Kubernetes reserve
+		// the same amount, and a four-core CI runner cannot fit three members
+		// of a CPU each next to its system Pods and the operator.
 		PodTemplate: &corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{
-			Name:      "etcd",
-			Resources: corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")}},
+			Name: "etcd",
+			Resources: corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m")},
+				Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1")},
+			},
 		}}}},
 	}
 }
