@@ -82,45 +82,45 @@ func (p *pass) answeredOnTemplate(ctx context.Context, member *etcdv1alpha1.Etcd
 // does not answer holds, so the hand-over happens here instead. It reports
 // false when the member carries the template the cluster asks for and its Pod
 // is built from it: there is nothing to roll.
-func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, stage, error) {
+func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMember) (stage, error) {
 	if !isManualMember(member) {
 		if apiequality.Semantic.DeepEqual(member.Spec.PodTemplate, p.template) {
-			return false, stage{}, nil
+			return stage{}, nil
 		}
 		if !memberVersion(p.cluster, member, p.template).compatible {
-			return false, stage{}, nil
+			return stage{}, nil
 		}
 		if err := p.patchMemberTemplate(ctx, member, p.template); err != nil {
-			return true, stage{}, err
+			return stage{}, err
 		}
 		state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 		if err != nil {
-			return true, stage{}, err
+			return stage{}, err
 		}
 		if pod := p.pods[member.Name]; pod != nil && pod.DeletionTimestamp.IsZero() &&
 			!podBuiltFrom(pod, state.PodHash) {
 			if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
-				return true, stage{}, err
+				return stage{}, err
 			}
 		}
-		return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
+		return progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
 			"%s has not come up on the Pod template it was given; it takes the template the cluster renders now", member.Name), nil
 	}
 	// A manual member keeps the template its user gave it: when the user
 	// changed it, its Pod is restarted on that template.
 	state, err := p.podStateOf(ctx, member, member.Spec.PodTemplate)
 	if err != nil {
-		return true, stage{}, err
+		return stage{}, err
 	}
 	pod := p.pods[member.Name]
 	if pod == nil || !pod.DeletionTimestamp.IsZero() ||
 		podBuiltFrom(pod, state.PodHash) {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	if err := p.requestRestart(ctx, member, state.PodHash); err != nil {
-		return true, stage{}, err
+		return stage{}, err
 	}
-	return true, progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
+	return progressing(etcdv1alpha1.ReasonEtcdMemberRolling,
 		"%s has not come up on the Pod template it was given; its Pod is restarted on the template it has now", member.Name), nil
 }
 
@@ -131,23 +131,20 @@ func (p *pass) rollNeverReady(ctx context.Context, member *etcdv1alpha1.EtcdMemb
 // Pod to run has an issued Secret the scoped cache does not hold confirmed
 // first: a Secret in the way is the real reason it never came up, and no
 // wait, and no roll, speaks for it.
-func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, stage, error) {
+func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.EtcdMember) (stage, error) {
 	if !p.hasPodToRun(member) {
-		s, err := p.r.confirmMemberSecrets(ctx, p.cluster, member)
-		if err != nil {
-			return true, stage{}, err
-		}
-		if s != nil {
-			return true, *s, nil
+		s, err := stepOutcome(p.r.confirmMemberSecrets(ctx, p.cluster, member))
+		if err != nil || !s.passed() {
+			return s, err
 		}
 	}
-	if done, s, err := p.rollNeverReady(ctx, member); done || err != nil {
-		return done, s, err
+	if s, err := stepOutcome(p.rollNeverReady(ctx, member)); err != nil || !s.passed() {
+		return s, err
 	}
 	if p.now.Sub(unreadySince(member, p.now)) < p.r.memberReadyTimeout() {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
-	return true, failed(etcdv1alpha1.ReasonEtcdMemberNeverReady,
+	return failed(etcdv1alpha1.ReasonEtcdMemberNeverReady,
 		"%s has not been Ready once on the Pod template it was given; it is neither recreated nor replaced", member.Name), nil
 }
 
@@ -155,14 +152,14 @@ func (p *pass) neverReadyMemberCheck(ctx context.Context, member *etcdv1alpha1.E
 // not answer or lists nothing yet: past the ready timeout a member that never
 // answered on its current template reports MemberNeverReady instead of being
 // left forming or unavailable forever.
-func (p *pass) neverReadyWithoutLiveEtcd(ctx context.Context) (bool, stage, error) {
+func (p *pass) neverReadyWithoutLiveEtcd(ctx context.Context) (stage, error) {
 	for _, member := range p.membership.active() {
 		if !neverReadyOnTemplate(p.cluster, member) {
 			continue
 		}
-		if done, s, err := p.neverReadyMemberCheck(ctx, member); done || err != nil {
-			return done, s, err
+		if s, err := stepOutcome(p.neverReadyMemberCheck(ctx, member)); err != nil || !s.passed() {
+			return s, err
 		}
 	}
-	return false, stage{}, nil
+	return stage{}, nil
 }

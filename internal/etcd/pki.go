@@ -99,7 +99,7 @@ func (r *EtcdClusterReconciler) deletePodTemplateConfigMap(ctx context.Context, 
 // the way. The peer and server certificates are the members' own: their
 // Secrets are confirmed by confirmMemberSecrets.
 func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage) {
+	status *etcdv1alpha1.EtcdClusterStatus, rotating bool) (map[string]*corev1.Secret, stage, error) {
 	issuerName := cluster.Name + caSuffix
 	if cluster.Spec.CA != nil && cluster.Spec.CA.IssuerRef != nil {
 		issuerName = cluster.Spec.CA.IssuerRef.Name
@@ -110,9 +110,9 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		switch {
 		case apierrors.IsNotFound(err):
 			return nil, failed(etcdv1alpha1.ReasonEtcdIssuerMissing, "Issuer %s does not exist in namespace %s; create it, or leave spec.ca.issuerRef out to have the operator build a CA",
-				issuerName, cluster.Namespace)
+				issuerName, cluster.Namespace), nil
 		case err != nil:
-			return nil, stage{err: fmt.Errorf("reading the Issuer %s/%s: %w", cluster.Namespace, issuerName, err)}
+			return nil, stage{}, fmt.Errorf("reading the Issuer %s/%s: %w", cluster.Namespace, issuerName, err)
 		}
 	}
 	if status.CA == nil {
@@ -121,7 +121,7 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 	status.CA.IssuerRef = etcdv1alpha1.EtcdIssuerRef{Name: issuerName}
 	certificates, err := CertificatesForRotation(cluster, r.Scheme, rotating)
 	if err != nil {
-		return nil, stage{err: &permanentError{err: err}}
+		return nil, stage{}, &permanentError{err: err}
 	}
 	names := make([]string, 0, len(certificates))
 	issued := make(map[string]bool, len(certificates))
@@ -130,13 +130,13 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 		err := r.PKI.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: certificate.Name}, stored)
 		switch {
 		case apierrors.IsNotFound(err):
-			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "Certificate %s is not there yet", certificate.Name)
+			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "Certificate %s is not there yet", certificate.Name), nil
 		case err != nil:
-			return nil, stage{err: fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)}
+			return nil, stage{}, fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, certificate.Name, err)
 		}
 		state, message := certstate.StateOf(stored)
 		if state == certstate.Failed {
-			return nil, failed(etcdv1alpha1.ReasonEtcdCertificatesFailed, "cert-manager failed to issue Certificate %s: %s", certificate.Name, message)
+			return nil, failed(etcdv1alpha1.ReasonEtcdCertificatesFailed, "cert-manager failed to issue Certificate %s: %s", certificate.Name, message), nil
 		}
 		issued[certificate.Name] = state == certstate.Issued
 		if certificate.Name != cluster.Name+caSuffix {
@@ -153,24 +153,23 @@ func (r *EtcdClusterReconciler) issued(ctx context.Context, cluster *etcdv1alpha
 				confirmed, confirmErr := r.confirmMiss(ctx, cluster, key, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
 					"Secret %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it: put the label back, or delete the Secret for cert-manager to issue it again",
 					name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name))
-				if confirmErr != nil {
-					return nil, stage{err: confirmErr}
-				}
-				if confirmed != nil {
-					return nil, *confirmed
+				if s, err := stepOutcome(confirmed, confirmErr); err != nil {
+					return nil, stage{}, err
+				} else if !s.passed() {
+					return nil, s, nil
 				}
 			}
-			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is missing", name)
+			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is missing", name), nil
 		}
 		if err != nil {
-			return nil, stage{err: fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)}
+			return nil, stage{}, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
 		}
 		if len(secret.Data["ca.crt"]) == 0 || len(secret.Data["tls.crt"]) == 0 || len(secret.Data["tls.key"]) == 0 {
-			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is incomplete", name)
+			return nil, progressing(etcdv1alpha1.ReasonEtcdCertificatesPending, "cert-manager has not issued every certificate yet: Secret %s is incomplete", name), nil
 		}
 		secrets[name] = secret
 	}
-	return secrets, stage{}
+	return secrets, stage{}, nil
 }
 
 // The confirmed misses of the process: a Secret read straight from the API
@@ -202,19 +201,19 @@ func registerOperatorMetricsOn(reg prometheus.Registerer) error {
 // the way. It is not there yet, or it carries the label and the cache has not
 // caught up, and nothing is returned: the Secret is waited for as before.
 func (r *EtcdClusterReconciler) confirmMiss(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	key client.ObjectKey, conflict stage) (*stage, error) {
+	key client.ObjectKey, conflict stage) (stage, error) {
 	confirmedMisses.Inc()
 	secret := &corev1.Secret{}
 	switch err := r.directReader().Get(ctx, key, secret); {
 	case apierrors.IsNotFound(err):
-		return nil, nil
+		return stage{}, nil
 	case err != nil:
-		return nil, fmt.Errorf("confirming the Secret %s/%s: %w", key.Namespace, key.Name, err)
+		return stage{}, fmt.Errorf("confirming the Secret %s/%s: %w", key.Namespace, key.Name, err)
 	}
 	if secret.Labels[etcdv1alpha1.EtcdClusterLabel] != cluster.Name {
-		return &conflict, nil
+		return conflict, nil
 	}
-	return nil, nil
+	return stage{}, nil
 }
 
 // confirmMemberSecrets is the confirmed miss of the scoped cache for a
@@ -227,7 +226,7 @@ func (r *EtcdClusterReconciler) confirmMiss(ctx context.Context, cluster *etcdv1
 // nothing is confirmed), and a Secret cert-manager has not written or wrote
 // with the label, which are waited for as before.
 func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluster *etcdv1alpha1.EtcdCluster,
-	member *etcdv1alpha1.EtcdMember) (*stage, error) {
+	member *etcdv1alpha1.EtcdMember) (stage, error) {
 	for _, suffix := range []string{peerSuffix, serverSuffix} {
 		name := member.Name + suffix
 		key := client.ObjectKey{Namespace: cluster.Namespace, Name: name}
@@ -237,7 +236,7 @@ func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluste
 		case apierrors.IsNotFound(err):
 			continue
 		case err != nil:
-			return nil, fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, name, err)
+			return stage{}, fmt.Errorf("reading the Certificate %s/%s: %w", cluster.Namespace, name, err)
 		}
 		if state, _ := certstate.StateOf(certificate); state != certstate.Issued {
 			continue
@@ -247,16 +246,16 @@ func (r *EtcdClusterReconciler) confirmMemberSecrets(ctx context.Context, cluste
 		case err == nil:
 			continue
 		case !apierrors.IsNotFound(err):
-			return nil, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
+			return stage{}, fmt.Errorf("reading the Secret %s/%s: %w", cluster.Namespace, name, err)
 		}
-		confirmed, confirmErr := r.confirmMiss(ctx, cluster, key, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
+		confirmed, confirmErr := stepOutcome(r.confirmMiss(ctx, cluster, key, failed(etcdv1alpha1.ReasonEtcdObjectConflict,
 			"Secret %s of EtcdMember %s exists in namespace %s but does not carry the label %s=%s, so the operator does not use it and the member has no Pod to run: put the label back, or delete the Secret for cert-manager to issue it again",
-			name, member.Name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name))
-		if confirmed != nil || confirmErr != nil {
+			name, member.Name, cluster.Namespace, etcdv1alpha1.EtcdClusterLabel, cluster.Name)))
+		if confirmErr != nil || !confirmed.passed() {
 			return confirmed, confirmErr
 		}
 	}
-	return nil, nil
+	return stage{}, nil
 }
 
 // readSecrets reads the admin Secret of the cluster through PKI, without

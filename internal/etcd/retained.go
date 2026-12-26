@@ -229,7 +229,7 @@ func restoreDataClaim(member *etcdv1alpha1.EtcdMember, claim *corev1.PersistentV
 // and deletes its EtcdMember with foreground propagation, without a protocol
 // MemberRemove: etcd refuses to remove its last voter, and the retained
 // claim holds the data.
-func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMember) (bool, stage, error) {
+func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMember) (stage, error) {
 	claimName := dataClaimName(member)
 	claim := &corev1.PersistentVolumeClaim{}
 	err := p.r.Client.Get(ctx, client.ObjectKey{Namespace: member.Namespace, Name: claimName}, claim)
@@ -238,32 +238,32 @@ func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMe
 		if !retainedDataClaim(p.cluster, claim) {
 			base := claim.DeepCopy()
 			if _, err := retainDataClaim(p.cluster, claim, p.r.Scheme); err != nil {
-				return true, stage{}, &permanentError{err: err}
+				return stage{}, &permanentError{err: err}
 			}
 			if err := p.r.Client.Patch(ctx, claim, client.MergeFrom(base)); err != nil {
-				return true, stage{}, fmt.Errorf("retaining the data claim %s of %s: %w", claimName, member.Name, err)
+				return stage{}, fmt.Errorf("retaining the data claim %s of %s: %w", claimName, member.Name, err)
 			}
 			p.status.RetainedDataClaim = claimName
 			p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventDataRetained, actionMember,
 				"retained the data claim %s of %s to scale down to 0 members", claimName, member.Name)
-			return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+			return progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 				"retained the data claim %s of %s; the member is stopped next", claimName, member.Name), nil
 		}
 	case apierrors.IsNotFound(err):
 		if p.status.RetainedDataClaim != claimName {
-			return true, refused("the data claim %s of %s is gone: refusing to stop the last member to scale down to 0", claimName, member.Name), nil
+			return refused("the data claim %s of %s is gone: refusing to stop the last member to scale down to 0", claimName, member.Name), nil
 		}
 	default:
-		return true, stage{}, fmt.Errorf("reading the data claim %s of %s: %w", claimName, member.Name, err)
+		return stage{}, fmt.Errorf("reading the data claim %s of %s: %w", claimName, member.Name, err)
 	}
 	p.status.RetainedDataClaim = claimName
 	entry, _ := p.membership.lookup(member)
 	if err := p.removal().Stop(ctx, removalTargetOfMember(member, entry)); err != nil {
-		return true, stage{}, err
+		return stage{}, err
 	}
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventMemberRemoved, actionMember,
 		"stopped %s to scale down to 0 members; its data is kept on claim %s", member.Name, claimName)
-	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+	return progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 		"%s is stopped to scale down to 0 members; its data is kept on claim %s", member.Name, claimName), nil
 }
 
@@ -271,13 +271,13 @@ func (p *pass) retainLastMember(ctx context.Context, member *etcdv1alpha1.EtcdMe
 // clears status.retainedDataClaim once that member answers as a healthy
 // voter. It waits while the member is not a listed Ready voter or the claim
 // is not there: the cluster is only restored once etcd itself is back.
-func (p *pass) restoreRetainedData(ctx context.Context) (bool, stage, error) {
+func (p *pass) restoreRetainedData(ctx context.Context) (stage, error) {
 	if p.cluster.Spec.Replicas == 0 {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	name, ok := retainedMemberName(p.cluster)
 	if !ok {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	var member *etcdv1alpha1.EtcdMember
 	for _, candidate := range p.membership.active() {
@@ -287,32 +287,32 @@ func (p *pass) restoreRetainedData(ctx context.Context) (bool, stage, error) {
 		}
 	}
 	if member == nil {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	entry, state := p.membership.lookup(member)
 	if state != listingListed || !memberReady(*entry) {
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	claim, usable, err := lookupClaim(ctx, p.r.Client, member.Namespace, dataClaimName(member))
 	switch {
 	case err != nil:
-		return true, stage{}, fmt.Errorf("reading the retained data claim of %s: %w", member.Name, err)
+		return stage{}, fmt.Errorf("reading the retained data claim of %s: %w", member.Name, err)
 	case !usable:
-		return false, stage{}, nil
+		return stage{}, nil
 	}
 	base := claim.DeepCopy()
 	changed, err := restoreDataClaim(member, claim, p.r.Scheme)
 	if err != nil {
-		return true, stage{}, &permanentError{err: err}
+		return stage{}, &permanentError{err: err}
 	}
 	if changed {
 		if err := p.r.Client.Patch(ctx, claim, client.MergeFrom(base)); err != nil {
-			return true, stage{}, fmt.Errorf("returning the data claim %s to %s: %w", claim.Name, member.Name, err)
+			return stage{}, fmt.Errorf("returning the data claim %s to %s: %w", claim.Name, member.Name, err)
 		}
 	}
 	p.status.RetainedDataClaim = ""
 	p.r.Recorder.Eventf(p.cluster, nil, corev1.EventTypeNormal, eventDataRestored, actionMember,
 		"%s resumed on its retained data; the claim %s is owned by the member again", member.Name, claim.Name)
-	return true, progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
+	return progressing(etcdv1alpha1.ReasonEtcdMemberJoining,
 		"%s resumed on its retained data; the claim %s is owned by the member again", member.Name, claim.Name), nil
 }

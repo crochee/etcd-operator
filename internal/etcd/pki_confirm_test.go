@@ -158,9 +158,9 @@ func TestAMissOfTheScopedCacheIsConfirmedOnceTheCertificateIsIssued(t *testing.T
 			r := &EtcdClusterReconciler{Options: Options{
 				Client: scoped, PKI: scoped, APIReader: direct, Scheme: etcdScheme}}
 			missesBefore := confirmedMissCount(t)
-			secrets, s := r.issued(ctx, cluster, &etcdv1alpha1.EtcdClusterStatus{}, false)
-			if s.err != nil {
-				t.Fatalf("the pass ended over an error: %v", s.err)
+			secrets, s, err := r.issued(ctx, cluster, &etcdv1alpha1.EtcdClusterStatus{}, false)
+			if err != nil {
+				t.Fatalf("the pass ended over an error: %v", err)
 			}
 			if len(secrets) != tc.wantSecrets {
 				t.Errorf("the pass returns %d Secrets, want %d", len(secrets), tc.wantSecrets)
