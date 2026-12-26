@@ -224,7 +224,6 @@ func (f *fleet) build(name string, replicas int) *fleetCluster {
 		if err != nil {
 			f.t.Fatalf("rendering the Pod of %s: %v", memberName, err)
 		}
-		stampPodToken(pod, member)
 		f.create(pod)
 		pod.Status.Phase = corev1.PodRunning
 		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(now)}}

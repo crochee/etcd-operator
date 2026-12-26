@@ -344,7 +344,6 @@ func (r *EtcdMemberReconciler) converge(ctx context.Context, cluster *etcdv1alph
 	if err != nil {
 		return ctrl.Result{}, &permanentError{err: err}
 	}
-	stampPodToken(created, member)
 	if err := r.Client.Create(ctx, created); err != nil {
 		if !apierrors.IsAlreadyExists(err) {
 			return ctrl.Result{}, fmt.Errorf("creating the Pod of member %s: %w", member.Name, err)

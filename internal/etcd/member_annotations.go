@@ -13,11 +13,11 @@ import (
 // The annotation protocol between the EtcdCluster controller and the
 // EtcdMember controller: the cluster controller marks a member removed once
 // etcd no longer lists it and writes the restart token of the member — the Pod
-// hash it wants the member's Pod to be built from, or recreate-<n>; the member
-// controller stamps the Pod it builds with the token of its member and the
-// hash it was built from, and deletes a Pod that does not carry the token of
-// its member. This module owns the keys, how they are read and how they move;
-// the callers keep the patch plumbing.
+// hash it wants the member's Pod to be built from, or recreate-<n>; MemberPod
+// stamps the Pod it builds with the token of its member and the hash it was
+// built from, and the member controller deletes a Pod that does not carry the
+// token of its member. This module owns the keys, how they are read and how
+// they move; the callers keep the patch plumbing.
 
 // setAnnotation stores key=value in annotations, creating the map if needed.
 func setAnnotation(annotations *map[string]string, key, value string) {
@@ -105,11 +105,6 @@ func restartRequested(member *etcdv1alpha1.EtcdMember, pod *corev1.Pod) bool {
 	return podToken(pod) != memberToken(member)
 }
 
-// stampPodToken tells the Pod which token of its member it starts with.
-func stampPodToken(pod *corev1.Pod, member *etcdv1alpha1.EtcdMember) {
-	setAnnotation(&pod.Annotations, etcdv1alpha1.EtcdRestartAnnotation, memberToken(member))
-}
-
 // podTemplateHash returns the Pod template hash the Pod was built with.
 func podTemplateHash(pod *corev1.Pod) string {
 	return podAnnotation(pod, etcdv1alpha1.EtcdPodTemplateHashAnnotation)
@@ -120,8 +115,12 @@ func podBuiltFrom(pod *corev1.Pod, hash string) bool {
 	return podTemplateHash(pod) == hash
 }
 
-// memberPodAnnotations returns the annotations a member Pod starts with: its
-// Pod template hash.
-func memberPodAnnotations(hash string) map[string]string {
-	return map[string]string{etcdv1alpha1.EtcdPodTemplateHashAnnotation: hash}
+// memberPodAnnotations returns the Pod stamp a member Pod is born with: the
+// Restart token of its member and the Pod template hash of the state it was
+// built from.
+func memberPodAnnotations(member *etcdv1alpha1.EtcdMember, hash string) map[string]string {
+	return map[string]string{
+		etcdv1alpha1.EtcdRestartAnnotation:         memberToken(member),
+		etcdv1alpha1.EtcdPodTemplateHashAnnotation: hash,
+	}
 }
