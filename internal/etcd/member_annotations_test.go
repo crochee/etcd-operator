@@ -40,43 +40,6 @@ func TestMemberRemovedMarkTransition(t *testing.T) {
 	}
 }
 
-// The one token of a member and of its Pod: the cluster controller writes it
-// on the member, the member controller stamps it on the Pod it starts, and a
-// Pod that does not carry the token of its member is restarted. A roll writes
-// the Pod hash the pass wants on the same token a recreate writes on.
-func TestMemberTokenTransition(t *testing.T) {
-	member := &etcdv1alpha1.EtcdMember{}
-	pod := &corev1.Pod{}
-	if memberToken(member) != "" {
-		t.Errorf("a member with no token should carry the empty token, got %q", memberToken(member))
-	}
-	if !requestToken(member, "recreate-1") {
-		t.Fatal("writing a token should change the member once")
-	}
-	if got := member.Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
-		t.Errorf("the member should carry its token under %s, got %q", etcdv1alpha1.EtcdRestartAnnotation, got)
-	}
-	if requestToken(member, "recreate-1") {
-		t.Error("writing the same token again should change nothing")
-	}
-	if !restartRequested(member, pod) {
-		t.Error("a Pod without the token of its member should be restarted")
-	}
-	stampPodToken(pod, member)
-	if got := pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
-		t.Errorf("the Pod should carry the token of its member under %s, got %q", etcdv1alpha1.EtcdRestartAnnotation, got)
-	}
-	if restartRequested(member, pod) {
-		t.Error("a Pod carrying the token of its member should not be restarted")
-	}
-	if !requestToken(member, "pod-hash-2") {
-		t.Fatal("a roll should write the Pod hash it wants on the same token")
-	}
-	if !restartRequested(member, pod) {
-		t.Error("a Pod carrying an older token than its member should be restarted")
-	}
-}
-
 // One token is the whole restart protocol: a roll writes the Pod hash the
 // member's Pod must be built from, a recreate writes recreate-<n>, and a
 // token the member already carries is not written again. No second channel
@@ -139,7 +102,7 @@ func TestPodTemplateHashAnnotation(t *testing.T) {
 	if podTemplateHash(pod) != "" {
 		t.Errorf("a Pod with no annotation should carry the empty hash, got %q", podTemplateHash(pod))
 	}
-	pod.Annotations = memberPodAnnotations("pod-hash")
+	pod.Annotations = memberPodAnnotations(&etcdv1alpha1.EtcdMember{}, "pod-hash")
 	if got := podTemplateHash(pod); got != "pod-hash" {
 		t.Errorf("Pod template hash: want pod-hash, got %q", got)
 	}

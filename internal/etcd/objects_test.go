@@ -586,13 +586,27 @@ func TestTrustedCAConfigMapHoldsTheBundle(t *testing.T) {
 // A member adds its identity to the template: the cluster it joins is itself
 // alone when it forms the cluster, and everyone etcd lists when it joins;
 // its Pod has the name and the domain of the headless Service, and its data comes
-// from its claim.
+// from its claim. The Pod is born with its Pod stamp: the Restart token of its
+// member and the Pod template hash of its state; a Pod whose member carries
+// another token asks to be restarted.
 func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	cluster := testCluster()
 	cluster.UID = types.UID("22222222-2222-2222-2222-222222222222")
 	member := &etcdv1alpha1.EtcdMember{
 		ObjectMeta: metav1.ObjectMeta{Name: MemberName(cluster, 0), Namespace: cluster.Namespace, UID: types.UID("33333333-3333-3333-3333-333333333333")},
 		Spec:       etcdv1alpha1.EtcdMemberSpec{PodTemplate: mustTemplate(t, cluster)},
+	}
+	if memberToken(member) != "" {
+		t.Errorf("a member with no token should carry the empty token, got %q", memberToken(member))
+	}
+	if !requestToken(member, "recreate-1") {
+		t.Fatal("writing a token should change the member once")
+	}
+	if requestToken(member, "recreate-1") {
+		t.Error("writing the same token again should change nothing")
+	}
+	if !restartRequested(member, &corev1.Pod{}) {
+		t.Error("a Pod without the token of its member should be restarted")
 	}
 	others := []Member{
 		{ID: 1, Name: MemberName(cluster, 1), PeerURL: PeerURL(cluster, MemberName(cluster, 1)), Ready: true, Leader: true},
@@ -636,6 +650,9 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 			pod.Labels[etcdv1alpha1.EtcdClusterLabel] != "events" {
 			t.Errorf("the Pod should carry its template hash, member and cluster labels, got %v and %v", pod.Annotations, pod.Labels)
 		}
+		if got := pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation]; got != "recreate-1" {
+			t.Errorf("the Pod should carry the token of its member under %s, got %q", etcdv1alpha1.EtcdRestartAnnotation, got)
+		}
 		var data *corev1.Volume
 		for i := range pod.Spec.Volumes {
 			if pod.Spec.Volumes[i].Name == "data" {
@@ -657,6 +674,15 @@ func TestPodMemberCarriesItsIdentity(t *testing.T) {
 	}
 	if joining.Labels[etcdv1alpha1.EtcdMemberRoleLabel] != etcdv1alpha1.EtcdRoleLearner {
 		t.Errorf("the joining member's Pod should be labelled a learner, got %q", joining.Labels[etcdv1alpha1.EtcdMemberRoleLabel])
+	}
+	if restartRequested(member, first) {
+		t.Error("a Pod carrying the token of its member should not be restarted")
+	}
+	if !requestToken(member, "pod-hash-2") {
+		t.Fatal("a roll should write the Pod hash it wants on the same token")
+	}
+	if !restartRequested(member, first) {
+		t.Error("a Pod carrying an older token than its member should be restarted")
 	}
 	if state := envOf(first, "INITIAL_CLUSTER_STATE"); state != "new" {
 		t.Errorf("the first member should form the cluster, got state %q", state)

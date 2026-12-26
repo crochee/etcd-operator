@@ -379,10 +379,10 @@ func initialCluster(cluster *etcdv1alpha1.EtcdCluster, member string, members []
 }
 
 // MemberPod returns the Pod of a member: the effective template of state,
-// with the member's identity and its claim, annotated with the Pod hash of
-// state. bootstrap says whether the member forms the cluster; members is what
-// etcd lists as it starts. A seed restoring from a snapshot gets the restore
-// init containers ahead of its etcd container.
+// with the member's identity and its claim, stamped with the Restart token of
+// its member and the Pod hash of state. bootstrap says whether the member
+// forms the cluster; members is what etcd lists as it starts. A seed restoring
+// from a snapshot gets the restore init containers ahead of its etcd container.
 func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember, state memberPodState,
 	spec PodSpec, scheme *runtime.Scheme) (*corev1.Pod, error) {
 	// The member is named and hosted as its name under the headless Service:
@@ -392,7 +392,7 @@ func MemberPod(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMembe
 			Name:        member.Name,
 			Namespace:   member.Namespace,
 			Labels:      maps.Clone(state.Template.Labels),
-			Annotations: memberPodAnnotations(state.PodHash),
+			Annotations: memberPodAnnotations(member, state.PodHash),
 		},
 		Spec: *state.Template.Spec.DeepCopy(),
 	}
