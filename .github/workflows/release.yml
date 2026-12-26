@@ -1,0 +1,92 @@
+name: release
+on:
+  push:
+    tags: ["v*"]
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  e2e:
+    uses: ./.github/workflows/e2e.yml
+  release:
+    needs: [e2e]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+    steps:
+      - name: check out the commit the tag points to
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: install the Go of go.mod
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+      - name: the tag is vX.Y.Z or vX.Y.Z-<suffix>
+        run: |
+          TAG=${GITHUB_REF_NAME}
+          pattern='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$'
+          if [[ ! "$TAG" =~ $pattern ]]; then
+            echo "tag $TAG is neither vX.Y.Z nor vX.Y.Z-<suffix>" >&2
+            exit 1
+          fi
+          PRERELEASE=
+          if [[ "$TAG" == *-* ]]; then PRERELEASE=--prerelease; fi
+          {
+            echo "TAG=$TAG"
+            echo "IMAGE=ghcr.io/crochee/etcd-operator:$TAG"
+            echo "PRERELEASE=$PRERELEASE"
+          } >> "$GITHUB_ENV"
+      - name: the changelog has a section for the tag
+        run: deploy/release/notes.sh "$TAG" > notes.md
+      - name: render the install manifest at the tag
+        run: make install-manifest IMG_TAG="$TAG" > etcd-operator.yaml
+      - name: log in to ghcr.io
+        env:
+          PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$PASSWORD" | docker login ghcr.io --username "${{ github.actor }}" --password-stdin
+      - name: build and push the image, keep its digest
+        id: build
+        run: |
+          digest=$(make image-release IMG_TAG="$TAG")
+          echo "image=${IMAGE%:*}@$digest" >> "$GITHUB_OUTPUT"
+      - name: install cosign
+        uses: sigstore/cosign-installer@398d4b0eeef1380460a10c8013a76f728fb906ac # v3
+        with:
+          cosign-release: v2.6.6
+      - name: sign the pushed image by its digest
+        run: cosign sign --yes "${{ steps.build.outputs.image }}"
+      - name: scan the pushed image for its SBOM
+        uses: anchore/sbom-action@e22c389904149dbc22b58101806040fa8d37a610 # v0
+        with:
+          image: ${{ steps.build.outputs.image }}
+          syft-version: v1.58.0
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          registry-username: ${{ github.actor }}
+          registry-password: ${{ secrets.GITHUB_TOKEN }}
+      - name: attest the SBOM to the image
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "${{ steps.build.outputs.image }}"
+      - name: add the image digest and the command that verifies the signature to the notes
+        run: |
+          cat >> notes.md <<EOF
+
+          Image: \`${{ steps.build.outputs.image }}\`
+
+          Verify the signature of the image:
+
+          \`\`\`sh
+          cosign verify $IMAGE --certificate-identity "https://github.com/crochee/etcd-operator/.github/workflows/release.yml@refs/tags/$TAG" --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          \`\`\`
+
+          The identity names the workflow and the tag that signed the image: this repository's \`release.yml\`, run for the tag \`$TAG\`. The issuer is the service that issued the short-lived signing certificate to that run: the OIDC token service of GitHub Actions.
+          EOF
+      - name: create the GitHub Release with the install manifest and the SBOM
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$TAG" --verify-tag --title "$TAG" --notes-file notes.md ${PRERELEASE:+"$PRERELEASE"} etcd-operator.yaml sbom.spdx.json
