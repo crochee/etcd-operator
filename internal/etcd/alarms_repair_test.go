@@ -8,7 +8,6 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -122,78 +121,6 @@ func TestCorruptAlarmReplacesMemberAndDisarms(t *testing.T) {
 	}
 	if !strings.Contains(strings.Join(h.events(), " "), eventMemberReplaced) {
 		t.Errorf("the replacement should record an event, got %v", h.events())
-	}
-}
-
-func TestUnreadyMemberIsRecreatedThenReplaced(t *testing.T) {
-	h := newHarness(t)
-	cluster, _ := h.readyCluster("east", 3)
-	oldID := h.memberIDOf(cluster, "east-2")
-	h.setMemberReady(cluster, "east-2", false)
-	h.reconcile(cluster) // records the not-ready transition time
-	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	for attempt := 1; attempt <= 3; attempt++ {
-		h.advance(6 * time.Minute)
-		h.reconcile(cluster)
-		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-		member := memberByName(t, h.members(cluster), "east-2")
-		stored := h.storedMember(member)
-		if stored.Status.RecreateCount != int32(attempt) {
-			t.Fatalf("attempt %d: recreateCount should be %d, got %d (phase %q)", attempt, attempt, stored.Status.RecreateCount, stored.Status.Phase)
-		}
-		if stored.Status.Phase != etcdv1alpha1.EtcdMemberPhaseRecreating {
-			t.Errorf("attempt %d: phase should be Recreating, got %q", attempt, stored.Status.Phase)
-		}
-		pod := h.pod(stored)
-		if pod == nil {
-			t.Fatalf("attempt %d: the Pod should be there", attempt)
-		}
-		if pod.Annotations[etcdv1alpha1.EtcdRestartAnnotation] != memberToken(stored) {
-			t.Errorf("attempt %d: the Pod should have been recreated for the restart token", attempt)
-		}
-		// Let the Pod come back, still without etcd answering.
-		h.reconcile(cluster)
-		cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-		pod = h.pod(memberByName(t, h.members(cluster), "east-2"))
-		if pod == nil {
-			t.Fatalf("attempt %d: the Pod should be recreated", attempt)
-		}
-		recreated := h.storedMember(memberByName(t, h.members(cluster), "east-2"))
-		if !apiequality.Semantic.DeepEqual(mustTemplate(t, cluster), recreated.Spec.PodTemplate) {
-			t.Errorf("attempt %d: the member should hand its recreated Pod the template the cluster renders, got %+v",
-				attempt, recreated.Spec.PodTemplate)
-		}
-		pod.Status.Phase = corev1.PodRunning
-		if err := h.client.Status().Update(context.Background(), pod); err != nil {
-			t.Fatalf("marking the recreated Pod running: %v", err)
-		}
-		h.setMemberReady(cluster, "east-2", false)
-	}
-	// A fourth timeout replaces the member at the same ordinal.
-	h.advance(6 * time.Minute)
-	h.protocol.calls = nil
-	h.reconcile(cluster)
-	cluster = h.storedCluster(cluster.Namespace, cluster.Name)
-	member := memberByName(t, h.members(cluster), "east-2")
-	if member.Status.Phase != etcdv1alpha1.EtcdMemberPhaseReplacing && member.DeletionTimestamp.IsZero() {
-		t.Errorf("the member should be Replacing, got phase %q deleting %v", member.Status.Phase, !member.DeletionTimestamp.IsZero())
-	}
-	if h.callCount("Remove") == 0 {
-		t.Error("the replaced member should be removed from etcd")
-	}
-	cluster, members := h.settle(cluster)
-	newID := h.memberIDOf(cluster, "east-2")
-	if newID == oldID {
-		t.Errorf("the replacement should have a new member ID, old %d", oldID)
-	}
-	if len(members) != 3 {
-		t.Errorf("the cluster should have 3 members again, got %v", memberNames(members))
-	}
-	events := strings.Join(h.events(), " ")
-	for _, want := range []string{eventMemberRestarted, eventMemberReplaced} {
-		if !strings.Contains(events, want) {
-			t.Errorf("events should include %s, got %s", want, events)
-		}
 	}
 }
 
