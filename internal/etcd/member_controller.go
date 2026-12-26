@@ -396,14 +396,12 @@ func memberRole(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMemb
 }
 
 // memberIsSeed reports whether the member is the seed forming the cluster
-// from nothing: ordinal 0, the cluster has not latched a cluster ID yet and
-// nothing is listed in it.
+// from nothing: the member named after ordinal 0, while the cluster has not
+// latched a cluster ID yet and nothing is listed in it. A member a user
+// created by hand is never the seed, whatever its name ends in: started with
+// --initial-cluster-state=new, it would form an etcd cluster of its own.
 func memberIsSeed(cluster *etcdv1alpha1.EtcdCluster, member *etcdv1alpha1.EtcdMember) bool {
-	if cluster.Status.ClusterID != "" || len(cluster.Status.Members) > 0 {
-		return false
-	}
-	ordinal, ok := ordinalOf(member.Name)
-	return ok && ordinal == 0
+	return cluster.Status.ClusterID == "" && len(cluster.Status.Members) == 0 && member.Name == MemberName(cluster, 0)
 }
 
 // deleteMemberData deletes the Pod, the claims, the Certificates and the

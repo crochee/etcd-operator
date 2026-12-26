@@ -2,6 +2,7 @@ package etcd
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -119,5 +120,50 @@ func TestManualMemberWithoutALabelIsLeftAlone(t *testing.T) {
 	}
 	if stored := h.storedMember(orphan); len(stored.Labels) != 0 {
 		t.Errorf("the operator should not label a member a user created by hand, got %v", stored.Labels)
+	}
+}
+
+// The seed of a forming cluster is the member named <cluster>-0 and no one
+// else: a member a user created by hand whose name merely ends in -0 waits
+// until etcd lists it, like any other member. Started as a seed, it would
+// form a second etcd cluster under the same EtcdCluster.
+func TestAManualMemberWhoseNameEndsInZeroIsNotTheSeed(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	cluster := h.createCluster(objectName(t), `{"version": "3.7.0", "replicas": 1}`)
+	// One pass: the seed exists, and etcd lists nothing yet.
+	h.reconcile(cluster)
+	manual := &etcdv1alpha1.EtcdMember{
+		ObjectMeta: metav1.ObjectMeta{Name: cluster.Name + "-manual-0", Namespace: cluster.Namespace,
+			Labels: map[string]string{etcdv1alpha1.EtcdClusterLabel: cluster.Name}},
+	}
+	if err := h.client.Create(ctx, manual); err != nil {
+		t.Fatalf("creating the manual EtcdMember: %v", err)
+	}
+	// The cluster hands the manual member the template the operator renders.
+	if _, err := h.reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+		t.Fatalf("reconciling EtcdCluster %s: %v", cluster.Name, err)
+	}
+	h.issueMemberCertificates(cluster, []etcdv1alpha1.EtcdMember{*manual})
+	for range 3 {
+		if _, err := memberPass(h, manual); err != nil {
+			t.Fatalf("reconciling the manual EtcdMember: %v", err)
+		}
+	}
+	if pod := h.pod(manual); pod != nil {
+		t.Fatalf("a manual member etcd does not list yet must not start a Pod: with --initial-cluster-state=%s it would form a cluster of its own",
+			podEnv(pod, "INITIAL_CLUSTER_STATE"))
+	}
+	// Once etcd lists it, it joins the cluster the seed formed.
+	cluster, _ = h.settleMembers(cluster, 2)
+	joined := h.pod(h.storedMember(manual))
+	if joined == nil {
+		t.Fatal("the manual member should start its Pod once the cluster is formed")
+	}
+	if state := podEnv(joined, "INITIAL_CLUSTER_STATE"); state != "existing" {
+		t.Errorf("the manual member should join as existing, got %q", state)
+	}
+	if initial := podEnv(joined, "INITIAL_CLUSTER"); !strings.Contains(initial, PeerURL(cluster, MemberName(cluster, 0))) {
+		t.Errorf("the manual member should be told the cluster it joins: want the peer URL of the seed in %q", initial)
 	}
 }

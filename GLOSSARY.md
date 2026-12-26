@@ -28,6 +28,14 @@ _Avoid_: Pod template ConfigMap, template in EtcdCluster status
 一个成员 Pod 的期望状态：**Pod template** 的生效模板（用户模板叠加协议必需项与合并后的 etcd args），以及两个摘要——覆盖生效模板、成员证书 Secret 与信任包的 Pod hash，和只覆盖生效模板的 template hash。Pod 是否已过期看 Pod 上的 `etcd.crochee.io/pod-template-hash` 是否等于当前状态的 Pod hash，Pod 是否该重启看 **Restart token**，成员是否曾在当前模板上 Ready 看 `EtcdMember.status.readyTemplateHash`（见 **Never-ready member**）。证书未就绪与模板无效在 **Member Pod state** 中分类。
 _Avoid_: pod spec, member checksum, hash cache
 
+**Pod stamp**:
+member controller 启动 Pod 时盖在 Pod 上的两样东西：成员当时的 **Restart token**，和该 Pod 所用 **Member Pod state** 的 Pod hash（`etcd.crochee.io/pod-template-hash`）。新 Pod 生来带着它们，不由调用方补盖。
+_Avoid_: pod annotations（泛指时）, pod marker
+
+**Stale Pod**:
+`etcd.crochee.io/pod-template-hash` 不等于其成员当前 **Member Pod state** 的 Pod hash 的 Pod：只有 cluster pass 判定它过期，并经 **Restart token** 让 member controller 重建它。
+_Avoid_: outdated Pod, drifted Pod
+
 **Restart token**:
 成员与其 Pod 上同一个 annotation `etcd.crochee.io/restart`：cluster controller 一次只给一个成员写（roll、证书轮换、never-ready 交接写该成员期望的 Pod hash；recreate 阶梯写 `recreate-<n>`，n 超过成员 token 与运行中 Pod 已携带的编号，token 不复用），member controller 启动 Pod 时盖上成员当时的 token，Pod 上的 token 与成员不同即删 Pod。`etcd.crochee.io/removed-from-etcd`（授权删除成员数据）与 Pod 上的 `etcd.crochee.io/pod-template-hash`（过期检测）不属于它。
 _Avoid_: restart-hash, restart-token, recreate token
@@ -109,7 +117,7 @@ _Avoid_: recreate（原地重建 Pod 时）, rejoin
 _Avoid_: missing PVC
 
 **Bootstrap seed**:
-cluster 的第一个成员（ordinal 0），以 `--initial-cluster-state=new` 独占形成单成员集群；其余成员一律以 `existing` 作为 learner 加入。从 0 恢复不是 seed bootstrap：原成员名在保留的 WAL 上以 `existing` 起 Pod，不调 `MemberAddAsLearner`（见 **Retained data claim**）。
+集群里名字恰为 `<cluster>-0` 的那个成员：只有它以 `--initial-cluster-state=new` 独占形成单成员集群。名字以 `-0` 结尾的 **Manual member** 不是 seed，它和其余成员一样以 `existing` 作为 learner 加入。从 0 恢复不是 seed bootstrap：原成员名在保留的 WAL 上以 `existing` 起 Pod，不调 `MemberAddAsLearner`（见 **Retained data claim**）。
 _Avoid_: initial member, seed（单独使用）
 
 **Snapshot restore**:
@@ -143,6 +151,18 @@ _Avoid_: suspended, frozen
 **Live refresh**:
 每轮 reconcile 开头无条件实时查询 etcd（成员、状态、告警、认证开关、cluster ID）：集群自己的客户端只做 `MemberList`（`AuthStatus` 也在它上面问）；然后对每个有 client URL 的列出成员，各用一条只拨到该成员的连接并行先问 `Status` 再问告警（一轮 pass 合计 2 + 2m 次 RPC），各带 3 秒超时，连接用完归还 **Protocol client pool**，所以稳态 pass 不握手。拨不上或不应答的成员不算 Ready、也不贡献告警，告警去重——一个成员失联只让这轮 pass 多等 3 秒。`MemberList` 没回来（失 quorum）时，同样逐个探测 status 已知的成员，readiness 照常移动，告警不收集（没有 quorum 无从处置）。状态里的观测字段只供展示，绝不作为决策输入——唯一的例外是成员自己的 `EtcdMember.status.readyTemplateHash`：它是 operator 对该成员最近一次应答 etcd 协议时所用模板的记忆，不是观测字段。etcd 整体不可达时的节奏见 **Unreachable backoff**。
 _Avoid_: status cache, snapshot（指状态时）
+
+**Protocol order**:
+一轮 live pass 在 **Live refresh** 之后依次执行的固定步骤序列（处置告警、移除 ghost、提升 learner、加入 learner、修复成员、就绪门、恢复保留数据、缩容、扩容、roll）：第一个给出 **Stage** 的 **Step** 结束本轮，其后的不再执行；全部放行则本轮以 Ready 收尾。
+_Avoid_: ladder（与 recreate 阶梯撞名）, reconcile chain, priority list
+
+**Step**:
+**Protocol order** 里的一步：放行（无事可做，交给下一步），或给出结束本轮的 **Stage**；一步只做一个动作，做之前先重读各视图。
+_Avoid_: rung, phase（与 Member Phase、集群 phase 撞名）
+
+**Stage**:
+一轮 pass 的结局：它写进集群 status 的 phase、reason 与 message，以及重排队方式（继续等、退避或稳态周期）；error 不与它并存。
+_Avoid_: outcome, result, decision
 
 **Settled requeue**:
 一个已收敛的 `EtcdCluster`（Ready、没有待办变更）两轮 pass 之间的等待时间，也叫稳态周期：`Options.SettledRequeue`，独立部署的 flag 是 `--settled-requeue`，零值取 30 秒，不小于 1 秒。默认保持 30 秒，因为这轮 pass 同时是 NOSPACE / CORRUPT 告警的探测节奏——etcd 没有告警推送，告警只在 pass 里问出来——也是证书续期被看到的最长期限（Client CA Secret 的变化最晚两个稳态周期被看到，见 **Client CA Secret**）；调大它省的是 etcd RPC，付的是告警处置延迟。Ready、缩容到 0、别的 finalizer 持有的删除中集群、成员模板无效这几处的重排队都跟着它走；等 etcd 或等变更的 5 秒重排队不是它。自建 CA 的稳态 pass 不请求 API server、不写任何对象，带 `spec.ca.issuerRef` 的集群每轮为用户的 Issuer 与它的 CA Secret 付 3 个 GET（`make scale` 实测，全部自建 CA：300 集群 × 3 成员平均 2.53 毫秒、RSS 169 MiB，1000 集群平均 2.56 毫秒、RSS 396 MiB、约 0.16 核，假协议），每个周期只付 2 + 2m 次 etcd RPC（m 个成员，全部走 **Protocol client pool** 保持的连接），不握手。
