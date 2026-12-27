@@ -39,6 +39,10 @@ its section as its notes.
 
 Nothing yet.
 
+## v0.1.0-rc.1
+
+The rehearsal of the `v0.1.0` release: same content as `v0.1.0` below.
+
 ## v0.1.0
 
 The first release. The operator runs standalone (`cmd/etcd-operator`) or is
