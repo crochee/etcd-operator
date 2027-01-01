@@ -608,3 +608,11 @@ its `go.mod` carries `replace github.com/crochee/etcd-operator => ../etcd-operat
 after a release the `replace` goes away.
 
 See `GLOSSARY.md` for the vocabulary and `docs/adr/` for decisions.
+
+## Contributing, security and license
+
+- Changes: `CONTRIBUTING.md` — the checks a change runs and where issues
+  go. `AGENTS.md` is the full map of the repository.
+- A vulnerability: `SECURITY.md` — report it privately, not as an issue.
+- Conduct: `CODE_OF_CONDUCT.md`.
+- License: MIT (`LICENSE`).
