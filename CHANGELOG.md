@@ -31,9 +31,10 @@ its section as its notes.
    (for the first release `v0.1.0-rc.1`, with a section of its own), then the
    final tag follows. A tag that was fetched with `go get` cannot be taken
    back.
-5. After the first publish, set the ghcr package to public. The first push
-   creates it as private, and the anonymous pull of `docs/quickstart.md` fails
-   until a repository administrator changes it in the package settings.
+5. Nothing to do after the first publish: the image is anonymously pullable
+   at once (`v0.1.0-rc.1` was, right after its first push). Should an
+   anonymous pull ever be refused, the package's visibility is what to check,
+   under its package settings, where a repository administrator changes it.
 
 ## Unreleased
 
