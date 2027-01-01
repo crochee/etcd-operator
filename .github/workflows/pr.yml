@@ -3,6 +3,10 @@ on:
   pull_request:
   push:
     branches: [master]
+# Read-only by default, as the repository is: a job that needs more says so
+# itself (release.yml).
+permissions:
+  contents: read
 jobs:
   checks:
     runs-on: ubuntu-latest

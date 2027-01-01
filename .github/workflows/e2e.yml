@@ -27,6 +27,10 @@ on:
       - go.mod
       - go.sum
   workflow_call:
+# Read-only, and never more than what a caller grants: release.yml calls this
+# workflow with the same permission.
+permissions:
+  contents: read
 jobs:
   e2e:
     runs-on: ubuntu-latest
