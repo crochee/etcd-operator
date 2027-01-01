@@ -41,7 +41,11 @@ Nothing yet.
 
 ## v0.1.0-rc.1
 
-The rehearsal of the `v0.1.0` release: same content as `v0.1.0` below.
+The rehearsal of the `v0.1.0` release, with the content of the
+[`v0.1.0`](https://github.com/crochee/etcd-operator/blob/master/CHANGELOG.md#v010)
+section of the changelog. To try it, follow `docs/quickstart.md` with
+`v0.1.0-rc.1` wherever it names `v0.1.0`: the tag of the image, the
+`refs/tags/` of the certificate identity and the rendered manifest.
 
 ## v0.1.0
 
