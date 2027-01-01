@@ -1,9 +1,11 @@
 # etcd-operator: the controller that turns EtcdCluster resources into etcd
 # clusters, and the snapshot restore agent it renders into member Pods.
 #
-# Build stage: the Go toolchain pinned in go.mod. GOTOOLCHAIN=local keeps the
-# build off the network: the image's Go must satisfy go.mod's `go` directive.
-FROM golang:1.27 AS build
+# Build stage: the Go toolchain of go.mod's `go` directive, named by its patch
+# tag of the golang image (the two move together, and a go.mod ahead of the
+# image fails the build instead of moving). GOTOOLCHAIN=local keeps the build
+# off the network: the image's Go must satisfy go.mod's `go` directive.
+FROM golang:1.27.5 AS build
 ENV GOTOOLCHAIN=local
 WORKDIR /src
 # GOPROXY: `make images` passes the host's, so the build reuses its module proxy.
